@@ -2431,9 +2431,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if zero.is_none() {
             zero_indices.clear();
         }
-        for (i, (texture, &(at, says))) in read.textures.iter().zip(&read.says).enumerate() {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says || zero_indices.contains(&i));
-        }
+        list.stated_many(
+            read.textures
+                .iter()
+                .zip(&read.says)
+                .enumerate()
+                .map(|(i, (texture, &(at, says)))| {
+                    (&read.copies[at], texture.sub, texture.layout[1], says || zero_indices.contains(&i))
+                }),
+        );
         for at in &read.forget {
             list.twin_forget(Some(&read.copies[*at]));
         }
