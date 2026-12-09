@@ -4829,6 +4829,24 @@ unsafe impl Send for CardWork {}
 
 static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 
+/// Whether the list that brings a card copy up to date uses its buffer before
+/// the copies between card copies recorded after it (so those wait for it):
+/// pieces were sent up (`sent`), or its hashes (`twin`) are made whole for the
+/// first time (`first`), which reads the buffer though nothing was sent.
+fn card_sync_touches(sent: bool, twin: bool, first: bool) -> bool {
+    sent || (twin && first)
+}
+
+#[cfg(test)]
+#[test]
+fn a_first_whole_hash_with_nothing_sent_is_ordered_before_card_copies() {
+    assert!(card_sync_touches(false, true, true), "first whole hash, no range sent");
+    assert!(card_sync_touches(true, true, false));
+    assert!(card_sync_touches(true, false, false));
+    assert!(!card_sync_touches(false, true, false), "no range and no first hash: no hash runs");
+    assert!(!card_sync_touches(false, false, true), "no hashes: nothing reads the buffer");
+}
+
 pub(crate) fn root_param_constants(
     shader_register: u32,
     num_32bit_values: u32,
@@ -9928,7 +9946,12 @@ impl Host {
                                 continue;
                             };
                             copies_up(shadow, staging, ranges);
-                            if !ranges.is_empty() {
+                            // The hash below runs for every piece sent up, and for the
+                            // whole copy the first time (`whole`, no range sent): either
+                            // way it reads the buffer, and a copy between card copies
+                            // later in this list must wait for it (`touched`).
+                            let first_hash = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
+                            if card_sync_touches(!ranges.is_empty(), before.is_some(), first_hash) {
                                 let key = shadow.buffer.as_raw() as usize;
                                 if before.is_some() {
                                     if list7.is_some() {
@@ -9937,7 +9960,10 @@ impl Host {
                                             [crate::barriers::SYNC_COPY, D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 as u32],
                                             [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_SHADER_RESOURCE],
                                         ));
-                                    } else {
+                                    } else if !ranges.is_empty() {
+                                        // (Only a buffer a copy just wrote is in the copy
+                                        // destination state; a first hash with nothing
+                                        // sent reads it from the common state.)
                                         to_hash_legacy.push(transition(
                                             &shadow.buffer,
                                             D3D12_RESOURCE_STATE_COPY_DEST,

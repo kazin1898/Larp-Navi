@@ -2741,10 +2741,7 @@ impl ValueWait {
         Self { address, comparison: 0, reference: 0, mask: None }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_address(&self) -> u64 {
-        self.address
-    }
+
     /// Whether the memory holds what is waited for now.
     /// shortcut: the comparison codes are taken to be the comparison
     /// functions' (1 never .. 8 always, value against reference); one not

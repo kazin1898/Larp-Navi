@@ -380,16 +380,19 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
 }
 
 /// Coalesces consecutive ready `Held::Run` entries at the front of `held`
-/// into `(lists, order, after)`, consuming already-met waits that bridge to a
-/// following ready `Held::Run` and stopping cleanly at `Held::Signal`,
-/// `Held::Pix`, or any unmet wait.
+/// into `(lists, order, after)`, consuming already-met fence waits that bridge
+/// to a following ready `Held::Run` and stopping cleanly at `Held::Signal`,
+/// `Held::Pix`, any unmet fence wait, and every `Held::Value`. A value wait is
+/// decided on memory the runs before it may still write: met now, it can be
+/// unmet once the earlier run has run (on the synchronous path that run ends
+/// before the next wait is checked), so it is checked after that run, never
+/// folded into the same submission.
 fn coalesce_ready_runs<L>(
     held: &mut Vec<Held<L>>,
     lists: &mut Vec<L>,
     order: &mut Vec<usize>,
     after: &mut [u64; 2],
     fence_value: impl Fn(This) -> u64,
-    value_met: impl Fn(&crate::list::ValueWait) -> Option<[u64; 2]>,
 ) -> usize {
     let mut coalesced = 0usize;
     loop {
@@ -404,20 +407,11 @@ fn coalesce_ready_runs<L>(
                     }
                     scan += 1;
                 }
-                Held::Value(wait) => match value_met(wait) {
-                    Some(met) => {
-                        for (b, a) in bridged_after.iter_mut().zip(met) {
-                            *b = (*b).max(a);
-                        }
-                        scan += 1;
-                    }
-                    None => break,
-                },
                 Held::Run(..) => {
                     found_run = true;
                     break;
                 }
-                Held::Signal(..) | Held::Pix(..) => break,
+                Held::Value(..) | Held::Signal(..) | Held::Pix(..) => break,
             }
         }
         if !found_run {
@@ -507,7 +501,6 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             &mut order,
                             &mut after,
                             crate::fence::value,
-                            value_met,
                         );
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
@@ -2039,7 +2032,6 @@ mod tests {
 
         let mut held: Vec<Held<u32>> = vec![
             Held::Wait(crate::fence::FenceRef::retain(met_wait), 5),
-            Held::Value(crate::list::ValueWait::for_test(1)),
             Held::Run(vec![30, 40], vec![1, 0], [8, 2]),
             Held::Run(vec![50], vec![0], [4, 9]),
             Held::Signal(crate::fence::FenceRef::retain(sig_fence), 7),
@@ -2051,14 +2043,7 @@ mod tests {
         let mut lists = vec![10u32, 20];
         let mut order = vec![0usize, 1];
         let mut after = [3u64, 4];
-        let coalesced = coalesce_ready_runs(
-            &mut held,
-            &mut lists,
-            &mut order,
-            &mut after,
-            crate::fence::value,
-            |wait| (wait.test_address() == 1).then_some([6, 3]),
-        );
+        let coalesced = coalesce_ready_runs(&mut held, &mut lists, &mut order, &mut after, crate::fence::value);
         assert_eq!(coalesced, 2);
         assert_eq!(lists, vec![10, 20, 30, 40, 50]);
         assert_eq!(order, vec![0, 1, 3, 2, 4]);
@@ -2073,7 +2058,7 @@ mod tests {
             Held::Run(vec![99], vec![0], [50, 50]),
         ];
         assert_eq!(
-            coalesce_ready_runs(&mut pix_held, &mut lists, &mut order, &mut after, crate::fence::value, |_| Some([0, 0])),
+            coalesce_ready_runs(&mut pix_held, &mut lists, &mut order, &mut after, crate::fence::value),
             0
         );
         assert_eq!(pix_held.len(), 2);
@@ -2084,20 +2069,28 @@ mod tests {
         ];
         assert_eq!(refs(unmet_wait), 2);
         assert_eq!(
-            coalesce_ready_runs(&mut wait_held, &mut lists, &mut order, &mut after, crate::fence::value, |_| Some([0, 0])),
+            coalesce_ready_runs(&mut wait_held, &mut lists, &mut order, &mut after, crate::fence::value),
             0
         );
         assert_eq!(refs(unmet_wait), 2);
 
+        // A value wait holds the run behind it whether or not memory meets it
+        // now: the run before it may still change that memory.
         let mut val_held: Vec<Held<u32>> = vec![
             Held::Value(crate::list::ValueWait::for_test(2)),
             Held::Run(vec![99], vec![0], [50, 50]),
         ];
-        assert_eq!(
-            coalesce_ready_runs(&mut val_held, &mut lists, &mut order, &mut after, crate::fence::value, |_| None),
-            0
-        );
+        assert_eq!(coalesce_ready_runs(&mut val_held, &mut lists, &mut order, &mut after, crate::fence::value), 0);
         assert_eq!(val_held.len(), 2);
+        let mut met_wait_then_value: Vec<Held<u32>> = vec![
+            Held::Run(vec![70], vec![0], [1, 1]),
+            Held::Value(crate::list::ValueWait::for_test(1)),
+            Held::Run(vec![80], vec![0], [1, 1]),
+        ];
+        let (mut l2, mut o2, mut a2) = (vec![], vec![], [0u64, 0]);
+        assert_eq!(coalesce_ready_runs(&mut met_wait_then_value, &mut l2, &mut o2, &mut a2, crate::fence::value), 1);
+        assert_eq!(l2, vec![70]);
+        assert!(matches!(&met_wait_then_value[0], Held::Value(_)));
 
         drop(held);
         drop(wait_held);
