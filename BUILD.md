@@ -1,5 +1,7 @@
 # Compilar o Larp-Navi v16.9.1 (RDNA 1)
 
+🌐 **Português (BR)** | [English](BUILD.en.md)
+
 Use um checkout limpo da tag `v16.9.1` no Windows x64, fora de uma instalação do jogo. Instale Rust estável para MSVC, Visual Studio 2022 Build Tools com C++, Windows SDK, DXC (`dxc.exe` e `dxil.dll`) e .NET Framework 4. Execute no PowerShell de desenvolvedor x64.
 
 ## Runtime
