@@ -372,8 +372,10 @@ impl<'a> Lower<'a> {
             self.s.m.f32(f32::INFINITY.to_bits()),
             self.s.m.f32(0),
         );
+        let box_keys = sort && bvh_box_keys_enabled();
+        let mask_sign = box_keys.then(|| self.s.m.i32(0x7fff_ffff));
         let mut ids = [none; 4];
-        let mut distances = [infinity; 4];
+        let mut distances = [if box_keys { none } else { infinity }; 4];
         for n in 0..4 {
             let bx = &coords[6 * n..6 * n + 6];
             let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
@@ -399,11 +401,23 @@ impl<'a> Lower<'a> {
             let hit = self.s.m.bin(c, Bin::And, through, before);
             let hit = self.s.m.bin(c, Bin::And, hit, on);
             ids[n] = self.s.m.select(c, hit, children[n], none);
-            distances[n] = self.s.m.select(c, hit, enter, infinity);
+            if sort {
+                distances[n] = if let Some(sign_mask) = mask_sign {
+                    // An ordered hit has nonnegative clamped entry `from >= 0.0`.
+                    // Clearing the sign bit makes -0.0 tie +0.0, and `bvh::NONE`
+                    // (0xffff_ffff) sorts strictly after every finite or +inf hit.
+                    let from_bits = self.as_int(from);
+                    let key = self.s.m.bin(c, Bin::And, from_bits, sign_mask);
+                    self.s.m.select(c, hit, key, none)
+                } else {
+                    self.s.m.select(c, hit, enter, infinity)
+                };
+            }
         }
         if sort {
+            let cmp_pred = if box_keys { pred::IULT } else { pred::OLT };
             for (a, b) in [(0, 1), (2, 3), (0, 2), (1, 3), (1, 2)] {
-                let swap = self.s.m.cmp(c, pred::OLT, distances[b], distances[a]);
+                let swap = self.s.m.cmp(c, cmp_pred, distances[b], distances[a]);
                 let (da, db) = (distances[a], distances[b]);
                 distances[a] = self.s.m.select(c, swap, db, da);
                 distances[b] = self.s.m.select(c, swap, da, db);
@@ -553,5 +567,20 @@ impl<'a> Lower<'a> {
             let f = self.s.m.select(c, hit, out[n], miss[n]);
             self.as_int(f)
         })
+    }
+}
+
+/// Whether BVH box sorting uses unsigned integer distance keys (`u32` `ULT`
+/// over non-negative clamped entry distances, `bvh::NONE` for misses) instead
+/// of floating-point `OLT` comparisons (`LARP_BVH_BOX_KEYS`, default on on AMD).
+fn bvh_box_keys_enabled() -> bool {
+    match std::env::var("LARP_BVH_BOX_KEYS")
+        .ok()
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("0" | "off" | "false" | "no") => false,
+        Some("1" | "on" | "true" | "yes") => true,
+        _ => super::host_is_amd(),
     }
 }
