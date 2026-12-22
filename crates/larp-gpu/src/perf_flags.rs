@@ -73,6 +73,16 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_coalesce_layer_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_COALESCE_LAYER_LISTS",
+        "coalesce graphics-queue layer upload lists into the submission ExecuteCommandLists",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
