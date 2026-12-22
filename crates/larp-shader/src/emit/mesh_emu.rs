@@ -126,6 +126,83 @@ pub fn mesh_position_guard_enabled() -> bool {
     }
 }
 
+/// Whether slow-path emulated mesh pipelines strip vertex and per-primitive
+/// outputs that the paired pixel shader never reads (`LARP_MESH_COMPACT_STREAMS`,
+/// on by default; `"0"` disables).
+pub fn compact_mesh_streams_enabled() -> bool {
+    !matches!(
+        std::env::var("LARP_MESH_COMPACT_STREAMS")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Which `vertex_outputs` and `prim_outputs` of `emu` are actually read by
+/// [`unpack_vertex_shader`] for `ps_dxil` (plus `SV_Position` for the
+/// rasterizer and position guard). Returns `Ok(None)` when every output is
+/// already needed or no dwords would be saved.
+pub fn compact_output_mask(
+    emu: &MeshEmu,
+    ps_dxil: Option<&[u8]>,
+) -> Result<Option<(Vec<bool>, Vec<bool>)>, ShaderError> {
+    if emu.max_vertices == 0 || emu.max_primitives == 0 {
+        return Ok(None);
+    }
+    let plan = build_output_plan(emu, ps_dxil)?;
+    let mut keep_vertex = vec![false; emu.vertex_outputs.len()];
+    let mut keep_prim = vec![false; emu.prim_outputs.len()];
+
+    // Always keep SV_Position (kind 3) for the rasterizer and position guard.
+    for (i, o) in emu.vertex_outputs.iter().enumerate() {
+        if o.kind == 3 {
+            keep_vertex[i] = true;
+        }
+    }
+
+    let mark_containing = |outputs: &[MeshOutput], keep: &mut [bool], dword_offset: u32| {
+        for (i, o) in outputs.iter().enumerate() {
+            let start = o.dword_offset;
+            let end = start.saturating_add(u32::from(o.cols));
+            if dword_offset >= start && dword_offset < end {
+                keep[i] = true;
+            }
+        }
+    };
+
+    for out in &plan {
+        match out.src {
+            OutputSource::Vertex { dword_offset, .. }
+            | OutputSource::Corner { dword_offset, .. } => {
+                mark_containing(&emu.vertex_outputs, &mut keep_vertex, dword_offset);
+            }
+            OutputSource::Prim { dword_offset, .. } => {
+                mark_containing(&emu.prim_outputs, &mut keep_prim, dword_offset);
+            }
+            OutputSource::Zero | OutputSource::Weights => {}
+        }
+    }
+
+    let new_vertex_dwords: u32 = emu
+        .vertex_outputs
+        .iter()
+        .zip(&keep_vertex)
+        .filter_map(|(o, &k)| k.then_some(u32::from(o.cols)))
+        .sum();
+    let new_prim_dwords: u32 = emu
+        .prim_outputs
+        .iter()
+        .zip(&keep_prim)
+        .filter_map(|(o, &k)| k.then_some(u32::from(o.cols)))
+        .sum();
+
+    if new_vertex_dwords >= emu.vertex_dwords && new_prim_dwords >= emu.prim_dwords {
+        return Ok(None);
+    }
+    Ok(Some((keep_vertex, keep_prim)))
+}
+
 pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
     if emu.max_vertices == 0 || emu.max_primitives == 0 {
         return Err(ShaderError::Unsupported {
@@ -1010,5 +1087,78 @@ mod tests {
         })
         .expect("narrowed-exec sop-mask readfirstlane must succeed in mesh vertex mode");
         assert_eq!(vs.mesh_emu.as_ref().unwrap().group_bytes(), emu.group_bytes());
+    }
+
+    #[test]
+    fn compact_output_mask_strips_unused_depth_only_and_keeps_partial_ps_reads() {
+        let mut emu = sample_emu();
+        emu.vertex_outputs.push(MeshOutput {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(1),
+            col: 0,
+            cols: 4,
+            dword_offset: 4,
+        });
+        emu.vertex_outputs.push(MeshOutput {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(2),
+            col: 0,
+            cols: 4,
+            dword_offset: 8,
+        });
+        emu.vertex_dwords = 12;
+        emu.prim_outputs.push(MeshOutput {
+            name: "PRIMATTR".into(),
+            index: 0,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(3),
+            col: 0,
+            cols: 2,
+            dword_offset: 0,
+        });
+        emu.prim_dwords = 2;
+
+        // Depth-only (no PS): keeps only SV_Position, drops both TEXCOORDs and PRIMATTR.
+        let (kv, kp) = compact_output_mask(&emu, None)
+            .expect("mask")
+            .expect("depth-only should compact");
+        assert_eq!(kv, vec![true, false, false]);
+        assert_eq!(kp, vec![false]);
+
+        // PS reading only sub-slice .zw (col=2, cols=2) of TEXCOORD1 (row 2):
+        // must keep SV_Position + TEXCOORD1, dropping TEXCOORD0 and PRIMATTR.
+        let mut ps = Shader::new(false);
+        ps.m.terminate(ps.entry, Term::Ret);
+        ps.inputs = vec![SigElement {
+            name: "TEXCOORD".into(),
+            index: 1,
+            kind: 0,
+            comp: 9,
+            interp: 2,
+            row: Some(2),
+            col: 2,
+            cols: 2,
+            usage: 3,
+            half: false,
+        }];
+        let ps_dxil = ps.finish();
+        let (kv, kp) = compact_output_mask(&emu, Some(&ps_dxil))
+            .expect("mask")
+            .expect("partial PS read should compact");
+        assert_eq!(kv, vec![true, false, true]);
+        assert_eq!(kp, vec![false]);
+
+        // Minimal emu (only SV_Position): nothing to compact.
+        assert_eq!(compact_output_mask(&sample_emu(), None).expect("mask"), None);
     }
 }

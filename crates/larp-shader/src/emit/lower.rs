@@ -552,12 +552,15 @@ thread_local! {
     static MESH_VS: std::cell::RefCell<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>> = const { std::cell::RefCell::new(None) };
     static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESH_COMPACT_MASK: std::cell::RefCell<Option<(Vec<bool>, Vec<bool>)>> = const { std::cell::RefCell::new(None) };
 }
 pub(super) fn mesh_fast_translation() -> bool {
-    MESH_INDEX_ONLY.get() || MESH_VS.with(|v| v.borrow().is_some())
+    MESH_INDEX_ONLY.get()
+        || MESH_VS.with(|v| v.borrow().is_some())
+        || MESH_COMPACT_MASK.with(|v| v.borrow().is_some())
 }
 pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
-    let _reset = MeshScopeReset(Some(MESH_VS_INDEXED.replace(true)), None, None);
+    let _reset = MeshScopeReset(Some(MESH_VS_INDEXED.replace(true)), None, None, None);
     f()
 }
 
@@ -566,7 +569,7 @@ pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
 /// the corner's vertex is read from the index word the compute step wrote, and the program
 /// runs as that vertex's thread, writing `plan`'s outputs instead of the buffer.
 pub(super) fn with_mesh_vertex<R>(plan: Vec<super::mesh_emu::UnpackOutput>, f: impl FnOnce() -> R) -> R {
-    let _reset = MeshScopeReset(None, Some(MESH_VS.replace(Some(std::rc::Rc::new(plan)))), None);
+    let _reset = MeshScopeReset(None, Some(MESH_VS.replace(Some(std::rc::Rc::new(plan)))), None, None);
     f()
 }
 
@@ -574,7 +577,19 @@ pub(super) fn with_mesh_vertex<R>(plan: Vec<super::mesh_emu::UnpackOutput>, f: i
 /// only, not their vertices ([`super::translate_mesh_index_only`]): the vertex program
 /// computes those ([`with_mesh_vertex`]).
 pub(super) fn with_mesh_index_only<R>(f: impl FnOnce() -> R) -> R {
-    let _reset = MeshScopeReset(None, None, Some(MESH_INDEX_ONLY.replace(true)));
+    let _reset = MeshScopeReset(None, None, Some(MESH_INDEX_ONLY.replace(true)), None);
+    f()
+}
+
+/// Runs `f` with slow-path emulated mesh programs storing only the vertex and
+/// per-primitive outputs marked `true` in `keep_vertex` / `keep_prim`.
+pub(super) fn with_mesh_compact_mask<R>(
+    keep_vertex: Vec<bool>,
+    keep_prim: Vec<bool>,
+    f: impl FnOnce() -> R,
+) -> R {
+    let prev = MESH_COMPACT_MASK.replace(Some((keep_vertex, keep_prim)));
+    let _reset = MeshScopeReset(None, None, None, Some(prev));
     f()
 }
 
@@ -582,6 +597,7 @@ struct MeshScopeReset(
     Option<bool>,
     Option<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>>,
     Option<bool>,
+    Option<Option<(Vec<bool>, Vec<bool>)>>,
 );
 
 impl Drop for MeshScopeReset {
@@ -589,6 +605,7 @@ impl Drop for MeshScopeReset {
         if let Some(v) = self.0 { MESH_VS_INDEXED.set(v); }
         if let Some(v) = self.1.take() { MESH_VS.set(v); }
         if let Some(v) = self.2 { MESH_INDEX_ONLY.set(v); }
+        if let Some(v) = self.3.take() { MESH_COMPACT_MASK.set(v); }
     }
 }
 
@@ -615,21 +632,26 @@ struct MeshEmuState {
     max_primitives: u32,
     topology: u8,
     vertex_sigs: Vec<SigElement>,
-    vertex_offsets: Vec<u32>,
+    vertex_offsets: Vec<Option<u32>>,
     vertex_dwords: u32,
     prim_sigs: Vec<SigElement>,
-    prim_offsets: Vec<u32>,
+    prim_offsets: Vec<Option<u32>>,
     prim_dwords: u32,
     reads_group_id: bool,
     vals: Option<MeshEmuVals>,
 }
 
-fn pack_offsets(sigs: &[SigElement]) -> (Vec<u32>, u32) {
+fn pack_offsets(sigs: &[SigElement], keep: Option<&[bool]>) -> (Vec<Option<u32>>, u32) {
     let mut offsets = Vec::with_capacity(sigs.len());
     let mut next = 0u32;
-    for e in sigs {
-        offsets.push(next);
-        next += u32::from(e.cols);
+    for (i, e) in sigs.iter().enumerate() {
+        let kept = keep.and_then(|m| m.get(i).copied()).unwrap_or(true);
+        if kept {
+            offsets.push(Some(next));
+            next += u32::from(e.cols);
+        } else {
+            offsets.push(None);
+        }
     }
     (offsets, next)
 }
@@ -4239,8 +4261,19 @@ impl<'a> Lower<'a> {
                 s.inputs.clear();
                 s.outputs.clear();
                 s.prims.clear();
-                let (vertex_offsets, vertex_dwords) = pack_offsets(&x.outputs);
-                let (prim_offsets, prim_dwords) = pack_offsets(&x.prims);
+                let (vertex_offsets, vertex_dwords, prim_offsets, prim_dwords) =
+                    MESH_COMPACT_MASK.with(|m| {
+                        let mask = m.borrow();
+                        let (kv, kp) = match mask.as_ref() {
+                            Some((v, p)) if v.len() == x.outputs.len() && p.len() == x.prims.len() => {
+                                (Some(v.as_slice()), Some(p.as_slice()))
+                            }
+                            _ => (None, None),
+                        };
+                        let (vo, vd) = pack_offsets(&x.outputs, kv);
+                        let (po, pd) = pack_offsets(&x.prims, kp);
+                        (vo, vd, po, pd)
+                    });
                 mesh_emu = Some(MeshEmuState {
                     threads,
                     max_vertices: ms.max_vertices,
@@ -5294,19 +5327,22 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
         let mesh_emu = self.mesh_emu.take().map(|m| {
-            let to_outputs = |sigs: Vec<SigElement>, offsets: Vec<u32>| {
+            let to_outputs = |sigs: Vec<SigElement>, offsets: Vec<Option<u32>>| {
                 sigs.into_iter()
                     .zip(offsets)
-                    .map(|(s, dword_offset)| super::MeshOutput {
-                        name: s.name,
-                        index: s.index,
-                        kind: s.kind,
-                        comp: s.comp,
-                        interp: s.interp,
-                        row: s.row,
-                        col: s.col,
-                        cols: s.cols,
-                        dword_offset,
+                    .filter_map(|(s, off)| {
+                        let dword_offset = off?;
+                        Some(super::MeshOutput {
+                            name: s.name,
+                            index: s.index,
+                            kind: s.kind,
+                            comp: s.comp,
+                            interp: s.interp,
+                            row: s.row,
+                            col: s.col,
+                            cols: s.cols,
+                            dword_offset,
+                        })
                     })
                     .collect()
             };
@@ -8511,7 +8547,7 @@ impl<'a> Lower<'a> {
             let m = self.mesh_emu.as_ref().expect("mesh emu");
             let v = m.vals.as_ref().expect("mesh emu init");
             let position = m.vertex_sigs.iter().position(|o| o.kind == 3 && o.cols == 4)
-                .map(|i| m.vertex_offsets[i]);
+                .and_then(|i| m.vertex_offsets[i]);
             let vertex = (v.flat_lt_verts, v.index_bytes, v.vertex_stride_bytes, m.vertex_dwords);
             let primitive = (v.flat_lt_prims, v.prim_offset_bytes, v.prim_stride_bytes, m.prim_dwords);
             self.mesh_emu_clear_record(uav, group_base, flat, vertex, position);
@@ -17441,7 +17477,6 @@ impl<'a> Lower<'a> {
         if (primitive && self.vs.is_some()) || (MESH_INDEX_ONLY.get() && (!primitive || MESH_VS_INDEXED.get())) { return Ok(()); }
         let mut items: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(stores.len());
         for &(id, col, value, half) in stores {
-            let x = self.i32_of(value)?;
             let slot = {
                 let m = self.mesh_emu.as_mut().expect("mesh emu");
                 let (sigs, offsets) = if primitive {
@@ -17449,10 +17484,17 @@ impl<'a> Lower<'a> {
                 } else {
                     (&mut m.vertex_sigs, &m.vertex_offsets)
                 };
+                let Some(base_off) = offsets[id] else {
+                    continue;
+                };
                 sigs[id].usage |= 1 << col;
-                offsets[id] + u32::from(col)
+                base_off + u32::from(col)
             };
+            let x = self.i32_of(value)?;
             items.push((slot, x, half));
+        }
+        if items.is_empty() {
+            return Ok(());
         }
         items.sort_by_key(|&(slot, _, _)| slot);
         let mut deduped: Vec<(u32, V, Option<bool>)> = Vec::with_capacity(items.len());

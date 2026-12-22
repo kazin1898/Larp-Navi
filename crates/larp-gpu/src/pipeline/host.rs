@@ -961,152 +961,35 @@ impl HostPipeline {
                     return None;
                 }
             };
-            let ms_dxil = &dxils[0];
-            let cs_code = D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ms_dxil.as_ptr().cast(),
-                BytecodeLength: ms_dxil.len(),
-            };
-            let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-                // SAFETY: borrowed pointer never released by desc.
-                pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
-                CS: cs_code,
-                ..Default::default()
-            };
-            let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[&ms_dxil[..]], "");
-            let cs_pso = match super::blobs::pipeline(&cs_name, "mesh-emu-cs", |cached| unsafe {
-                host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
-            }) {
-                Ok(pso) => pso,
-                Err(e) => {
-                    if e.code() != windows::Win32::Foundation::E_ABORT {
-                        tracing::warn!(error = %e, ?shaders, "mesh emulation: CS PSO refused");
-                        host.log_messages();
-                    }
-                    return None;
-                }
-            };
-            crate::host::name(&cs_pso, || format!("mesh-emu-cs {shaders:?}"));
-
-            // 2. Unpack vertex shader (`vs_6_6`) matched to the title's PS (if any).
+            let mut emu_meta = emu_meta;
             let ps_dxil = dxils.get(1).map(|d| &d[..]);
-            let unpack_vs = match larp_shader::emit::unpack_vertex_shader(&emu_meta, ps_dxil) {
-                Ok(vs) => vs,
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "mesh emulation: unpack vertex shader failed");
-                    return None;
-                }
-            };
-
-            if std::env::var_os("LARP_MESH_EMU_VALIDATE_VS").is_some_and(|v| v == "1") {
-                use larp_shader::emit::validator::Validator;
-                use std::sync::{Mutex, OnceLock, atomic::{AtomicUsize, Ordering}};
-                static VALIDATOR: OnceLock<Mutex<Result<Validator, String>>> = OnceLock::new();
-                static PASSED: AtomicUsize = AtomicUsize::new(0);
-                static FAILED: AtomicUsize = AtomicUsize::new(0);
-                let mut validator = VALIDATOR.get_or_init(|| {
-                    let v = Validator::load(Validator::default_path().as_deref());
-                    if let Err(e) = &v {
-                        tracing::warn!(error = %e, "mesh emulation: DXIL validator unavailable");
-                    }
-                    Mutex::new(v)
-                }).lock().unwrap_or_else(|e| e.into_inner());
-                if let Ok(v) = &mut *validator {
-                    let mut copy = unpack_vs.clone();
-                    match v.validate(&mut copy) {
-                        Ok(()) => {
-                            let n = PASSED.fetch_add(1, Ordering::Relaxed) + 1;
-                            if n == 1 || n % 1000 == 0 {
-                                tracing::info!(passed = n, failed = FAILED.load(Ordering::Relaxed),
-                                    "mesh emulation: unpack VS DXIL validation");
-                            }
-                        }
-                        Err(e) => {
-                            let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
-                            tracing::warn!(error = %e, failed = n, ?shaders,
-                                "mesh emulation: unpack VS DXIL validation failed");
-                        }
-                    }
-                }
-            }
-
-            // 3. Graphics root signature & PSO (unpack VS + optional title PS).
-            let mut gfx_params = Vec::new();
-            let mut gfx_ranges = Vec::new();
-            let mut gfx_samplers = Vec::new();
-            let mut gfx_bound = Vec::new();
-            for &(shader, visibility, sq) in stages.iter().skip(1) {
-                gfx_bound.push(push_stage(
-                    shader,
-                    visibility,
-                    sq,
-                    &mut gfx_params,
-                    &mut gfx_ranges,
-                    &mut gfx_samplers,
-                )?);
-            }
-            let gfx_srv_param = gfx_params.len() as u32;
-            gfx_params.push(D3D12_ROOT_PARAMETER1 {
-                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                        ShaderRegister: 0,
-                        RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
-                    },
-                },
-                ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
-            });
-            let (gfx_root, gfx_root_blob) = match root_signature(&host.device, &gfx_params, &gfx_samplers, false, D3D12_ROOT_SIGNATURE_FLAG_NONE) {
-                Ok(r) => r,
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "mesh emulation: GFX root signature refused");
-                    return None;
-                }
-            };
-            let vs_code = D3D12_SHADER_BYTECODE {
-                pShaderBytecode: unpack_vs.as_ptr().cast(),
-                BytecodeLength: unpack_vs.len(),
-            };
             let ps_code = D3D12_SHADER_BYTECODE {
                 pShaderBytecode: ps_dxil.map_or(std::ptr::null(), |d| d.as_ptr().cast()),
                 BytecodeLength: ps_dxil.map_or(0, |d| d.len()),
             };
-            let mut gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
-                // SAFETY: borrowed pointer never released by desc.
-                pRootSignature: unsafe { std::mem::transmute_copy(&gfx_root) },
-                VS: vs_code,
-                PS: ps_code,
-                ..Default::default()
-            };
-            gfx_desc.BlendState = host_blend(&g.blend, &g.targets);
-            gfx_desc.SampleMask = sample_mask;
-            gfx_desc.RasterizerState = g.rasterizer;
-            gfx_desc.DepthStencilState = g.depth;
-            gfx_desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
-            gfx_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-            gfx_desc.NumRenderTargets = g.targets.NumRenderTargets;
-            gfx_desc.RTVFormats = g.targets.RTFormats;
-            gfx_desc.DSVFormat = g.depth_format;
-            gfx_desc.SampleDesc = g.samples;
-            let gfx_name = super::blobs::name(
-                "mesh-emu-gfx",
-                &gfx_root_blob,
-                &[&unpack_vs, ps_dxil.unwrap_or(&[])],
-                &state,
-            );
-            let gfx_pso = match super::blobs::pipeline(&gfx_name, "mesh-emu-gfx", |cached| unsafe {
-                host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
-            }) {
-                Ok(pso) => pso,
-                Err(e) => {
-                    if e.code() != windows::Win32::Foundation::E_ABORT {
-                        tracing::warn!(error = %e, ?shaders, "mesh emulation: GFX PSO refused");
-                        host.log_messages();
-                    }
-                    return None;
+            let validate_mesh_dxil = |dxil: &mut Vec<u8>| -> Result<(), String> {
+                use larp_shader::emit::validator::Validator;
+                static FAST_VALIDATOR: std::sync::OnceLock<std::sync::Mutex<Option<Validator>>> =
+                    std::sync::OnceLock::new();
+                let mut validator_guard = FAST_VALIDATOR
+                    .get_or_init(|| match Validator::load(Validator::default_path().as_deref()) {
+                        Ok(v) => {
+                            tracing::info!("mesh fast: DXIL validator loaded");
+                            std::sync::Mutex::new(Some(v))
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "mesh fast: DXIL validator unavailable; relying on container hash and D3D12 PSO validation");
+                            std::sync::Mutex::new(None)
+                        }
+                    })
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(v) = validator_guard.as_mut() {
+                    v.validate(dxil)
+                } else {
+                    Ok(())
                 }
             };
-            crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
             let fast = (|| -> Option<FastMeshPipeline> {
                 if !crate::mesh_emu::fast_enabled(host) {
                     return None;
@@ -1127,7 +1010,7 @@ impl HostPipeline {
                         return no(why);
                     }
                 }
-                use larp_shader::emit::{self, validator::Validator};
+                use larp_shader::emit;
                 let (mut vs, indexed) = match emit::translate_mesh_vertex_indexed(&ms_shader.container, &emu_meta, ps_dxil) {
                     Ok(vs) => (vs, true),
                     Err(_) => match emit::translate_mesh_vertex(&ms_shader.container, &emu_meta, ps_dxil) {
@@ -1138,28 +1021,6 @@ impl HostPipeline {
                 if !mesh_fast_interface_matches(&ms_translated.host, &vs) {
                     return no("vertex form's interface differs");
                 }
-                static FAST_VALIDATOR: std::sync::OnceLock<std::sync::Mutex<Option<Validator>>> =
-                    std::sync::OnceLock::new();
-                let mut validator_guard = FAST_VALIDATOR
-                    .get_or_init(|| match Validator::load(Validator::default_path().as_deref()) {
-                        Ok(v) => {
-                            tracing::info!("mesh fast: DXIL validator loaded");
-                            std::sync::Mutex::new(Some(v))
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "mesh fast: DXIL validator unavailable; relying on container hash and D3D12 PSO validation");
-                            std::sync::Mutex::new(None)
-                        }
-                    })
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let mut validate_dxil = |dxil: &mut Vec<u8>| -> Result<(), String> {
-                    if let Some(v) = validator_guard.as_mut() {
-                        v.validate(dxil)
-                    } else {
-                        Ok(())
-                    }
-                };
                 let compatible = |cs: &larp_shader::emit::HostShader| {
                     mesh_fast_interface_matches(&ms_translated.host, cs)
                         && cs.mesh_emu.as_ref() == Some(&emu_meta)
@@ -1168,7 +1029,7 @@ impl HostPipeline {
                     emit::translate_mesh_indices_indexed(&ms_shader.container).ok()
                         .filter(compatible)
                         .and_then(|mut cs| {
-                            validate_dxil(&mut cs.dxil).ok()?;
+                            validate_mesh_dxil(&mut cs.dxil).ok()?;
                             Some(cs)
                         })
                 } else { None };
@@ -1181,12 +1042,11 @@ impl HostPipeline {
                             Err(e) => return no(&format!("index form: {e}")),
                         };
                         if !compatible(&cs) { return no("index form's interface differs"); }
-                        if let Err(e) = validate_dxil(&mut cs.dxil) { return no(&format!("index form invalid: {e}")); }
+                        if let Err(e) = validate_mesh_dxil(&mut cs.dxil) { return no(&format!("index form invalid: {e}")); }
                         cs
                     }
                 };
-                if let Err(e) = validate_dxil(&mut vs.dxil) { return no(&format!("vertex form invalid: {e}")); }
-                drop(validator_guard);
+                if let Err(e) = validate_mesh_dxil(&mut vs.dxil) { return no(&format!("vertex form invalid: {e}")); }
                 let descriptor = |kind, register, visibility| D3D12_ROOT_PARAMETER1 {
                     ParameterType: kind,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1198,9 +1058,10 @@ impl HostPipeline {
                     },
                     ShaderVisibility: visibility,
                 };
-                let cs_ib_param = cs_params.len() as u32;
-                cs_params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1, D3D12_SHADER_VISIBILITY_ALL));
-                let (cs_root, cs_blob) = match root_signature(&host.device, &cs_params, &cs_samplers, true, D3D12_ROOT_SIGNATURE_FLAG_NONE) {
+                let mut fast_cs_params = cs_params.clone();
+                let cs_ib_param = fast_cs_params.len() as u32;
+                fast_cs_params.push(descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1, D3D12_SHADER_VISIBILITY_ALL));
+                let (cs_root, cs_blob) = match root_signature(&host.device, &fast_cs_params, &cs_samplers, true, D3D12_ROOT_SIGNATURE_FLAG_NONE) {
                     Ok(r) => r,
                     Err(e) => return no(&format!("cs root signature: {e}")),
                 };
@@ -1286,6 +1147,178 @@ impl HostPipeline {
                     used: std::sync::atomic::AtomicBool::new(false),
                 })
             })();
+
+            // Compact slow-path mesh stream: strip vertex/primitive outputs the paired
+            // PS never reads (e.g. depth-only / shadow slow-path draws drop everything
+            // except SV_Position), cutting UAV/SRV bandwidth and relieving jumbo slots.
+            let mut compact_cs_dxil: Option<Vec<u8>> = None;
+            if fast.is_none()
+                && !ms_translated.replaced
+                && larp_shader::emit::compact_mesh_streams_enabled()
+                && let Ok(Some((keep_v, keep_p))) =
+                    larp_shader::emit::compact_output_mask(&emu_meta, ps_dxil)
+                && let Ok(mut compact_cs) =
+                    larp_shader::emit::translate_mesh_emu_compact(&ms_shader.container, keep_v, keep_p)
+                && mesh_fast_interface_matches(&ms_translated.host, &compact_cs)
+                && let Some(compact_emu) = compact_cs.mesh_emu.take()
+                && compact_emu.reads_group_id == emu_meta.reads_group_id
+                && compact_emu.group_bytes() < emu_meta.group_bytes()
+                && validate_mesh_dxil(&mut compact_cs.dxil).is_ok()
+            {
+                let old_bytes = emu_meta.group_bytes();
+                let new_bytes = compact_emu.group_bytes();
+                tracing::info!(
+                    shader = %ms_shader.hash,
+                    old_bytes,
+                    new_bytes,
+                    ps = ps_dxil.is_some(),
+                    "mesh emu compact stream accepted"
+                );
+                emu_meta = compact_emu;
+                compact_cs_dxil = Some(compact_cs.dxil);
+            }
+
+            let ms_dxil: &[u8] = compact_cs_dxil.as_deref().unwrap_or(&dxils[0]);
+            let cs_code = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: ms_dxil.as_ptr().cast(),
+                BytecodeLength: ms_dxil.len(),
+            };
+            let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                // SAFETY: borrowed pointer never released by desc.
+                pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
+                CS: cs_code,
+                ..Default::default()
+            };
+            let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[ms_dxil], "");
+            let cs_pso = match super::blobs::pipeline(&cs_name, "mesh-emu-cs", |cached| unsafe {
+                host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
+            }) {
+                Ok(pso) => pso,
+                Err(e) => {
+                    if e.code() != windows::Win32::Foundation::E_ABORT {
+                        tracing::warn!(error = %e, ?shaders, "mesh emulation: CS PSO refused");
+                        host.log_messages();
+                    }
+                    return None;
+                }
+            };
+            crate::host::name(&cs_pso, || format!("mesh-emu-cs {shaders:?}"));
+
+            // 2. Unpack vertex shader (`vs_6_6`) matched to the title's PS (if any).
+            let unpack_vs = match larp_shader::emit::unpack_vertex_shader(&emu_meta, ps_dxil) {
+                Ok(vs) => vs,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "mesh emulation: unpack vertex shader failed");
+                    return None;
+                }
+            };
+
+            if std::env::var_os("LARP_MESH_EMU_VALIDATE_VS").is_some_and(|v| v == "1") {
+                use larp_shader::emit::validator::Validator;
+                use std::sync::{Mutex, OnceLock, atomic::{AtomicUsize, Ordering}};
+                static VALIDATOR: OnceLock<Mutex<Result<Validator, String>>> = OnceLock::new();
+                static PASSED: AtomicUsize = AtomicUsize::new(0);
+                static FAILED: AtomicUsize = AtomicUsize::new(0);
+                let mut validator = VALIDATOR.get_or_init(|| {
+                    let v = Validator::load(Validator::default_path().as_deref());
+                    if let Err(e) = &v {
+                        tracing::warn!(error = %e, "mesh emulation: DXIL validator unavailable");
+                    }
+                    Mutex::new(v)
+                }).lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(v) = &mut *validator {
+                    let mut copy = unpack_vs.clone();
+                    match v.validate(&mut copy) {
+                        Ok(()) => {
+                            let n = PASSED.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n == 1 || n % 1000 == 0 {
+                                tracing::info!(passed = n, failed = FAILED.load(Ordering::Relaxed),
+                                    "mesh emulation: unpack VS DXIL validation");
+                            }
+                        }
+                        Err(e) => {
+                            let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
+                            tracing::warn!(error = %e, failed = n, ?shaders,
+                                "mesh emulation: unpack VS DXIL validation failed");
+                        }
+                    }
+                }
+            }
+
+            // 3. Graphics root signature & PSO (unpack VS + optional title PS).
+            let mut gfx_params = Vec::new();
+            let mut gfx_ranges = Vec::new();
+            let mut gfx_samplers = Vec::new();
+            let mut gfx_bound = Vec::new();
+            for &(shader, visibility, sq) in stages.iter().skip(1) {
+                gfx_bound.push(push_stage(
+                    shader,
+                    visibility,
+                    sq,
+                    &mut gfx_params,
+                    &mut gfx_ranges,
+                    &mut gfx_samplers,
+                )?);
+            }
+            let gfx_srv_param = gfx_params.len() as u32;
+            gfx_params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: 0,
+                        RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+            });
+            let (gfx_root, gfx_root_blob) = match root_signature(&host.device, &gfx_params, &gfx_samplers, false, D3D12_ROOT_SIGNATURE_FLAG_NONE) {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "mesh emulation: GFX root signature refused");
+                    return None;
+                }
+            };
+            let vs_code = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: unpack_vs.as_ptr().cast(),
+                BytecodeLength: unpack_vs.len(),
+            };
+            let mut gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: borrowed pointer never released by desc.
+                pRootSignature: unsafe { std::mem::transmute_copy(&gfx_root) },
+                VS: vs_code,
+                PS: ps_code,
+                ..Default::default()
+            };
+            gfx_desc.BlendState = host_blend(&g.blend, &g.targets);
+            gfx_desc.SampleMask = sample_mask;
+            gfx_desc.RasterizerState = g.rasterizer;
+            gfx_desc.DepthStencilState = g.depth;
+            gfx_desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+            gfx_desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+            gfx_desc.NumRenderTargets = g.targets.NumRenderTargets;
+            gfx_desc.RTVFormats = g.targets.RTFormats;
+            gfx_desc.DSVFormat = g.depth_format;
+            gfx_desc.SampleDesc = g.samples;
+            let gfx_name = super::blobs::name(
+                "mesh-emu-gfx",
+                &gfx_root_blob,
+                &[&unpack_vs, ps_dxil.unwrap_or(&[])],
+                &state,
+            );
+            let gfx_pso = match super::blobs::pipeline(&gfx_name, "mesh-emu-gfx", |cached| unsafe {
+                host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
+            }) {
+                Ok(pso) => pso,
+                Err(e) => {
+                    if e.code() != windows::Win32::Foundation::E_ABORT {
+                        tracing::warn!(error = %e, ?shaders, "mesh emulation: GFX PSO refused");
+                        host.log_messages();
+                    }
+                    return None;
+                }
+            };
+            crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,

@@ -130,7 +130,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use f16native::{F16Native, f16_native, f16_native_live, f16_native_setting};
 pub use sampler::StaticSampler;
 pub use lower::{bvh_fences_enabled, coherent_views_enabled, f16_hw_cvt_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna2, host_nvidia, host_uses_wave32, native_f16_enabled, ps_keep_waterfall_enabled, rdna_float_bits, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_ps_keep_waterfall_default};
-pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, mesh_position_guard_enabled, unpack_vertex_shader};
+pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, compact_mesh_streams_enabled, compact_output_mask, mesh_position_guard_enabled, unpack_vertex_shader};
 pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE,
@@ -524,6 +524,17 @@ pub struct UserData {
 /// shader container.
 pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
     lower::with_mesh_index_only(|| translate(container))
+}
+
+/// Slow-path emulated mesh compute shader writing only the vertex and
+/// per-primitive outputs marked `true` in `keep_vertex` / `keep_prim`
+/// (computed by [`compact_output_mask`]).
+pub fn translate_mesh_emu_compact(
+    container: &[u8],
+    keep_vertex: Vec<bool>,
+    keep_prim: Vec<bool>,
+) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_compact_mask(keep_vertex, keep_prim, || translate(container))
 }
 
 pub fn translate_mesh_indices_indexed(container: &[u8]) -> Result<HostShader, ShaderError> {
