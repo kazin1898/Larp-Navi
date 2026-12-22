@@ -423,6 +423,11 @@ fn same_user_data(a: &ResolvedStage, b: &ResolvedStage) -> bool {
     }
 }
 
+fn update_mesh_root<T: Copy + Eq>(previous: &mut Option<T>, current: T, reuse: bool) -> bool {
+    let old = previous.replace(current);
+    !reuse || old != Some(current)
+}
+
 fn changed_view(previous: Option<&[(u32, u8, u64)]>, index: usize, current: &(u32, u8, u64)) -> bool {
     previous.and_then(|v| v.get(index)) != Some(current)
 }
@@ -1061,6 +1066,8 @@ pub(crate) fn flush_batch(
     let mut cur_cs_root = 0usize;
     let mut cur_cs_pso = 0usize;
     let mut prev_cs: Option<&PendingMeshDraw> = None;
+    let mut prev_cs_output = None;
+    let mut prev_cs_address = None;
     unsafe {
         for &idx in &cs_order[..n_cs_items] {
             let item = &items[idx];
@@ -1095,9 +1102,11 @@ pub(crate) fn flush_batch(
                     _ => l.SetComputeRootShaderResourceView(param, va),
                 }
             }
-            prev_cs = Some(item);
             let out_uav_va = if item.indices_only() { bufs.dummy_uav_va } else { slot.output_va };
-            l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
+            let output = (item.cs_uav_param, out_uav_va);
+            if update_mesh_root(&mut prev_cs_output, output, delta && same_pipeline) {
+                l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
+            }
             if let Some(fast) = item.fast {
                 l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
             }
@@ -1106,12 +1115,16 @@ pub(crate) fn flush_batch(
             } else {
                 (item.direct_base, bufs.dummy_srv_va)
             };
-            if let Some(base_param) = item.cs_base_param {
-                l.SetComputeRoot32BitConstant(base_param, cs_base, 0);
+            let address = (item.cs_base_param, cs_base, item.cs_map_param, cs_map);
+            if update_mesh_root(&mut prev_cs_address, address, delta && same_pipeline) {
+                if let Some(base_param) = item.cs_base_param {
+                    l.SetComputeRoot32BitConstant(base_param, cs_base, 0);
+                }
+                if let Some(map_param) = item.cs_map_param {
+                    l.SetComputeRootShaderResourceView(map_param, cs_map);
+                }
             }
-            if let Some(map_param) = item.cs_map_param {
-                l.SetComputeRootShaderResourceView(map_param, cs_map);
-            }
+            prev_cs = Some(item);
             if item.direct_groups != 0 {
                 note_dred(list, || {
                     format!(
@@ -1247,6 +1260,8 @@ pub(crate) fn flush_batch(
     let mut cur_gfx_root = 0usize;
     let mut cur_gfx_pso = 0usize;
     let mut prev_gfx: Option<&PendingMeshDraw> = None;
+    let mut prev_gfx_output = None;
+    let mut prev_gfx_address = None;
     let ib_bytes = (bufs.compact_bytes - COMPACT_IB_OFFSET) as u32;
     unsafe {
         l.IASetPrimitiveTopology(
@@ -1292,18 +1307,26 @@ pub(crate) fn flush_batch(
                     }
                 }
             }
-            prev_gfx = Some(item);
             let out_srv_va = if item.indices_only() { bufs.dummy_srv_va } else { slot.output_va };
-            l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, out_srv_va);
+            let output = (item.gfx_srv_param, out_srv_va);
+            if update_mesh_root(&mut prev_gfx_output, output, delta && same_pipeline) {
+                l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, out_srv_va);
+            }
             if let Some(fast) = item.fast {
                 let (gfx_base, gfx_map) = if item.multi.is_some() {
                     (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
                 } else {
                     (item.direct_base, bufs.dummy_srv_va)
                 };
-                l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, gfx_base, 0);
-                l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, gfx_map);
+                let address = (fast.gfx_base_param, gfx_base, fast.gfx_map_param, gfx_map);
+                if update_mesh_root(&mut prev_gfx_address, address, delta && same_pipeline) {
+                    l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, gfx_base, 0);
+                    l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, gfx_map);
+                }
+            } else {
+                prev_gfx_address = None;
             }
+            prev_gfx = Some(item);
             if skip_draw() {
                 continue;
             }
@@ -2883,6 +2906,25 @@ mod tests {
         assert!(!same_stage_bindings(&a, &b));
         assert!(same_gfx_bindings(&GfxBindings::One(a.clone()), &GfxBindings::One(a)));
         assert!(!same_gfx_bindings(&GfxBindings::Zero, &GfxBindings::One(b)));
+    }
+
+    #[test]
+    fn mesh_root_delta_requires_matching_parameters_values_and_pipeline() {
+        let mut prior = None;
+        let a = (Some(2u32), 0u32, Some(3u32), 0x1_0000_0040u64);
+        assert!(update_mesh_root(&mut prior, a, true));
+        assert!(!update_mesh_root(&mut prior, a, true));
+        assert!(update_mesh_root(&mut prior, a, false));
+        for changed in [
+            (None, a.1, a.2, a.3),
+            (a.0, 1, a.2, a.3),
+            (a.0, a.1, Some(4), a.3),
+            (a.0, a.1, a.2, 0x40),
+        ] {
+            assert!(update_mesh_root(&mut prior, changed, true));
+            assert!(!update_mesh_root(&mut prior, changed, true));
+            assert!(update_mesh_root(&mut prior, a, true));
+        }
     }
 
     #[test]
