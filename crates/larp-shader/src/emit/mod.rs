@@ -384,6 +384,24 @@ fn shader_passes(value: Option<&str>, amd_fast: Option<&str>, amd: bool) -> u32 
     parsed.map_or(default, |n| n & all)
 }
 
+/// Whether NaN/Inf-safe non-strict `FMad` contraction and exact IEEE/DXIL
+/// float simplifications run even when `FAST_FP` (`nnan`/`ninf`) is off on AMD
+/// (`LARP_SAFE_FMAD`, on by default; `0` / `off` disables).
+pub fn safe_fmad_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_SAFE_FMAD")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
 /// Whether pixel-shader discard calls are deferred to a unified exit block.
 /// This is an opt-in workaround for an AMD RDNA 2 DXIL compiler miscompile;
 /// it leaves translations unchanged unless LARP_DEFER_DISCARDS=1.

@@ -273,3 +273,35 @@ fn hoisted_user_data_takes_the_first_root_indices_in_stage_order() {
         assert_eq!(unsafe { p.Anonymous.Constants.Num32BitValues }, dwords);
     }
 }
+
+#[test]
+fn root_descriptor_flags_marks_only_read_only_layer_metadata_srvs_static() {
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    assert_eq!(
+        super::root_descriptor_flags(
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            larp_shader::emit::SLOT_STRIDES,
+        ),
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+    );
+    assert_eq!(
+        super::root_descriptor_flags(
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            larp_shader::emit::SLOT_SHIFTS,
+        ),
+        D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
+    );
+    for (kind, slot) in [
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, larp_shader::emit::SLOT_MEMORY),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        (D3D12_ROOT_PARAMETER_TYPE_CBV, 0),
+        (D3D12_ROOT_PARAMETER_TYPE_UAV, larp_shader::emit::SLOT_STRIDES),
+        (D3D12_ROOT_PARAMETER_TYPE_UAV, larp_shader::emit::SLOT_SHIFTS),
+    ] {
+        assert_eq!(
+            super::root_descriptor_flags(kind, slot),
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+        );
+    }
+}

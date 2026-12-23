@@ -801,10 +801,7 @@ impl Module {
                 self.fold_quad_derivatives();
             }
         }
-        if self.fast_fp
-            && self.allow_fmad_contract
-            && passes & (FOLD | DEAD) == (FOLD | DEAD)
-        {
+        if self.allow_fmad_contract && passes & (FOLD | DEAD) == (FOLD | DEAD) {
             self.contract_non_strict_fmad();
         }
         if passes & (FOLD | DEAD) == (FOLD | DEAD) {
@@ -2430,6 +2427,55 @@ impl Module {
                         }
                         _ => return None,
                     }
+                } else if self.allow_fmad_contract
+                    && matches!(self.types[ty.0 as usize], TypeDef::Float)
+                {
+                    let fa = self.f32_value(a).filter(|x| x.is_finite());
+                    let fb = self.f32_value(b).filter(|x| x.is_finite());
+                    if let (Some(x), Some(y)) = (fa, fb) {
+                        let r = match op {
+                            Bin::Add => Some(x + y),
+                            Bin::Sub => Some(x - y),
+                            Bin::Mul => Some(x * y),
+                            Bin::SDiv if y != 0.0 => Some(x / y),
+                            _ => None,
+                        };
+                        if let Some(r) = r.filter(|r| r.is_finite()) {
+                            return Some(self.f32(r.to_bits()));
+                        }
+                    }
+                    match (op, fa, fb) {
+                        (Bin::Mul, None, Some(y)) => {
+                            if let Some(na) = self.negated_float(a) {
+                                let neg_y = self.f32((-y).to_bits());
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, na, neg_y);
+                                *changed = true;
+                            }
+                            return None;
+                        }
+                        (Bin::Mul, Some(x), None) => {
+                            if let Some(nb) = self.negated_float(b) {
+                                let neg_x = self.f32((-x).to_bits());
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, neg_x, nb);
+                                *changed = true;
+                            }
+                            return None;
+                        }
+                        // Exact IEEE-754 power-of-2 division -> reciprocal multiply
+                        // (mantissa == 0, normal reciprocal): 100% bit-exact for all inputs.
+                        (Bin::SDiv, None, Some(y))
+                            if y.is_normal() && (y.to_bits() & 0x007f_ffff) == 0 =>
+                        {
+                            let inv = 1.0f32 / y;
+                            if inv.is_normal() {
+                                let inv_v = self.f32(inv.to_bits());
+                                self.insts[i as usize].op = Op::Bin(Bin::Mul, a, inv_v);
+                                *changed = true;
+                            }
+                            return None;
+                        }
+                        _ => return None,
+                    }
                 }
                 // Floats: `x + 0.0`, `x * 1.0` and the like are not `x` for
                 // every `x` (a negative zero, a signalling NaN).
@@ -3957,23 +4003,57 @@ impl Module {
                             }
                             return None;
                         }
-                    } else if let (Some(ka), Some(kb), Some(kc)) =
-                        (self.float_k(a), self.float_k(b), self.float_k(c))
-                        && ka.is_finite()
-                        && kb.is_finite()
-                        && kc.is_finite()
-                    {
-                        let res = ka.mul_add(kb, kc);
-                        if res != 0.0
-                            || ((ka.is_sign_negative() ^ kb.is_sign_negative())
-                                == kc.is_sign_negative())
+                    } else {
+                        if let (Some(ka), Some(kb), Some(kc)) =
+                            (self.float_k(a), self.float_k(b), self.float_k(c))
+                            && ka.is_finite()
+                            && kb.is_finite()
+                            && kc.is_finite()
                         {
-                            return Some(self.f32(res.to_bits()));
+                            let res = ka.mul_add(kb, kc);
+                            if res != 0.0
+                                || ((ka.is_sign_negative() ^ kb.is_sign_negative())
+                                    == kc.is_sign_negative())
+                            {
+                                return Some(self.f32(res.to_bits()));
+                            }
+                        }
+                        if self.allow_fmad_contract {
+                            let fa = self.f32_value(a).filter(|x| x.is_finite());
+                            let fb = self.f32_value(b).filter(|x| x.is_finite());
+                            if let (Some(na), Some(nb)) =
+                                (self.negated_float(a), self.negated_float(b))
+                            {
+                                if let Op::Call(_, ref mut mut_args) = self.insts[i as usize].op {
+                                    mut_args[1] = na;
+                                    mut_args[2] = nb;
+                                    *changed = true;
+                                }
+                                return None;
+                            }
+                            if let (Some(na), Some(kb)) = (self.negated_float(a), fb) {
+                                let neg_k = self.f32((-kb).to_bits());
+                                if let Op::Call(_, ref mut mut_args) = self.insts[i as usize].op {
+                                    mut_args[1] = na;
+                                    mut_args[2] = neg_k;
+                                    *changed = true;
+                                }
+                                return None;
+                            }
+                            if let (Some(ka), Some(nb)) = (fa, self.negated_float(b)) {
+                                let neg_k = self.f32((-ka).to_bits());
+                                if let Op::Call(_, ref mut mut_args) = self.insts[i as usize].op {
+                                    mut_args[1] = neg_k;
+                                    mut_args[2] = nb;
+                                    *changed = true;
+                                }
+                                return None;
+                            }
                         }
                     }
                     return None;
                 }
-                if self.fast_fp
+                if (self.fast_fp || self.allow_fmad_contract)
                     && name == "dx.op.unary.f32"
                     && let &[opcode, a] = args.as_slice()
                 {
@@ -4510,10 +4590,10 @@ impl Module {
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
                 // Integer sums, products and bit operations whichever way
-                // round; float ones commute when fast_fp is enabled.
+                // round; float ones commute when fast_fp or safe_fmad is enabled.
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                     && (self.int_bits(inst.ty).is_some()
-                        || (self.fast_fp
+                        || ((self.fast_fp || self.allow_fmad_contract)
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half)));
                 let (a, b) = if commutes && b < a {
                     (*b, *a)
@@ -4534,7 +4614,7 @@ impl Module {
                     (name, key_args.len(), opcode),
                     ("dx.op.binary.i32", 3, Some(37..=40))
                         | ("dx.op.tertiary.i32", 4, Some(48 | 49))
-                ) || (self.fast_fp
+                ) || ((self.fast_fp || self.allow_fmad_contract)
                     && matches!(
                         (name, key_args.len(), opcode),
                         ("dx.op.binary.f32" | "dx.op.binary.f16", 3, Some(35 | 36))
@@ -5270,7 +5350,7 @@ impl Module {
                         types: &self.types,
                         funcs: &self.funcs,
                         consts: &self.consts,
-                        fast_fp: self.fast_fp,
+                        fast_fp: self.fast_fp || self.allow_fmad_contract,
                     };
                     match known.get_or_insert(&ctx, i) {
                         Lookup::Hit(first) if !kinds_apart(&index_kinds, i, first) => {
@@ -5322,7 +5402,7 @@ impl Module {
                             types: &self.types,
                             funcs: &self.funcs,
                             consts: &self.consts,
-                            fast_fp: self.fast_fp,
+                            fast_fp: self.fast_fp || self.allow_fmad_contract,
                         };
                         if let Lookup::Hit(first) = read.get_or_insert(&ctx, i)
                             && !kinds_apart(&index_kinds, i, first)
@@ -7345,20 +7425,23 @@ impl Module {
             if !reached[b] {
                 continue;
             }
-            for pos in 0..self.blocks[b].body.len() {
+            let mut pos = 0usize;
+            while pos < self.blocks[b].body.len() {
                 let i = self.blocks[b].body[pos];
-                if strict_fp[i as usize]
+                if strict_fp.get(i as usize).copied().unwrap_or(true)
                     || !matches!(self.types[self.insts[i as usize].ty.0 as usize], TypeDef::Float)
                 {
+                    pos += 1;
                     continue;
                 }
+                let mut inserted_neg = false;
                 let fmad_operands = match self.insts[i as usize].op {
                     Op::Bin(Bin::Add, a, b_op) => {
                         let single_mul = |v: V| -> Option<(V, V)> {
                             let V::Inst(mi) = v else { return None };
-                            if uses[mi as usize] != 1
-                                || def_block[mi as usize] != b
-                                || strict_fp[mi as usize]
+                            if uses.get(mi as usize).copied().unwrap_or(0) != 1
+                                || def_block.get(mi as usize).copied().unwrap_or(usize::MAX) != b
+                                || strict_fp.get(mi as usize).copied().unwrap_or(true)
                             {
                                 return None;
                             }
@@ -7378,9 +7461,9 @@ impl Module {
                     Op::Bin(Bin::Sub, a, b_op) => {
                         let single_mul = |v: V| -> Option<(V, V)> {
                             let V::Inst(mi) = v else { return None };
-                            if uses[mi as usize] != 1
-                                || def_block[mi as usize] != b
-                                || strict_fp[mi as usize]
+                            if uses.get(mi as usize).copied().unwrap_or(0) != 1
+                                || def_block.get(mi as usize).copied().unwrap_or(usize::MAX) != b
+                                || strict_fp.get(mi as usize).copied().unwrap_or(true)
                             {
                                 return None;
                             }
@@ -7389,17 +7472,44 @@ impl Module {
                                 _ => None,
                             }
                         };
-                        if let Some((x, y)) = single_mul(a)
-                            && let Some(kb) = self.f32_value(b_op).filter(|v| v.is_finite())
-                        {
-                            Some((x, y, self.f32((-kb).to_bits())))
+                        if let Some((x, y)) = single_mul(a) {
+                            if let Some(kb) = self.f32_value(b_op).filter(|v| v.is_finite()) {
+                                Some((x, y, self.f32((-kb).to_bits())))
+                            } else if let Some(nb) = self.negated_float(b_op) {
+                                Some((x, y, nb))
+                            } else {
+                                // `fsub -0.0, b_op` folds into RDNA1's free VOP3 `neg` modifier on `v_fma_f32`.
+                                let f32t = self.float();
+                                let neg_zero = self.f32(0x8000_0000);
+                                let neg_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: f32t,
+                                    op: Op::Bin(Bin::Sub, neg_zero, b_op),
+                                });
+                                self.blocks[b].body.insert(pos, neg_id);
+                                inserted_neg = true;
+                                Some((x, y, V::Inst(neg_id)))
+                            }
                         } else if let Some((x, y)) = single_mul(b_op) {
                             if let Some(kx) = self.f32_value(x).filter(|v| v.is_finite()) {
                                 Some((self.f32((-kx).to_bits()), y, a))
                             } else if let Some(ky) = self.f32_value(y).filter(|v| v.is_finite()) {
                                 Some((x, self.f32((-ky).to_bits()), a))
+                            } else if let Some(nx) = self.negated_float(x) {
+                                Some((nx, y, a))
+                            } else if let Some(ny) = self.negated_float(y) {
+                                Some((x, ny, a))
                             } else {
-                                None
+                                let f32t = self.float();
+                                let neg_zero = self.f32(0x8000_0000);
+                                let neg_id = self.insts.len() as u32;
+                                self.insts.push(Inst {
+                                    ty: f32t,
+                                    op: Op::Bin(Bin::Sub, neg_zero, x),
+                                });
+                                self.blocks[b].body.insert(pos, neg_id);
+                                inserted_neg = true;
+                                Some((V::Inst(neg_id), y, a))
                             }
                         } else {
                             None
@@ -7421,6 +7531,10 @@ impl Module {
                     });
                     self.insts[i as usize].op = Op::Call(fmad_fn, vec![k46, x, y, z]);
                 }
+                if inserted_neg {
+                    pos += 1;
+                }
+                pos += 1;
             }
         }
     }
@@ -17381,5 +17495,108 @@ mod pr3145_tests {
         assert_eq!(sel2, 1, "at bits=2, finite*finite of unknown sign must stay guarded");
         assert_eq!(cmp2, 2);
         let _ = f_unk2;
+    }
+
+    #[test]
+    fn safe_fmad_and_exact_float_opts_run_without_fast_fp() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ty = s.t.f32;
+        let i8t = s.m.int(8);
+        let ptr = s.m.global("args", ty, 3);
+        let a = s.m.load(b, ptr);
+        let x = s.m.load(b, ptr);
+        let y = s.m.load(b, ptr);
+        let c = s.m.load(b, ptr);
+
+        // Strict SV_Position output (sigId 0): must NOT contract.
+        let pos_mul = s.m.bin(b, Bin::Mul, a, x);
+        let pos_add = s.m.bin(b, Bin::Add, pos_mul, c);
+
+        // Non-strict Add(Mul), Sub(Mul, c), Sub(a, Mul): ALL must contract to FMad without fast_fp.
+        let m1 = s.m.bin(b, Bin::Mul, x, y);
+        let fma_add = s.m.bin(b, Bin::Add, m1, c);
+
+        let m2 = s.m.bin(b, Bin::Mul, a, y);
+        let fma_sub_l = s.m.bin(b, Bin::Sub, m2, c);
+
+        let m3 = s.m.bin(b, Bin::Mul, c, y);
+        let fma_sub_r = s.m.bin(b, Bin::Sub, a, m3);
+
+        // Exact power-of-2 div -> mul; non-power-of-2 div stays SDiv.
+        let k4 = s.m.f32(4.0f32.to_bits());
+        let k3 = s.m.f32(3.0f32.to_bits());
+        let div_pow2 = s.m.bin(b, Bin::SDiv, x, k4);
+        let div_three = s.m.bin(b, Bin::SDiv, x, k3);
+
+        // Exact Saturate / FAbs folds + float CSE commutativity.
+        let zero = s.m.f32(0);
+        let neg_zero = s.m.f32(0x8000_0000);
+        let neg_x = s.m.bin(b, Bin::Sub, neg_zero, x);
+        let abs_neg = s.op(b, "unary.f32", Attr::ReadNone, ty, 6, &[neg_x]);
+        let mx0 = s.op(b, "binary.f32", Attr::ReadNone, ty, 35, &[x, zero]);
+        let sat_mx = s.op(b, "unary.f32", Attr::ReadNone, ty, 7, &[mx0]);
+        let comm1 = s.m.bin(b, Bin::Mul, a, c);
+        let comm2 = s.m.bin(b, Bin::Mul, c, a);
+
+        let k0 = s.m.i32(0);
+        let k1 = s.m.i32(1);
+        let c0 = s.m.int_const(i8t, 0);
+        let c1 = s.m.int_const(i8t, 1);
+        let c2 = s.m.int_const(i8t, 2);
+        let c3 = s.m.int_const(i8t, 3);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[k0, k0, c0, pos_add]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[k1, k0, c0, fma_add]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[k1, k0, c1, fma_sub_l]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[k1, k0, c2, fma_sub_r]);
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[k1, k0, c3, div_pow2]);
+        s.m.store(b, ptr, div_three);
+        s.m.store(b, ptr, abs_neg);
+        s.m.store(b, ptr, sat_mx);
+        s.m.store(b, ptr, comm1);
+        s.m.store(b, ptr, comm2);
+        s.m.terminate(b, Term::Ret);
+
+        // AMD default: fast_fp = false, allow_fmad_contract = true!
+        s.m.set_fast_fp(false);
+        s.m.set_strict_outputs(vec![0]);
+        s.m.set_allow_fmad_contract(true);
+        s.m.optimise(FOLD | DEAD | REUSE);
+
+        let is_fmad = |v: V| -> bool {
+            matches!(
+                s.m.call_args(v, "dx.op.tertiary.f32"),
+                Some([op, _, _, _]) if s.m.int_value(*op) == Some(46)
+            )
+        };
+        let V::Inst(pa) = pos_add else { unreachable!() };
+        assert!(matches!(s.m.insts[pa as usize].op, Op::Bin(Bin::Add, ..)), "SV_Position must stay unfused");
+        assert!(is_fmad(fma_add), "Add(Mul) must contract to FMad without fast_fp");
+        assert!(is_fmad(fma_sub_l), "Sub(Mul, c) must contract to FMad without fast_fp");
+        assert!(is_fmad(fma_sub_r), "Sub(a, Mul) must contract to FMad without fast_fp");
+
+        let V::Inst(dp2) = div_pow2 else { unreachable!() };
+        assert!(matches!(s.m.insts[dp2 as usize].op, Op::Bin(Bin::Mul, _, _)), "x / 4.0 must fold to x * 0.25");
+        let V::Inst(d3) = div_three else { unreachable!() };
+        assert!(matches!(s.m.insts[d3 as usize].op, Op::Bin(Bin::SDiv, _, _)), "x / 3.0 must stay exact SDiv without fast_fp");
+
+        assert_eq!(s.m.unary_float_arg(abs_neg, 6), Some(x), "FAbs(-x) -> FAbs(x)");
+        assert_eq!(s.m.unary_float_arg(sat_mx, 7), Some(x), "Saturate(FMax(x, 0)) -> Saturate(x)");
+
+        // Commutative float CSE: comm1 and comm2 must store the exact same value.
+        let stored: Vec<V> = s.m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match s.m.insts[id as usize].op {
+                Op::Store(_, v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        let n = stored.len();
+        assert_eq!(stored[n - 2], stored[n - 1], "a * c and c * a must CSE");
+
+        // Bitcode writes cleanly without fast-math flags.
+        let _bc = s.m.write();
     }
 }

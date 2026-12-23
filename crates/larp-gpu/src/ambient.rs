@@ -545,6 +545,18 @@ float3 seen(int2 p, float2 size) {
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 
+// Fast hoisted variants of `seen` with precomputed screen-to-view linear factors.
+float seen_z_fast(int2 p, int2 max_p) {
+    float d = depth.Load(int3(clamp(p, int2(0, 0), max_p), 0));
+    return min(near / max(d, 1e-7), 1000.0);
+}
+
+float3 seen_fast(int2 p, int2 max_p, float2 xy_scale, float2 xy_bias) {
+    float z = seen_z_fast(p, max_p);
+    float2 xy = (float2(p) * xy_scale + xy_bias) * z;
+    return float3(xy, z);
+}
+
 
 bool finite1(float v) { return (asuint(v) & 0x7f800000u) != 0x7f800000u; }
 bool finite3(float3 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
@@ -965,15 +977,39 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+// Precomputed 12-tap Vogel spiral offsets: `(cos(i * 2.399963), sin(i * 2.399963)) * sqrt((i + 0.5) / 12.0)`
+// eliminating 24 transcendental sin/cos + 12 sqrt calls per pixel in `raise`.
+static const float2 RAISE_AO_TAPS[12] = {
+    float2( 0.20412415,  0.00000000),
+    float2(-0.26069921,  0.23882194),
+    float2( 0.03990399, -0.45468781),
+    float2( 0.32859484,  0.42859316),
+    float2(-0.60301149, -0.10666367),
+    float2( 0.57122462, -0.36336727),
+    float2(-0.19106262,  0.71074731),
+    float2(-0.36438013, -0.70158900),
+    float2( 0.79055720,  0.28870858),
+    float2(-0.82244178,  0.33949400),
+    float2( 0.39646968, -0.84723774),
+    float2( 0.29298481,  0.93407346),
+};
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
+    float2 size = float2(width, height);
+    float2 inv_size = 1.0 / size;
+    int2 max_p = int2(int(width) - 1, int(height) - 1);
+    float tan_x = tan_y * (size.x * inv_size.y);
+    float2 xy_scale = float2(2.0 * tan_x * inv_size.x, -2.0 * tan_y * inv_size.y);
+    float2 xy_bias = float2(tan_x * (inv_size.x - 1.0), tan_y * (1.0 - inv_size.y));
     int2 p = int2(at.xy);
-    float3 c = seen(p, size);
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 c = seen_fast(p, max_p, xy_scale, xy_bias);
+    float3 l = seen_fast(p + int2(-1, 0), max_p, xy_scale, xy_bias);
+    float3 r = seen_fast(p + int2(1, 0), max_p, xy_scale, xy_bias);
+    float3 u = seen_fast(p + int2(0, -1), max_p, xy_scale, xy_bias);
+    float3 d = seen_fast(p + int2(0, 1), max_p, xy_scale, xy_bias);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -985,15 +1021,22 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
         const int N = 12;
+        float sn, cs;
+        sincos(noise * 6.2831853, sn, cs);
+        float2 rot_x = float2(cs, sn) * px;
+        float2 rot_y = float2(-sn, cs) * px;
+        float bias = 0.004 * c.z + 0.005;
+        float inv_r2 = 1.0 / (radius * radius);
+        [unroll]
         for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+            float2 t = RAISE_AO_TAPS[i];
+            float2 o = t.x * rot_x + t.y * rot_y;
+            float3 v = seen_fast(p + int2(round(o)), max_p, xy_scale, xy_bias) - c;
             float vv = dot(v, v);
-            float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            float over = dot(v, n) - bias;
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
         }
-        open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.55);
+        open = max(saturate(1.0 - strength * (2.0 / 12.0) * sum), 0.55);
     }
     open = isnan(open) || isinf(open) ? 1.0 : saturate(open);
     float3 found;
@@ -1012,17 +1055,21 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
     uint2 grid = ready_grid();
-    float2 g = (float2(p) + 0.5) / size * float2(grid) - 0.5 + (noise - 0.5) * 0.5;
+    float2 grid_f = float2(grid);
+    float2 cell_to_px = size / grid_f;
+    float inv_cz = 1.0 / c.z;
+    float2 g = (float2(p) + 0.5) * inv_size * grid_f - 0.5 + (noise - 0.5) * 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
     float4 traced = 0;
     float sum = 0;
+    [unroll]
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
+        float z = seen_z_fast(int2((float2(q) + 0.5) * cell_to_px), max_p);
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
+        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) * inv_cz);
         uint at0 = (q.y * grid.x + q.x) * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];

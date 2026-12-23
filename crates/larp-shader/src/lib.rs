@@ -165,4 +165,5 @@ pub const SWITCHES: &[&str] = &[
     "LARP_LOOP_SHAPE",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
+    "LARP_SAFE_FMAD",
 ];

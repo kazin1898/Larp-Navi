@@ -875,7 +875,7 @@ impl HostPipeline {
                                 Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                     ShaderRegister: u32::from(slot),
                                     RegisterSpace: ROOT_CBV_SPACE,
-                                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                    Flags: root_descriptor_flags(kind, slot),
                                 },
                             },
                             ShaderVisibility: visibility,
@@ -1078,7 +1078,13 @@ impl HostPipeline {
                         Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                             ShaderRegister: register,
                             RegisterSpace: emit::MESH_EMU_SPACE,
-                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                            Flags: if kind == D3D12_ROOT_PARAMETER_TYPE_SRV
+                                && visibility == D3D12_SHADER_VISIBILITY_VERTEX
+                            {
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+                            } else {
+                                D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE
+                            },
                         },
                     },
                     ShaderVisibility: visibility,
@@ -1292,7 +1298,7 @@ impl HostPipeline {
                     Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                         ShaderRegister: 0,
                         RegisterSpace: larp_shader::emit::MESH_EMU_SPACE,
-                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
                     },
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
@@ -1485,7 +1491,7 @@ impl HostPipeline {
                             Descriptor: D3D12_ROOT_DESCRIPTOR1 {
                                 ShaderRegister: u32::from(slot),
                                 RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                                Flags: root_descriptor_flags(kind, slot),
                             },
                         },
                         ShaderVisibility: visibility,
@@ -2050,6 +2056,29 @@ fn mesh_pipeline(
         stream_pipeline(device, &mut stream, name, "mesh")
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
+    }
+}
+
+/// Root-descriptor flags for a non-tabled root parameter (upstream PR #5497):
+/// - Provably read-only layer metadata root SRVs (`SLOT_STRIDES`, `SLOT_SHIFTS`)
+///   use `DATA_STATIC_WHILE_SET_AT_EXECUTE` so AMD `amdxc64` can cache metadata
+///   loads in scalar cache without volatile coherence overhead.
+/// - Title root CBVs, `SLOT_MEMORY`, title/RTAS root SRVs, and all UAVs remain
+///   `DATA_VOLATILE`.
+fn root_descriptor_flags(
+    kind: D3D12_ROOT_PARAMETER_TYPE,
+    slot: u8,
+) -> D3D12_ROOT_DESCRIPTOR_FLAGS {
+    match kind {
+        D3D12_ROOT_PARAMETER_TYPE_SRV
+            if matches!(
+                slot,
+                larp_shader::emit::SLOT_STRIDES | larp_shader::emit::SLOT_SHIFTS
+            ) =>
+        {
+            D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        }
+        _ => D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
     }
 }
 
