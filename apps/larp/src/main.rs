@@ -45,12 +45,25 @@ use clap::{Parser, Subcommand, ValueEnum};
 /// address the OS picks when that range is taken, so its blocks normally
 /// lie above 2^40 as the system heap's do: the same exposure, not a
 /// guarantee. Freed pages are scheduled for decommit once
-/// `MIMALLOC_PURGE_DELAY` (1000 ms by default) has passed, and that expiry
-/// is checked while the allocator runs or collects, so idle time alone
-/// does not promise the memory back.
+/// `MIMALLOC_PURGE_DELAY` (defaulted to 200 ms below, overridable via env)
+/// has passed, and `MIMALLOC_PAGE_COMMIT_ON_DEMAND` defaults to 1 to keep
+/// Windows commit charge lower on 16 GiB systems.
 #[cfg(not(feature = "diagnostics"))]
 #[global_allocator]
 static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn tune_allocator() {
+    unsafe extern "C" {
+        fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
+    }
+    // SAFETY: option ids verified against libmimalloc-sys 0.1.49 (mimalloc v3):
+    // mi_option_purge_delay = 15, mi_option_page_commit_on_demand = 40.
+    // `mi_option_set_default` yields to `MIMALLOC_*` env vars when set.
+    unsafe {
+        mi_option_set_default(15, 200);
+        mi_option_set_default(40, 1);
+    }
+}
 
 /// In diagnostics builds every block of ours is counted on its way to
 /// mimalloc (`larp_gpu` `copystat`'s memory lines). Only this binary's own
@@ -232,6 +245,7 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 }
 
 fn main() -> Result<()> {
+    tune_allocator();
     agility::choose();
     larp_core::logging::init();
     // Before any D3D12 device (the request removes devices made before it),

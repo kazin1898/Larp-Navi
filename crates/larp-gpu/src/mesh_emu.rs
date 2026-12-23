@@ -2146,6 +2146,7 @@ fn mesh_pool_bytes(size: u64, compact_size: u64, slots: usize) -> u64 {
         .saturating_mul(slots as u64)
 }
 
+#[cfg(test)]
 fn mesh_pool_allowed(size: u64, compact_size: u64, slots: usize, memory: u64) -> bool {
     let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
     mesh_pool_bytes(size, compact_size, slots) <= allowance
