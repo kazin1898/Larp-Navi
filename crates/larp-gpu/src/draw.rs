@@ -6439,7 +6439,7 @@ impl State {
                 if batch_ok
                     && crate::mesh_emu::fast_batch_enabled()
                     && crate::mesh_emu::batch_enabled()
-                    && (!fast.compacted || bufs.has_fast_pool())
+                    && (!fast.compacted || bufs.has_fast_arena() || bufs.has_fast_pool())
                 {
                     return self.push_mesh_fast(list, p, emu, fast, bufs, total, 0, 0, fast_cap, None);
                 }
@@ -6489,6 +6489,8 @@ impl State {
                 };
                 list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                     slot_index: slot.index,
+                    arena_draw: None,
+                    arena_direct_start: 0,
                     direct_groups: total,
                     direct_base: 0,
                     args_base: 0,
@@ -6522,6 +6524,8 @@ impl State {
                     };
                     list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                         slot_index: slot.index,
+                        arena_draw: None,
+                        arena_direct_start: 0,
                         direct_groups: count,
                         direct_base: base,
                         args_base: 0,
@@ -6671,8 +6675,13 @@ impl State {
                 false,
             );
             unsafe {
-                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
-                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+                if fast.indices_only {
+                    l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.compact_va);
+                    l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, bufs.dummy_uav_va);
+                } else {
+                    l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                    l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+                }
                 if let Some(param) = emu.cs_base_param {
                     l.SetComputeRoot32BitConstant(param, base, 0);
                 }
@@ -6781,9 +6790,11 @@ impl State {
             indices_only: fast.indices_only,
             compacted: fast.compacted,
         };
-        let item = |slot_index: usize, groups: u32, base: u32, cs_binding: crate::mesh_emu::ResolvedStage, gfx_bindings: crate::mesh_emu::GfxBindings| {
+        let item = |slot_index: usize, arena_draw: Option<u16>, groups: u32, base: u32, cs_binding: crate::mesh_emu::ResolvedStage, gfx_bindings: crate::mesh_emu::GfxBindings| {
             crate::mesh_emu::PendingMeshDraw {
                 slot_index,
+                arena_draw,
+                arena_direct_start: 0,
                 direct_groups: groups,
                 direct_base: base,
                 args_base,
@@ -6807,6 +6818,7 @@ impl State {
                 multi,
             }
         };
+        let use_arena = fast.indices_only && multi.is_none() && bufs.has_fast_arena();
         let small_cap = if fast.indices_only {
             bufs.fast_small_group_cap(emu.info.max_primitives)
         } else {
@@ -6824,8 +6836,13 @@ impl State {
             }
         };
         if direct_groups == 0 {
-            let slot = next_slot(0);
-            list.mesh_emu_push(item(slot.index, 0, 0, cs_binding, gfx_bindings));
+            if use_arena {
+                list.mesh_emu_push(item(0, Some(0), 0, 0, cs_binding, gfx_bindings));
+                crate::mesh_emu::STAT_FAST_ARENA.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let slot = next_slot(0);
+                list.mesh_emu_push(item(slot.index, None, 0, 0, cs_binding, gfx_bindings));
+            }
             crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
             if fast.compacted {
@@ -6835,9 +6852,16 @@ impl State {
             let mut base = 0u32;
             while base < direct_groups {
                 let count = (direct_groups - base).min(cap);
-                let slot = next_slot(count);
-                list.mesh_emu_push(item(slot.index, count, base, cs_binding.clone(), gfx_bindings.clone()));
+                if use_arena {
+                    list.mesh_emu_push(item(0, Some(0), count, base, cs_binding.clone(), gfx_bindings.clone()));
+                } else {
+                    let slot = next_slot(count);
+                    list.mesh_emu_push(item(slot.index, None, count, base, cs_binding.clone(), gfx_bindings.clone()));
+                }
                 base += count;
+            }
+            if use_arena {
+                crate::mesh_emu::STAT_FAST_ARENA.fetch_add(1, Ordering::Relaxed);
             }
             crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
@@ -6957,8 +6981,13 @@ impl State {
             return false;
         }
         unsafe {
-            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
-            l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+            if fast.indices_only {
+                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.compact_va);
+                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, bufs.dummy_uav_va);
+            } else {
+                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+            }
             if let Some(param) = emu.cs_base_param {
                 l.SetComputeRoot32BitConstant(param, base, 0);
             }
@@ -7102,7 +7131,9 @@ impl State {
                     if batch_ok
                         && crate::mesh_emu::fast_batch_enabled()
                         && crate::mesh_emu::batch_enabled()
-                        && (!fast.compacted || bufs.has_fast_pool())
+                        && (!fast.compacted
+                            || (multi.is_none() && bufs.has_fast_arena())
+                            || bufs.has_fast_pool())
                     {
                         return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap, multi);
                     }
@@ -7156,6 +7187,8 @@ impl State {
             };
             list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                 slot_index: slot.index,
+                arena_draw: None,
+                arena_direct_start: 0,
                 direct_groups: 0,
                 direct_base: 0,
                 args_base,

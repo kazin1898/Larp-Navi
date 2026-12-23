@@ -5388,6 +5388,12 @@ struct Deferred {
     mesh_emu_batch_ind: u8,
     mesh_emu_batch_ind_idx: u8,
     mesh_emu_fast_pool_state: u8,
+    mesh_emu_arena_idx: u8,
+    mesh_emu_arena_ib: u8,
+    mesh_emu_arena_hdr: u8,
+    mesh_emu_arena_disp: u8,
+    mesh_emu_arena_count: u16,
+    mesh_emu_arena_direct_indices: u32,
     mesh_emu_title_args_clean: bool,
     mesh_emu_map_srv: u128,
     mesh_emu_compact_read: u128,
@@ -5447,6 +5453,12 @@ impl Deferred {
             mesh_emu_batch_ind,
             mesh_emu_batch_ind_idx,
             mesh_emu_fast_pool_state,
+            mesh_emu_arena_idx,
+            mesh_emu_arena_ib,
+            mesh_emu_arena_hdr,
+            mesh_emu_arena_disp,
+            mesh_emu_arena_count,
+            mesh_emu_arena_direct_indices,
             mesh_emu_title_args_clean,
             mesh_emu_map_srv,
             mesh_emu_compact_read,
@@ -5490,6 +5502,12 @@ impl Deferred {
         *mesh_emu_batch_ind = 0;
         *mesh_emu_batch_ind_idx = 0;
         *mesh_emu_fast_pool_state = 0;
+        *mesh_emu_arena_idx = 0;
+        *mesh_emu_arena_ib = 0;
+        *mesh_emu_arena_hdr = 0;
+        *mesh_emu_arena_disp = 0;
+        *mesh_emu_arena_count = 0;
+        *mesh_emu_arena_direct_indices = 0;
         *mesh_emu_title_args_clean = false;
         *mesh_emu_map_srv = 0;
         *mesh_emu_compact_read = 0;
@@ -13144,15 +13162,42 @@ impl HostList {
 
     /// Stash an emulated mesh draw for batched 3-phase processing on
     /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
-    /// would collide or the batch reached `RING` items.
+    /// would collide, the arena draw/direct budget is full, or the batch
+    /// reached its limit.
     pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
-        let bit = 1u128 << item.slot_index;
+        let is_arena = item.arena_draw.is_some();
+        let direct_need = if is_arena && item.direct_groups != 0 {
+            item.direct_groups
+                .saturating_mul(item.max_primitives)
+                .saturating_mul(3)
+        } else {
+            0
+        };
+        let max_direct = if direct_need > 0 {
+            crate::mesh_emu::buffers().map_or(0, |b| b.fast_arena_max_indices() / 2)
+        } else {
+            0
+        };
+        let bit = if is_arena { 0 } else { 1u128 << item.slot_index };
         let mut d = self.deferred();
-        if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit() {
+        let need_flush = if is_arena {
+            usize::from(d.mesh_emu_arena_count) >= crate::mesh_emu::arena_batch_limit()
+                || (direct_need > 0
+                    && d.mesh_emu_arena_direct_indices > 0
+                    && d.mesh_emu_arena_direct_indices.saturating_add(direct_need) > max_direct)
+                || d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
+        } else {
+            (d.mesh_emu_batch_mask & bit) != 0
+                || d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
+                || (d.mesh_emu_arena_count == 0 && d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit())
+        };
+        if need_flush {
             crate::mesh_emu::STAT_FLUSH_COLLISION.fetch_add(1, Ordering::Relaxed);
             let mut items = std::mem::take(&mut d.mesh_emu_batch);
             let mut tail = std::mem::take(&mut d.mesh_emu_om_tail);
             d.mesh_emu_batch_mask = 0;
+            d.mesh_emu_arena_count = 0;
+            d.mesh_emu_arena_direct_indices = 0;
             drop(d);
             if !items.is_empty() || !tail.is_empty() {
                 crate::mesh_emu::flush_batch(self, &items, &tail);
@@ -13171,7 +13216,16 @@ impl HostList {
         if !d.mesh_emu_om_tail.is_empty() {
             item.pre_om = std::mem::take(&mut d.mesh_emu_om_tail);
         }
-        d.mesh_emu_batch_mask |= bit;
+        if is_arena {
+            item.arena_draw = Some(d.mesh_emu_arena_count);
+            d.mesh_emu_arena_count += 1;
+            if direct_need > 0 {
+                item.arena_direct_start = d.mesh_emu_arena_direct_indices;
+                d.mesh_emu_arena_direct_indices = d.mesh_emu_arena_direct_indices.saturating_add(direct_need);
+            }
+        } else {
+            d.mesh_emu_batch_mask |= bit;
+        }
         d.mesh_emu_batch.push(item);
         self.mesh_emu_holding.store(true, Ordering::Relaxed);
         drop(d);
@@ -13195,6 +13249,8 @@ impl HostList {
         let (mut items, mut tail) = {
             let mut d = self.deferred();
             d.mesh_emu_batch_mask = 0;
+            d.mesh_emu_arena_count = 0;
+            d.mesh_emu_arena_direct_indices = 0;
             (
                 std::mem::take(&mut d.mesh_emu_batch),
                 std::mem::take(&mut d.mesh_emu_om_tail),
@@ -13235,6 +13291,49 @@ impl HostList {
         let bank = usize::from(d.mesh_emu_batch_ind_idx & 1);
         d.mesh_emu_batch_ind_idx ^= 1;
         bank
+    }
+
+    pub(crate) fn mesh_emu_next_arena_bank(&self) -> usize {
+        let mut d = self.deferred();
+        let bank = usize::from(d.mesh_emu_arena_idx & 1);
+        d.mesh_emu_arena_idx ^= 1;
+        bank
+    }
+
+    pub(crate) fn mesh_emu_take_arena(&self, bank: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let bit = 1u8 << (bank & 1);
+        let mut d = self.deferred();
+        if (d.mesh_emu_arena_ib & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDEX_BUFFER
+        } else {
+            d.mesh_emu_arena_ib |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    pub(crate) fn mesh_emu_take_arena_hdr(&self, bank: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let bit = 1u8 << (bank & 1);
+        let mut d = self.deferred();
+        if (d.mesh_emu_arena_hdr & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_arena_hdr |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    pub(crate) fn mesh_emu_take_arena_dispatch(&self, bank: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let bit = 1u8 << (bank & 1);
+        let mut d = self.deferred();
+        if (d.mesh_emu_arena_disp & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_arena_disp |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
     }
 
     pub(crate) fn ambient_used(&self) {
@@ -13341,13 +13440,27 @@ impl HostList {
     /// Transitions all `mesh_emu` buffers touched by this recording back to
     /// `COMMON` in a single batched `ResourceBarrier` call at list close.
     fn mesh_emu_common(&self) {
-        let (out_mask, ind_mask, batch_ind, fast_pool_state, map_mask, compact_mask, compact_ib_mask) = {
+        let (
+            out_mask,
+            ind_mask,
+            batch_ind,
+            fast_pool_state,
+            arena_ib,
+            arena_hdr,
+            arena_disp,
+            map_mask,
+            compact_mask,
+            compact_ib_mask,
+        ) = {
             let mut d = self.deferred();
             let masks = (
                 d.mesh_emu_out_srv,
                 d.mesh_emu_ind_arg,
                 d.mesh_emu_batch_ind,
                 d.mesh_emu_fast_pool_state,
+                d.mesh_emu_arena_ib,
+                d.mesh_emu_arena_hdr,
+                d.mesh_emu_arena_disp,
                 d.mesh_emu_map_srv,
                 d.mesh_emu_compact_read,
                 d.mesh_emu_compact_ib,
@@ -13357,6 +13470,12 @@ impl HostList {
             d.mesh_emu_batch_ind = 0;
             d.mesh_emu_batch_ind_idx = 0;
             d.mesh_emu_fast_pool_state = 0;
+            d.mesh_emu_arena_idx = 0;
+            d.mesh_emu_arena_ib = 0;
+            d.mesh_emu_arena_hdr = 0;
+            d.mesh_emu_arena_disp = 0;
+            d.mesh_emu_arena_count = 0;
+            d.mesh_emu_arena_direct_indices = 0;
             d.mesh_emu_title_args_clean = false;
             d.mesh_emu_map_srv = 0;
             d.mesh_emu_compact_read = 0;
@@ -13366,6 +13485,7 @@ impl HostList {
         if (out_mask | ind_mask | map_mask | compact_mask | compact_ib_mask) == 0
             && batch_ind == 0
             && fast_pool_state == 0
+            && (arena_ib | arena_hdr | arena_disp) == 0
         {
             return;
         }
@@ -13373,12 +13493,24 @@ impl HostList {
             return;
         };
         if crate::mesh_emu::precise_sync() {
-            let mut rel: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>; crate::mesh_emu::RING * 4 + 3] =
-                [None; crate::mesh_emu::RING * 4 + 3];
+            let mut rel: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>; crate::mesh_emu::BARRIER_CAP] =
+                [None; crate::mesh_emu::BARRIER_CAP];
             let mut n = 0usize;
             for bank in 0..2 {
                 if (batch_ind & (1u8 << bank)) != 0 {
                     rel[n] = Some((&bufs.indirect_batch[bank], D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
+                    n += 1;
+                }
+                if (arena_ib & (1u8 << bank)) != 0 && let Some(arena) = bufs.fast_arena.as_ref() {
+                    rel[n] = Some((&arena[bank], D3D12_RESOURCE_STATE_INDEX_BUFFER));
+                    n += 1;
+                }
+                if (arena_hdr & (1u8 << bank)) != 0 && let Some(hdr) = bufs.fast_hdr.as_ref() {
+                    rel[n] = Some((&hdr[bank], D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
+                    n += 1;
+                }
+                if (arena_disp & (1u8 << bank)) != 0 && let Some(disp) = bufs.arena_dispatch.as_ref() {
+                    rel[n] = Some((&disp[bank], D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
                     n += 1;
                 }
             }
@@ -13426,6 +13558,27 @@ impl HostList {
             if (batch_ind & (1u8 << bank)) != 0 {
                 barriers.push((
                     &bufs.indirect_batch[bank],
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (arena_ib & (1u8 << bank)) != 0 && let Some(arena) = bufs.fast_arena.as_ref() {
+                barriers.push((
+                    &arena[bank],
+                    D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (arena_hdr & (1u8 << bank)) != 0 && let Some(hdr) = bufs.fast_hdr.as_ref() {
+                barriers.push((
+                    &hdr[bank],
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (arena_disp & (1u8 << bank)) != 0 && let Some(disp) = bufs.arena_dispatch.as_ref() {
+                barriers.push((
+                    &disp[bank],
                     D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
                     D3D12_RESOURCE_STATE_COMMON,
                 ));

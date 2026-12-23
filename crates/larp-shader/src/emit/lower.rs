@@ -10939,6 +10939,9 @@ impl<'a> Lower<'a> {
 
     /// The mesh vertex mode's index buffer (`u1` in `MESH_EMU_SPACE`): the triangle of primitive
     /// `prim` of the lane's group, three 32-bit indices at `(group * max_primitives + prim) * 12`.
+    /// When `MESH_VS_INDEXED` is active (`indices_only` order-preserving fast draws), `u0` is unused
+    /// for vertex/primitive attributes and serves as the shared linear index arena while `u1+8` holds
+    /// this draw's `StartIndexLocation` (0 in legacy mode via `dummy_uav`).
     fn mesh_ib_store(&mut self, prim: V, indices: [V; 3]) {
         let local_group = self.mesh_emu_vals().local_group;
         let mp = self.mesh_emu.as_ref().expect("mesh emu").max_primitives;
@@ -10946,20 +10949,34 @@ impl<'a> Lower<'a> {
         let mp = self.s.m.i32(mp);
         let tri = self.s.m.bin(c, Bin::Mul, local_group, mp);
         let tri = self.s.m.bin(c, Bin::Add, tri, prim);
-        let k12 = self.s.m.i32(12);
-        let addr = self.s.m.bin(c, Bin::Mul, tri, k12);
-        let ib = self.s.emu_uav1_handle();
         let undef = self.s.m.undef(self.s.t.i32);
         let mask = self.s.m.i8(0b111);
         let align4 = self.s.m.i32(4);
         let void = self.s.t.void;
+        let (dst_uav, addr) = if MESH_VS_INDEXED.get() {
+            let hdr = self.s.emu_uav1_handle();
+            let arena = self.s.emu_uav_handle();
+            let k8 = self.s.m.i32(8);
+            let start_ret = self.s.raw_buffer_load_i32(c, hdr, k8, 1, 4, true);
+            let start_idx = self.s.m.extract(c, start_ret, 0);
+            let k3 = self.s.m.i32(3);
+            let rel_idx = self.s.m.bin(c, Bin::Mul, tri, k3);
+            let abs_idx = self.s.m.bin(c, Bin::Add, start_idx, rel_idx);
+            let k4 = self.s.m.i32(4);
+            let byte_addr = self.s.m.bin(c, Bin::Mul, abs_idx, k4);
+            (arena, byte_addr)
+        } else {
+            let k12 = self.s.m.i32(12);
+            let byte_addr = self.s.m.bin(c, Bin::Mul, tri, k12);
+            (self.s.emu_uav1_handle(), byte_addr)
+        };
         self.s.op(
             self.cur,
             "rawBufferStore.i32",
             Attr::NoUnwind,
             void,
             140,
-            &[ib, addr, undef, indices[0], indices[1], indices[2], undef, mask, align4],
+            &[dst_uav, addr, undef, indices[0], indices[1], indices[2], undef, mask, align4],
         );
     }
 
@@ -20548,7 +20565,14 @@ impl<'a> Lower<'a> {
         let join_bb = self.s.m.new_block();
         self.s.m.terminate(lc, Term::CondBr(is_first, atomic_bb, join_bb));
 
-        let ib = self.s.emu_uav1_handle();
+        // `u1` (`emu_uav1_handle`) holds this draw's 32-byte `D3D12_DRAW_INDEXED_ARGUMENTS`
+        // header (`+0`: `IndexCountPerInstance`, `+8`: `StartIndexLocation` in `u0`).
+        // `u0` (`emu_uav_handle`) is the shared linear index arena (or legacy `slot.compact + 32`
+        // with `StartIndexLocation == 0`). Lane 0 atomically reserves `wave_tris * 3` indices in
+        // `u1+0`, loads `StartIndexLocation` from `u1+8`, and broadcasts their sum via
+        // `waveReadLaneFirst` so all live lanes store directly into `u0`.
+        let arena = self.s.emu_uav_handle();
+        let hdr = self.s.emu_uav1_handle();
         let undef_i = self.s.m.undef(i32t);
         let wave_indices = self.s.m.bin(atomic_bb, Bin::Mul, wave_tris, three);
         let old_idx = self.s.op(
@@ -20557,19 +20581,21 @@ impl<'a> Lower<'a> {
             Attr::NoUnwind,
             i32t,
             78,
-            &[ib, zero, zero, undef_i, undef_i, wave_indices],
+            &[hdr, zero, zero, undef_i, undef_i, wave_indices],
         );
+        let k8 = self.s.m.i32(8);
+        let start_ret = self.s.raw_buffer_load_i32(atomic_bb, hdr, k8, 1, 4, true);
+        let start_idx = self.s.m.extract(atomic_bb, start_ret, 0);
+        let base_idx = self.s.m.bin(atomic_bb, Bin::Add, start_idx, old_idx);
         self.s.m.terminate(atomic_bb, Term::Br(join_bb));
 
         let phi = self.s.m.phi(join_bb, i32t);
-        self.s.m.set_phi(phi, vec![(old_idx, atomic_bb), (zero, lc)]);
+        self.s.m.set_phi(phi, vec![(base_idx, atomic_bb), (zero, lc)]);
         let wave_base = self.s.op(join_bb, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[phi]);
         let lane_idx = self.s.m.bin(join_bb, Bin::Mul, lane_off, three);
         let dst_idx = self.s.m.bin(join_bb, Bin::Add, wave_base, lane_idx);
         let k4 = self.s.m.i32(4);
-        let rel_bytes = self.s.m.bin(join_bb, Bin::Mul, dst_idx, k4);
-        let hdr_bytes = self.s.m.i32(32);
-        let store_addr = self.s.m.bin(join_bb, Bin::Add, rel_bytes, hdr_bytes);
+        let store_addr = self.s.m.bin(join_bb, Bin::Mul, dst_idx, k4);
         let mask3 = self.s.m.i8(0b111);
         self.s.op(
             join_bb,
@@ -20577,7 +20603,7 @@ impl<'a> Lower<'a> {
             Attr::NoUnwind,
             void,
             140,
-            &[ib, store_addr, undef_i, tri[0], tri[1], tri[2], undef_i, mask3, k4],
+            &[arena, store_addr, undef_i, tri[0], tri[1], tri[2], undef_i, mask3, k4],
         );
         self.cur = join_bb;
         self.s.flags |= flags::WAVE_OPS;
