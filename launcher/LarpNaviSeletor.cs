@@ -586,16 +586,25 @@ sealed class ModernDropdown : Border
             PopupAnimation = PopupAnimation.Fade,
             Child = menuFrame
         };
-        popup.Opened += delegate { AnimateChevron(180); };
-        popup.Closed += delegate { armedForOpen = false; AnimateChevron(0); };
+        popup.Opened += delegate
+        {
+            IsHitTestVisible = false;
+            AnimateChevron(180);
+        };
+        popup.Closed += delegate
+        {
+            armedForOpen = false;
+            AnimateChevron(0);
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, (Action)delegate { IsHitTestVisible = true; });
+        };
 
         MouseEnter += delegate { if (enabled) BorderBrush = UiTheme.B(isFocusedRow ? UiTheme.Accent : UiTheme.BorderHover); };
         MouseLeave += delegate { armedForOpen = false; BorderBrush = UiTheme.B(isFocusedRow ? UiTheme.AccentBorder : UiTheme.BorderSubtle); };
         MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs ev)
         {
-            if (!enabled) return;
+            if (!enabled || popup.IsOpen) return;
             ev.Handled = true;
-            armedForOpen = !popup.IsOpen;
+            armedForOpen = true;
         };
         MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs ev)
         {
@@ -603,6 +612,7 @@ sealed class ModernDropdown : Border
             ev.Handled = true;
             if (!armedForOpen) return;
             armedForOpen = false;
+            IsHitTestVisible = false;
             menuFrame.Width = Math.Max(220, ActualWidth);
             popup.IsOpen = true;
         };
