@@ -1079,7 +1079,6 @@ impl Wait {
     /// A global barrier whose access before is any (COMMON) has any after:
     /// D3D12 refuses another (the list does not close; vkd3d-proton takes
     /// it), so such a wait names what follows by its sync.
-    #[cfg(feature = "diagnostics")]
     fn global(self) -> Global {
         match self {
             Wait::ClampAfter => Global {
@@ -1093,6 +1092,7 @@ impl Wait {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            #[cfg(feature = "diagnostics")]
             Wait::Dump => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
         }
     }
@@ -1137,7 +1137,6 @@ pub(crate) fn after_dispatch(hash: &str) -> Option<Wait> {
 
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn wait(list: &HostList, wait: Wait) {
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
@@ -3567,7 +3566,7 @@ mod alias_clear_tests {
             let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
                 .args([
                     "--exact",
-                    "barriers::tests::targeted_buffer_barriers_pass_debug_layer",
+                    "barriers::alias_clear_tests::targeted_buffer_barriers_pass_debug_layer",
                     "--ignored",
                     "--test-threads=1",
                 ])

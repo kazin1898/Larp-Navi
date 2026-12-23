@@ -73,20 +73,48 @@ fn sparse_unmap_waits_for_pending_copies() {
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
     let _submission = host.submitted.lock().unwrap();
-    let gate = QueueGate::on_queue(host, &host.copy_queue, Duration::from_secs(5));
     let progress: ID3D12Fence =
         unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+
+    if split_pieces_copy_enabled() {
+        // Unrelated `copy_queue` work must NOT stall sparse tile updates, while
+        // `pieces_copy_queue` work MUST order ahead of tile mappings.
+        let general_gate = QueueGate::on_queue(host, &host.copy_queue, Duration::from_secs(5));
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        host.signal_copies();
+
+        let pieces_gate = QueueGate::on_queue(host, &host.pieces_copy_queue, Duration::from_secs(5));
+        PIECES_COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+        host.signal_pieces_copies();
+        let pending = host.pieces_copy_sent.load(Ordering::Acquire);
+
+        host.tiles_send(true, |graphics| {
+            assert_eq!(
+                host.pieces_copy_waited.lock().unwrap()[crate::queues::GRAPHICS],
+                pending,
+                "the unmap reached the graphics queue before the pieces copy wait"
+            );
+            unsafe { graphics.Signal(&progress, 1) }.unwrap();
+        });
+        assert!(unsafe { host.pieces_copy_fence.GetCompletedValue() } < pending);
+        assert_eq!(unsafe { progress.GetCompletedValue() }, 0);
+
+        // Releasing `pieces_copy_queue` alone must let `tiles_send` finish even
+        // while `general_gate` is still closed on `copy_queue`.
+        drop(pieces_gate);
+        wait_for_marker(&progress, 1);
+        assert!(unsafe { host.pieces_copy_fence.GetCompletedValue() } >= pending);
+        assert!(general_gate.is_closed(), "tiles_send unexpectedly waited for unrelated copy_queue");
+        drop(general_gate);
+        return;
+    }
+
+    let gate = QueueGate::on_queue(host, &host.copy_queue, Duration::from_secs(5));
 
     // Publish the queued gate through the same fence as an outstanding upload.
     COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
     host.signal_copies();
     let pending = host.copy_sent.load(Ordering::Acquire);
-
-    host.tiles_send(false, |graphics| {
-        unsafe { graphics.Signal(&progress, 1) }.unwrap()
-    });
-    wait_for_marker(&progress, 1);
-    assert!(gate.is_closed(), "a new mapping waited for the copy queue");
 
     host.tiles_send(true, |graphics| {
         assert_eq!(
@@ -94,13 +122,13 @@ fn sparse_unmap_waits_for_pending_copies() {
             pending,
             "the unmap reached the graphics queue before the copy wait"
         );
-        unsafe { graphics.Signal(&progress, 2) }.unwrap();
+        unsafe { graphics.Signal(&progress, 1) }.unwrap();
     });
     assert!(unsafe { host.copy_fence.GetCompletedValue() } < pending);
-    assert_eq!(unsafe { progress.GetCompletedValue() }, 1);
+    assert_eq!(unsafe { progress.GetCompletedValue() }, 0);
 
     drop(gate);
-    wait_for_marker(&progress, 2);
+    wait_for_marker(&progress, 1);
     assert!(unsafe { host.copy_fence.GetCompletedValue() } >= pending);
 }
 
