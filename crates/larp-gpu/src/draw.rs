@@ -2966,6 +2966,10 @@ impl State {
         true
     }
 
+    pub(crate) fn cache_topology_only(&mut self, topology: u32) {
+        self.cache_topology(topology);
+    }
+
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.cache_topology(topology) {
             emit_topology(list, topology);
@@ -3182,6 +3186,34 @@ impl State {
         self.index = view.copied().unwrap_or_default();
     }
 
+    /// Caches render targets and depth view records at record time without
+    /// emitting `OMSetRenderTargets` on a host list (used while a title list
+    /// is recording in deferred light mode; replayed by [`Self::replay_state_only`]
+    /// if the list later materializes).
+    pub(crate) fn cache_targets_only(&mut self, handles: &[u64], depth: u64) {
+        if crate::host::host().is_none() {
+            return;
+        }
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        self.target_views.clear();
+        for &h in handles {
+            match crate::descriptor::rtv_record(h) {
+                Some(record) => self.target_views.push(record),
+                None => once!(
+                    handle = format_args!("{h:#x}"),
+                    "render target: no recorded view"
+                ),
+            }
+        }
+        self.depth_view = crate::descriptor::dsv_record(depth);
+        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
         if crate::host::host().is_none() {
@@ -3329,6 +3361,10 @@ impl State {
         true
     }
 
+    pub(crate) fn cache_viewports_only(&mut self, viewports: &[D3D12_VIEWPORT]) {
+        self.cache_viewports(viewports);
+    }
+
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         if self.cache_viewports(viewports)
             && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Viewports(viewports.to_vec()))
@@ -3344,6 +3380,10 @@ impl State {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         true
+    }
+
+    pub(crate) fn cache_scissors_only(&mut self, rects: &[RECT]) {
+        self.cache_scissors(rects);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
@@ -3364,6 +3404,10 @@ impl State {
         true
     }
 
+    pub(crate) fn cache_blend_factor_only(&mut self, factor: Option<&[f32; 4]>) {
+        self.cache_blend_factor(factor);
+    }
+
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         if self.cache_blend_factor(factor)
             && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::BlendFactor(factor.copied()))
@@ -3378,6 +3422,10 @@ impl State {
         }
         self.stencil = Some(reference);
         true
+    }
+
+    pub(crate) fn cache_stencil_ref_only(&mut self, reference: u32) {
+        self.cache_stencil_ref(reference);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
@@ -3396,6 +3444,10 @@ impl State {
         }
         self.depth_bounds = Some([min, max]);
         true
+    }
+
+    pub(crate) fn cache_depth_bounds_only(&mut self, min: f32, max: f32) {
+        self.cache_depth_bounds(min, max);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
@@ -3429,7 +3481,21 @@ impl State {
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
-        self.set_again(list);
+        self.set_again(list, true);
+    }
+
+    /// Replays cached draw state onto a newly materialized `HostList` after
+    /// `cardzones::START` and any deferred light ops have already been
+    /// recorded on `list`.
+    pub(crate) fn replay_state_only(&mut self, list: &HostList, from_cut: bool) {
+        self.mark_used();
+        if from_cut {
+            self.part += 1;
+            for block in &mut self.upload_blocks {
+                block.copy = None;
+            }
+        }
+        self.set_again(list, from_cut);
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -3437,10 +3503,10 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
-        self.set_again(list);
+        self.set_again(list, true);
     }
 
-    fn set_again(&mut self, list: &HostList) {
+    fn set_again(&mut self, list: &HostList, clear_unset_targets: bool) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3451,7 +3517,7 @@ impl State {
         }
         if self.targets_set {
             self.targets_viewed(list);
-        } else {
+        } else if clear_unset_targets {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
@@ -3893,7 +3959,7 @@ impl State {
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
-            self.set_again(list);
+            self.set_again(list, true);
         }
         if compute_host || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p));
@@ -6186,7 +6252,7 @@ impl State {
     fn ensure_mesh_emu_heaps(&mut self, list: &HostList) {
         if list.pass_state_left() {
             list.flush_mesh_emu();
-            self.set_again(list);
+            self.set_again(list, true);
         }
         if self.host_heaps != self.heaps {
             list.flush_mesh_emu();

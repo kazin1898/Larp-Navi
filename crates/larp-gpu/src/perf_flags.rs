@@ -83,6 +83,16 @@ pub(crate) fn opt_coalesce_layer_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_merge_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_MERGE_LISTS",
+        "lazy cut/end-at-write and deferred light-list coalescing",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

@@ -165,6 +165,7 @@ struct Group {
 
 /// `D3D12_BUFFER_BARRIER`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct BufferRecord {
     sync: [u32; 2],
     access: [u32; 2],
@@ -176,6 +177,7 @@ struct BufferRecord {
 /// `D3D12_TEXTURE_BARRIER`, with its `D3D12_BARRIER_SUBRESOURCE_RANGE`
 /// (first mip, mips, first slice, slices, first plane, planes).
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct TextureRecord {
     sync: [u32; 2],
     access: [u32; 2],
@@ -2464,6 +2466,100 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.forget.clear();
         read.orders_indirect
     })
+}
+
+/// Owned deep copy of a title `BarrierX(count, groups)` call for deferred
+/// replay onto a materialized or merged host command list.
+#[derive(Clone)]
+enum SavedGroup {
+    Buffer(Vec<BufferRecord>),
+    Texture(Vec<TextureRecord>),
+    Invalid,
+}
+
+#[derive(Clone)]
+pub(crate) struct SavedGroups {
+    groups: Vec<SavedGroup>,
+    invalid_header: bool,
+}
+
+/// Deep-copies `count` `D3D12_BARRIER_GROUP` structs and their buffer/texture
+/// barrier record arrays from title memory at record time so the call can be
+/// replayed verbatim by [`replay_title_groups`].
+pub(crate) fn save_title_groups(count: u32, groups: *const u8) -> SavedGroups {
+    if groups.is_null() || count > MOST_GROUPS {
+        return SavedGroups {
+            groups: Vec::new(),
+            invalid_header: true,
+        };
+    }
+    // SAFETY: the title passes `count` barrier groups at record time.
+    let raw_groups = unsafe { std::slice::from_raw_parts(groups.cast::<Group>(), count as usize) };
+    let mut saved = Vec::with_capacity(raw_groups.len());
+    for group in raw_groups {
+        if group.records.is_null() || group.count == 0 || group.count > MOST_RECORDS {
+            saved.push(SavedGroup::Invalid);
+            continue;
+        }
+        match group.kind {
+            GROUP_BUFFER => {
+                // SAFETY: the group holds `group.count` buffer barriers.
+                let records = unsafe {
+                    std::slice::from_raw_parts(
+                        group.records.cast::<BufferRecord>(),
+                        group.count as usize,
+                    )
+                };
+                saved.push(SavedGroup::Buffer(records.to_vec()));
+            }
+            GROUP_TEXTURE => {
+                // SAFETY: the group holds `group.count` texture barriers.
+                let records = unsafe {
+                    std::slice::from_raw_parts(
+                        group.records.cast::<TextureRecord>(),
+                        group.count as usize,
+                    )
+                };
+                saved.push(SavedGroup::Texture(records.to_vec()));
+            }
+            _ => saved.push(SavedGroup::Invalid),
+        }
+    }
+    SavedGroups {
+        groups: saved,
+        invalid_header: false,
+    }
+}
+
+/// Replays a [`SavedGroups`] captured at record time through [`title_groups`].
+pub(crate) fn replay_title_groups(list: &HostList, saved: &SavedGroups) -> bool {
+    if saved.invalid_header {
+        return title_groups(list, 1, std::ptr::null());
+    }
+    if saved.groups.is_empty() {
+        return false;
+    }
+    let mut raw: Vec<Group> = Vec::with_capacity(saved.groups.len());
+    for group in &saved.groups {
+        match group {
+            SavedGroup::Buffer(records) => raw.push(Group {
+                kind: GROUP_BUFFER,
+                count: records.len() as u32,
+                records: records.as_ptr().cast(),
+            }),
+            SavedGroup::Texture(records) => raw.push(Group {
+                kind: GROUP_TEXTURE,
+                count: records.len() as u32,
+                records: records.as_ptr().cast(),
+            }),
+            SavedGroup::Invalid => raw.push(Group {
+                kind: 0,
+                count: 0,
+                records: std::ptr::null(),
+            }),
+        }
+    }
+    title_groups(list, raw.len() as u32, raw.as_ptr().cast())
 }
 
 /// A legacy transition of the title's (`ResourceBarrier`) of title texture

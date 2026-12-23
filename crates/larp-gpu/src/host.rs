@@ -17083,7 +17083,8 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
-            crate::mesh_emu::report(frames);
+            crate::mesh_emu::report(line_frames);
+            crate::list::report_merge(line_frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
