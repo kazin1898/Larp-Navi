@@ -964,13 +964,17 @@ mod tests {
                 "expected 1 compacted rawBufferStore.i32 (no prologue store):\n{asm}"
             );
         }
-        // A second primitive export in the same block must be rejected cleanly.
-        let dup = lower::with_mesh_fast_compact(|| {
+        // A second primitive export in the same block overwrites the per-lane slot
+        // and still compacts once at the exit epilogue.
+        let mut dup = lower::with_mesh_fast_compact(|| {
             lower::with_mesh_vertex_indexed(|| {
                 lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[0xf800_0941, 4], emit))
             })
-        });
-        assert!(dup.is_err(), "duplicate primitive export should be refused");
+        })
+        .expect("multiple primitive exports overwrite slot cleanly");
+        validator
+            .validate(&mut dup.dxil)
+            .expect("dxil.dll validates multi-export compacted FastMesh CS");
         assert!(!lower::mesh_fast_translation());
     }
 
