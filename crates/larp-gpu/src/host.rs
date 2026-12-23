@@ -5309,6 +5309,7 @@ struct Deferred {
     mesh_emu_batch_mask: u64,
     mesh_emu_slot_cursor: Option<usize>,
     mesh_emu_jumbo_cursor: Option<usize>,
+    mesh_emu_fast_cursor: Option<usize>,
     mesh_emu_om_tail: Vec<crate::mesh_emu::OmChange>,
 }
 
@@ -5365,6 +5366,7 @@ impl Deferred {
             mesh_emu_batch_mask,
             mesh_emu_slot_cursor,
             mesh_emu_jumbo_cursor,
+            mesh_emu_fast_cursor,
             mesh_emu_om_tail,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
@@ -5405,6 +5407,7 @@ impl Deferred {
         *mesh_emu_batch_mask = 0;
         *mesh_emu_slot_cursor = None;
         *mesh_emu_jumbo_cursor = None;
+        *mesh_emu_fast_cursor = None;
         mesh_emu_om_tail.clear();
     }
 }
@@ -12689,6 +12692,23 @@ impl HostList {
         bufs.slot(base + cur)
     }
 
+    /// Allocates the next dedicated compact-only fast slot (`indices_only == true`),
+    /// falling back to a regular slot when the split pool is disabled.
+    pub(crate) fn mesh_emu_next_fast_slot<'a>(&self, bufs: &'a crate::mesh_emu::Buffers) -> &'a crate::mesh_emu::Slot {
+        let n = bufs.fast_only_slot_count();
+        if n == 0 {
+            return self.mesh_emu_next_slot(bufs);
+        }
+        let base = bufs.fast_only_slot_base();
+        let mut d = self.deferred();
+        let cur = match d.mesh_emu_fast_cursor {
+            Some(c) => c % n,
+            None => bufs.reserve_fast_start(),
+        };
+        d.mesh_emu_fast_cursor = Some((cur + 1) % n);
+        bufs.slot(base + cur)
+    }
+
     /// Stash an emulated mesh draw for batched 3-phase processing on
     /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
     /// would collide or the batch reached `RING` items.
@@ -12696,6 +12716,7 @@ impl HostList {
         let bit = 1u64 << item.slot_index;
         let mut d = self.deferred();
         if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit() {
+            crate::mesh_emu::STAT_FLUSH_COLLISION.fetch_add(1, Ordering::Relaxed);
             let mut items = std::mem::take(&mut d.mesh_emu_batch);
             let mut tail = std::mem::take(&mut d.mesh_emu_om_tail);
             d.mesh_emu_batch_mask = 0;
@@ -13070,6 +13091,7 @@ impl HostList {
             deferred.mesh_emu_batch_mask = 0;
             deferred.mesh_emu_slot_cursor = None;
             deferred.mesh_emu_jumbo_cursor = None;
+            deferred.mesh_emu_fast_cursor = None;
             deferred.mesh_emu_om_tail.clear();
             deferred.mesh_emu_out_srv = 0;
             deferred.mesh_emu_ind_arg = 0;

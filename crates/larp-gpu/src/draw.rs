@@ -6746,8 +6746,15 @@ impl State {
                 multi,
             }
         };
+        let next_slot = || {
+            if fast.indices_only {
+                list.mesh_emu_next_fast_slot(bufs)
+            } else {
+                list.mesh_emu_next_slot(bufs)
+            }
+        };
         if direct_groups == 0 {
-            let slot = list.mesh_emu_next_slot(bufs);
+            let slot = next_slot();
             list.mesh_emu_push(item(slot.index, 0, 0, cs_binding, gfx_bindings));
             crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
@@ -6755,7 +6762,7 @@ impl State {
             let mut base = 0u32;
             while base < direct_groups {
                 let count = (direct_groups - base).min(cap);
-                let slot = list.mesh_emu_next_slot(bufs);
+                let slot = next_slot();
                 list.mesh_emu_push(item(slot.index, count, base, cs_binding.clone(), gfx_bindings.clone()));
                 base += count;
             }

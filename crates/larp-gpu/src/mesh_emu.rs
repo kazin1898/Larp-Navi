@@ -20,6 +20,7 @@ pub(crate) static STAT_INDIRECT_IMM: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_SHADOW_SKIP: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FLUSHES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FLUSH_ITEMS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FLUSH_COLLISION: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_DIRECT_GROUPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_DIRECT_VERTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_DIRECT: AtomicU64 = AtomicU64::new(0);
@@ -39,6 +40,7 @@ pub(crate) fn report(frames: f64) {
     let sk = STAT_SHADOW_SKIP.swap(0, Ordering::Relaxed);
     let fl = STAT_FLUSHES.swap(0, Ordering::Relaxed);
     let fi = STAT_FLUSH_ITEMS.swap(0, Ordering::Relaxed);
+    let fc = STAT_FLUSH_COLLISION.swap(0, Ordering::Relaxed);
     let dg = STAT_DIRECT_GROUPS.swap(0, Ordering::Relaxed);
     let dv = STAT_DIRECT_VERTS.swap(0, Ordering::Relaxed);
     let fd = STAT_FAST_DIRECT.swap(0, Ordering::Relaxed);
@@ -50,7 +52,7 @@ pub(crate) fn report(frames: f64) {
     }
     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
     tracing::info!(
-        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (nopipe {:.0}, capskip {:.0})",
+        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, ring_full={:.0}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (nopipe {:.0}, capskip {:.0})",
         (db + di) as f64 / frames,
         db as f64 / frames,
         di as f64 / frames,
@@ -59,6 +61,7 @@ pub(crate) fn report(frames: f64) {
         ii as f64 / frames,
         fl as f64 / frames,
         avg_batch,
+        fc as f64 / frames,
         sk as f64 / frames,
         dg as f64 / frames,
         (dv as f64 / frames) / 1_000_000.0,
@@ -128,6 +131,56 @@ const JUMBO_MIN_GROUPS: u32 = 256;
 /// Minimum regular ring slots preserved when trading slots for VRAM-neutral jumbo slots
 /// (`28 + JUMBO_SLOTS == 32`, keeping `slot_count() >= 32`).
 const MIN_REGULAR_WITH_JUMBO: usize = 28;
+
+/// Minimum full-output regular slots preserved when splitting the regular pool
+/// into full-output slots (slow-path + non-`indices_only` fast draws) and
+/// compact-only fast slots (`indices_only` fast draws, 0 B `output`).
+const MIN_FULL_SLOTS_SPLIT: usize = 8;
+
+fn split_pool_enabled_for(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn split_pool_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| split_pool_enabled_for(std::env::var("LARP_MESH_SPLIT_POOL").ok().as_deref()))
+}
+
+/// Trades unused `output` buffers on `indices_only` fast draws for more fast-only
+/// slots within the exact same VRAM budget (`<= RING` total slots).
+/// Returns `(full_regular_slots, fast_only_slots)`.
+fn split_pool_counts(
+    baseline_regular: usize,
+    jumbo_slots: usize,
+    output_bytes: u64,
+    compact_size: u64,
+    enabled: bool,
+) -> (usize, usize) {
+    if !enabled
+        || baseline_regular <= MIN_FULL_SLOTS_SPLIT
+        || output_bytes == 0
+        || compact_size == 0
+    {
+        return (baseline_regular, 0);
+    }
+    let full = MIN_FULL_SLOTS_SPLIT;
+    let max_fast = RING.saturating_sub(full.saturating_add(jumbo_slots));
+    let baseline_bytes = mesh_pool_bytes(output_bytes, compact_size, baseline_regular);
+    let full_bytes = mesh_pool_bytes(output_bytes, compact_size, full);
+    let per_fast = mesh_pool_bytes(0, compact_size, 1);
+    if per_fast == 0 || baseline_bytes <= full_bytes {
+        return (baseline_regular, 0);
+    }
+    let fast = (((baseline_bytes - full_bytes) / per_fast) as usize).min(max_fast);
+    if fast > baseline_regular {
+        (full, fast)
+    } else {
+        (baseline_regular, 0)
+    }
+}
 
 fn regular_slots_for_jumbo(
     preferred_ring: usize,
@@ -217,8 +270,11 @@ pub(crate) struct Slot {
 pub(crate) struct Buffers {
     pub(crate) slots: Vec<Slot>,
     pub(crate) regular_slots: usize,
+    pub(crate) jumbo_slots: usize,
+    pub(crate) fast_only_slots: usize,
     pub(crate) next: AtomicUsize,
     pub(crate) next_jumbo: AtomicUsize,
+    pub(crate) next_fast: AtomicUsize,
     pub(crate) output_bytes: u64,
     pub(crate) jumbo_output_bytes: u64,
     pub(crate) compact_bytes: u64,
@@ -282,6 +338,16 @@ impl Buffers {
         self.next_jumbo.fetch_add(1, Ordering::Relaxed) % n
     }
 
+    /// Reserves a starting offset within the dedicated compact-only fast slot pool.
+    pub(crate) fn reserve_fast_start(&self) -> usize {
+        let n = self.fast_only_slot_count();
+        if n == 0 {
+            return 0;
+        }
+        let stride = (n / 3).max(1);
+        self.next_fast.fetch_add(stride, Ordering::Relaxed) % n
+    }
+
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
     }
@@ -291,7 +357,15 @@ impl Buffers {
     }
 
     pub(crate) fn jumbo_slot_count(&self) -> usize {
-        self.slots.len().saturating_sub(self.regular_slots)
+        self.jumbo_slots
+    }
+
+    pub(crate) fn fast_only_slot_count(&self) -> usize {
+        self.fast_only_slots
+    }
+
+    pub(crate) fn fast_only_slot_base(&self) -> usize {
+        self.regular_slots + self.jumbo_slots
     }
 
     pub(crate) fn slot(&self, i: usize) -> &Slot {
@@ -2094,7 +2168,12 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
 
     let fast = fast_enabled(h);
     let compact_on = compact_enabled();
+    let split_on = fast && !compact_on && split_pool_enabled();
+    let dummy_uav = h.uav_buffer_now(256)?;
+    // SAFETY: live D3D12 buffer.
+    let dummy_uav_va = unsafe { dummy_uav.GetGPUVirtualAddress() };
     let mut compact_size = preferred_compact_size_for(OUTPUT_FALLBACK_SIZES[0], compact_on, fast, memory, custom_compact);
+    let mut planned_fast_only = 0usize;
     'sizes: for size in candidates {
         let preferred_compact = preferred_compact_size_for(size, compact_on, fast, memory, custom_compact);
         let compact_candidates: [u64; 2] = if fast && preferred_compact > COMPACT_FALLBACK_SIZES[0] {
@@ -2106,6 +2185,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         let jumbo_compact_size = if compact_on { preferred_compact } else { 64 << 10 };
         for &csize in &compact_candidates[..compact_n] {
             compact_size = csize;
+            let has_jumbo_plan = wanted_jumbo.is_some_and(|j| j > size);
             let regular_target = match wanted_jumbo {
                 Some(j) if j > size => regular_slots_for_jumbo(
                     preferred_ring,
@@ -2117,12 +2197,22 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 _ => preferred_ring.min(RING),
             };
             let fallback_count = MIN_REGULAR_WITH_JUMBO.min(regular_target);
-            for count in [regular_target, fallback_count]
+            for baseline_count in [regular_target, fallback_count]
                 .into_iter()
                 .take(if regular_target == fallback_count { 1 } else { 2 })
             {
-                if !mesh_pool_allowed(size, compact_size, count, memory) {
-                    tracing::warn!(output_mb = size >> 20, compact_mb = compact_size >> 20, ring = count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
+                let (count, fast_count) = split_pool_counts(
+                    baseline_count,
+                    if has_jumbo_plan { JUMBO_SLOTS } else { 0 },
+                    size,
+                    compact_size,
+                    split_on,
+                );
+                let planned_bytes = mesh_pool_bytes(size, compact_size, count)
+                    .saturating_add(mesh_pool_bytes(0, compact_size, fast_count));
+                let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
+                if planned_bytes > allowance {
+                    tracing::warn!(output_mb = size >> 20, compact_mb = compact_size >> 20, ring = count, fast_only = fast_count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
                     continue;
                 }
                 let mut made = Vec::with_capacity(count);
@@ -2166,6 +2256,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                     });
                 }
                 if ok && made.len() == count {
+                    planned_fast_only = fast_count;
                     chosen = Some((size, made));
                     break 'sizes;
                 }
@@ -2186,6 +2277,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     {
         let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
         let total_with_jumbo = mesh_pool_bytes(output_bytes, compact_size, regular_slots)
+            .saturating_add(mesh_pool_bytes(0, compact_size, planned_fast_only))
             .saturating_add(mesh_pool_bytes(jbytes, jumbo_compact_size, JUMBO_SLOTS));
         if total_with_jumbo <= allowance {
             let mut jumbo = Vec::with_capacity(JUMBO_SLOTS);
@@ -2229,6 +2321,43 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         }
     }
     let jumbo_slots = slots.len() - regular_slots;
+    let fast_only_target = planned_fast_only.min(RING.saturating_sub(slots.len()));
+    let mut fast_only_slots = 0usize;
+    if fast_only_target > 0 {
+        let base_idx = slots.len();
+        let mut fast_pool = Vec::with_capacity(fast_only_target);
+        for offset in 0..fast_only_target {
+            let idx = base_idx + offset;
+            let (Some(indirect), Some(slot_map), Some(compact)) = (
+                h.uav_buffer_now(64),
+                h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4),
+                h.uav_buffer_now(compact_size),
+            ) else {
+                break;
+            };
+            // SAFETY: valid GPU buffers.
+            let (indirect_va, slot_map_va, compact_va) = unsafe {
+                (
+                    indirect.GetGPUVirtualAddress(),
+                    slot_map.GetGPUVirtualAddress(),
+                    compact.GetGPUVirtualAddress(),
+                )
+            };
+            fast_pool.push(Slot {
+                index: idx,
+                output: dummy_uav.clone(),
+                output_va: dummy_uav_va,
+                indirect,
+                indirect_va,
+                slot_map,
+                slot_map_va,
+                compact,
+                compact_va,
+            });
+        }
+        fast_only_slots = fast_pool.len();
+        slots.extend(fast_pool);
+    }
     if output_bytes < custom_bytes.unwrap_or(8 << 20) && jumbo_slots == 0 {
         tracing::warn!(output_mb = output_bytes >> 20, "mesh emulation scratch capacity reduced; large draws may be clipped");
     }
@@ -2247,26 +2376,26 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let (prep_compact_root, prep_compact_pso) = create_prep_compact_pipeline(&h.device)?;
     let (compact_root, compact_pso) = create_compact_pipeline(&h.device)?;
     let (dummy_srv, dummy_srv_va) = create_dummy_srv(&h.device)?;
-    let dummy_uav = h.uav_buffer_now(256)?;
-    // SAFETY: live D3D12 buffer.
-    let dummy_uav_va = unsafe { dummy_uav.GetGPUVirtualAddress() };
     let dispatch_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?;
     let draw_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?;
     let draw_indexed_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?;
 
-    let out_va_min = slots.iter().map(|s| s.output_va).min().unwrap_or(0);
-    let out_va_max = slots
+    let full_and_jumbo = regular_slots + jumbo_slots;
+    let out_va_min = slots[..full_and_jumbo].iter().map(|s| s.output_va).min().unwrap_or(0);
+    let out_va_max = slots[..full_and_jumbo]
         .iter()
         .enumerate()
         .map(|(i, s)| s.output_va.saturating_add(if i < regular_slots { output_bytes } else { jumbo_output_bytes }))
         .max()
         .unwrap_or(0);
     let total_pool_bytes = mesh_pool_bytes(output_bytes, compact_size, regular_slots)
-        .saturating_add(mesh_pool_bytes(jumbo_output_bytes, jumbo_compact_size, jumbo_slots));
+        .saturating_add(mesh_pool_bytes(jumbo_output_bytes, jumbo_compact_size, jumbo_slots))
+        .saturating_add(mesh_pool_bytes(0, compact_size, fast_only_slots));
     tracing::info!(
         output_mb = output_bytes >> 20,
         jumbo_mb = if jumbo_slots > 0 { jumbo_output_bytes >> 20 } else { 0 },
         jumbo_slots,
+        fast_only_slots,
         compact_kb = compact_size >> 10,
         ring = regular_slots,
         total_slots = slots.len(),
@@ -2284,8 +2413,11 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     Some(Buffers {
         slots,
         regular_slots,
+        jumbo_slots,
+        fast_only_slots,
         next: AtomicUsize::new(0),
         next_jumbo: AtomicUsize::new(0),
+        next_fast: AtomicUsize::new(0),
         output_bytes,
         jumbo_output_bytes,
         compact_bytes: compact_size,
@@ -3403,6 +3535,45 @@ mod tests {
         assert_eq!(indirect_fast_cap(small_stride_regular, fast_cap), Some(2730));
     }
 
+    #[test]
+    fn split_pool_expands_fast_slots_within_vram_budget() {
+        assert!(split_pool_enabled_for(None));
+        assert!(split_pool_enabled_for(Some("1")));
+        assert!(!split_pool_enabled_for(Some("0")));
+        assert!(!split_pool_enabled_for(Some("off")));
+        assert!(!split_pool_enabled_for(Some("FALSE")));
+
+        // 4/4/40 + 4x12 MiB jumbo on 8 GB RDNA 1:
+        // unsplit = 34 regular + 4 jumbo = 38 slots (325 MiB)
+        // split   = 8 full + 4 jumbo + 51 fast-only = 63 slots (<= 64, <= 325 MiB)
+        let baseline_40 = regular_slots_for_jumbo(40, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
+        let (full, fast) = split_pool_counts(baseline_40, JUMBO_SLOTS, 4 << 20, 4 << 20, true);
+        assert_eq!((full, fast), (8, 51));
+        assert!(full + JUMBO_SLOTS + fast <= RING);
+        let unsplit_bytes = mesh_pool_bytes(4 << 20, 4 << 20, baseline_40)
+            + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS);
+        let split_bytes = mesh_pool_bytes(4 << 20, 4 << 20, full)
+            + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS)
+            + mesh_pool_bytes(0, 4 << 20, fast);
+        assert!(split_bytes <= unsplit_bytes, "split {split_bytes} > unsplit {unsplit_bytes}");
+
+        // 4/4/32 + 4x12 MiB jumbo default 8 GB config: 8 full + 4 jumbo + 39 fast-only = 51 slots.
+        let baseline_32 = regular_slots_for_jumbo(32, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
+        let (full32, fast32) = split_pool_counts(baseline_32, JUMBO_SLOTS, 4 << 20, 4 << 20, true);
+        assert_eq!((full32, fast32), (8, 39));
+        assert!(full32 + JUMBO_SLOTS + fast32 <= RING);
+        assert!(
+            mesh_pool_bytes(4 << 20, 4 << 20, full32) + mesh_pool_bytes(0, 4 << 20, fast32)
+                <= mesh_pool_bytes(4 << 20, 4 << 20, baseline_32)
+        );
+
+        // 16 GB card already at 60 regular + 4 jumbo = 64: stays unsplit so pure-fast keeps 60 slots.
+        assert_eq!(split_pool_counts(60, JUMBO_SLOTS, 8 << 20, 6 << 20, true), (60, 0));
+
+        // Disabled split pool leaves baseline untouched.
+        assert_eq!(split_pool_counts(baseline_40, JUMBO_SLOTS, 4 << 20, 4 << 20, false), (baseline_40, 0));
+    }
+
     /// End-to-end V100 GPU test with `LARP_D3D12_DEBUG=1`:
     /// 1. Allocates 32-slot mesh_emu ring + PREP_FAST / PREP / dummy_srv / command signatures.
     /// 2. Compiles `unpack_vertex_shader` + creates D3D12 Graphics PSO with `t0, space 3`.
@@ -3619,8 +3790,9 @@ mod tests {
             list.OMSetRenderTargets(0, None, false, Some(&dsv_cpu));
         }
 
+        let full_output_slots = bufs.regular_slot_count() + bufs.jumbo_slot_count();
         for i in 0..128u32 {
-            let slot = bufs.slot(i as usize % bufs.slot_count());
+            let slot = bufs.slot(i as usize % full_output_slots);
             let direct = i % 4 == 0;
             let groups = if direct { 5 } else { 2 };
             transition(&list, &slot.output, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
