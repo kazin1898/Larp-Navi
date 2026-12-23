@@ -12,9 +12,29 @@
 
 ---
 
-## Current Release: v17.0
+## Current Release: v17.1
 
-[**Download Larp-Navi-v17.0-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.0/Larp-Navi-v17.0-RDNA1.zip) · [Release Notes & SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.0) · [Installation](#installation-rdna-1) · [Building](BUILD.en.md)
+[**Download Larp-Navi-v17.1-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.1/Larp-Navi-v17.1-RDNA1.zip) · [Release Notes & SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.1) · [Installation](#installation-rdna-1) · [Building](BUILD.en.md)
+
+### v17.1 — In-Shader FastMesh Compaction, Dedicated `pieces_copy_queue`, Live F10 Sliders & XeSS-FG / MVFG Fixes
+
+- **GPU & Shader Performance (zero visual downgrades):**
+  - **In-shader wave-atomic FastMesh compaction + contiguous `fast_ib_pool` + 128-slot ring (`LARP_MESH_FAST_COMPACT=1`):** compacts ~90% of fast mesh draws directly at the shader exit epilogue via per-lane `private_global` + wave atomics (`60/60` real GTA 6 mesh shaders validated through `dxil.dll`), unifying index buffers into a single contiguous resource (**1 barrier** instead of 51+), with scalar-bitmask `INIT_FAST_COMPACT` immune to AMD driver `32.0.21045` dynamic root-constant indexing bugs. Rebalanced to **`24 × 256 KiB`** (direct) + **`49 × 4 MiB`** (indirect under `4/4/40`, or **`37 × 4 MiB`** under `4/4/32`) in **−2 MiB less VRAM**.
+  - **Dedicated `pieces_copy_queue` (`LARP_SPLIT_PIECES_COPY=1`) + queue coalescing & targeted barriers:** isolates lightweight sparse geometry uploads (`~0.29 MB`) from heavy buffer-object copies (`~22 MB/frame`), alongside queue run coalescing, targeted buffer barriers, `uint4` card shaders, and overlay upload pooling (#2268).
+  - **Shader compiler & Wave32:** upstream PR #5460 (`t252` shift packing, Wave64/DXIL IR passes, mesh lowering) + Wave32 single-lane `wave_base` (`ed8fef0c` + `d2e46a63`) + `opt.rs` safety fixes.
+- **Live F10 Menu Sliders & Unlocked In-Game Editing:**
+  - New live F10 sliders for **Draw distance scale** (`20%–150%`), **Crowd density** (`0%–150%`), and **Traffic density** (`0%–150%`) across both classic and Performance tabs, translated across all 11 locales.
+  - **Unlocked F10 controls:** Launcher v17.1 writes resolution, upscaler, scale, Frame Generation, and densities to `data\7952987A\settings.ini` instead of locking them with `LARP_*` env vars in `user.env`, allowing live switching in-game.
+- **XeSS-FG, HUDless & MVFG Fixes:**
+  - **XeSS-FG jitter/frame-drop fix:** increased `MAX_INPUT_COPIES` from `4` to `8` (preventing pool starvation alongside `xefg::kept_inputs`) and wired **real HUDless capture** with a GPU read-lease for XeSS-FG.
+  - **Fence/lease HUDless capture + bar repaint:** prevents premature slot overwrites and border/bar artifacts in FSR-FG and MVFG.
+  - **MVFG anti-flicker:** atomic scatter tie-breaking (`PASS == 8`), active pyramid bounds, and A/B resolution scaling while keeping v17.1 barrier optimizations.
+- **Launcher v17.1 UX Polish:**
+  - Safe first-run default (`Series S Native` + `1080p` + `AMD FSR 3.1 Quality` + `Frame Generation Off`).
+  - `Larp-Navi.exe` opens the Seletor on first run if unconfigured and respects your saved Seletor profile afterwards.
+  - Clearer section labels and contextual tips for `1440p` and Frame Generation.
+
+## Changelog
 
 ### v17.0 — New Bilingual WPF Launcher + GitHub Auto-Updater + RDNA 1 & PengVIn Ports
 
@@ -38,8 +58,6 @@
     - **DirectStorage decoded `zlib` cache (`LARP_INFLATE_CACHE_MB`, 128 MiB auto on 16 GB RAM):** avoids repeated disk reads and zlib inflates on camera turns.
     - **Async audio DSP (`LARP_DSP_ASYNC=1`):** runs FFT convolution reverb on dedicated above-normal priority workers with safe `in_flight` drain on deactivate.
     - **`codegen-units = 1` + Fat LTO** in release builds (`−290 KB`, deeper cross-crate inlining).
-
-## Changelog
 
 ### v16.9.1 — stability, hole-free terrain/shadows, and VRAM-neutral jumbo slots (`3c6e8e12`)
 
@@ -130,8 +148,8 @@ Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` i
 
 Requirements: Windows 10/11 x64, x86-64-v3 CPU, AMD RDNA 1 GPU, Microsoft Visual C++ Redistributable 2015–2022 x64, and your own legal copy of the game.
 
-1. Download the ZIP from [**v17.0**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.0). Verify its hash with `Get-FileHash .\Larp-Navi-v17.0-RDNA1.zip -Algorithm SHA256` against `SHA256SUMS.txt`. Unblock the ZIP in *Properties* if needed and extract to a **new** writable folder (not Program Files).
-2. Open **`Larp-Navi Seletor.exe`**, select the folder containing `game_scarlett_master.exe`, pick your profile, and click **PLAY** / **JOGAR**. Or use **`Larp-Navi.exe`** for one-click launch.
+1. Download the ZIP from [**v17.1**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.1) (or click **`↻ Update`** inside `Larp-Navi Seletor.exe` if you are already on v17.0). Verify its hash with `Get-FileHash .\Larp-Navi-v17.1-RDNA1.zip -Algorithm SHA256` against `SHA256SUMS.txt`. Unblock the ZIP in *Properties* if needed and extract to a **new** writable folder (not Program Files).
+2. Open **`Larp-Navi Seletor.exe`**, select the folder containing `game_scarlett_master.exe`, pick your profile, and click **PLAY** / **JOGAR**. Once configured, **`Larp-Navi.exe`** launches with your saved profile in one click.
 3. Future releases can be installed directly via the **`↻ Update`** button inside `Larp-Navi Seletor.exe` (preserves saves, `game-dir.txt`, `user.ps1`, and shader cache).
 
 **Updating:** keep your previous installation folder and make a separate backup of `data\`. Do not overwrite an existing installation or reuse old shader caches. Check `user.ps1` so it does not override the new `4/4/40` MeshEmu profile. Previous releases ([v16.9](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9), [v16.7](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7)) remain available for rollback.

@@ -12,9 +12,29 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 
 ---
 
-## Versão atual: v17.0
+## Versão atual: v17.1
 
-[**Baixar Larp-Navi-v17.0-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.0/Larp-Navi-v17.0-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.0) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+[**Baixar Larp-Navi-v17.1-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.1/Larp-Navi-v17.1-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.1) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+
+### v17.1 — Compactação FastMesh In-Shader, `pieces_copy_queue`, Sliders F10 ao Vivo e Fixes de XeSS-FG / MVFG
+
+- **Otimizações de GPU & Shaders (zero perda de qualidade gráfica):**
+  - **Compactação Wave-Atômica FastMesh In-Shader + `fast_ib_pool` contíguo + anel de 128 slots (`LARP_MESH_FAST_COMPACT=1`):** compacta ~90% dos draws de malha rápidos diretamente no epílogo do shader via `private_global` + wave atomics (`60/60` mesh shaders reais do GTA 6 validados no `dxil.dll`), unificando os buffers de índices em um único recurso contíguo (**1 barreira** em vez de 51+), com `INIT_FAST_COMPACT` via bitmask escalar imune ao bug do driver AMD `32.0.21045`. Rebalanceado para **`24 × 256 KiB`** (direct) + **`49 × 4 MiB`** (indirect em `4/4/40`, ou **`37 × 4 MiB`** em `4/4/32`) com **−2 MiB de VRAM**.
+  - **Fila dedicada `pieces_copy_queue` (`LARP_SPLIT_PIECES_COPY=1`) + coalescência e barreiras direcionadas:** isola uploads leves de geometria esparsa (`~0,29 MB`) das cópias pesadas de buffer objects (`~22 MB/frame`), junto com coalescência de listas, barreiras direcionadas de buffer, shaders `uint4` da camada e pooling de uploads do overlay (#2268).
+  - **Compilador de shaders & Wave32:** port do upstream PR #5460 (`t252` shift packing, passes de IR Wave64/DXIL, mesh lowering) + `wave_base` Wave32 single-lane (`ed8fef0c` + `d2e46a63`) + fixes de segurança em `opt.rs`.
+- **Sliders ao vivo no menu F10 + edição desbloqueada:**
+  - Novos sliders ao vivo no F10 (**Draw distance scale** `20%–150%`, **Crowd density** `0%–150%` e **Traffic density** `0%–150%`) na aba clássica e na aba Desempenho, com tradução nos 11 idiomas.
+  - **Fim do travamento do F10:** o Launcher v17.1 grava resolução, upscaler, escala, Frame Gen e densidades diretamente em `data\7952987A\settings.ini` em vez de travá-los via `LARP_*` no `user.env`, permitindo alternar Upscaler e Frame Generation ao vivo dentro do jogo.
+- **Correções de XeSS-FG, HUDless e MVFG:**
+  - **XeSS-FG sem vibração / queda de frames:** `MAX_INPUT_COPIES` ampliado de `4` para `8` (evitando esgotamento do pool com `xefg::kept_inputs`) e captura **HUDless real** com lease de leitura até a GPU finalizar.
+  - **HUDless com fence/lease + repaint de barras:** evita sobrescrita prematura de slots e artefatos de borda/barras em FSR-FG e MVFG.
+  - **MVFG anti-flicker:** desempate atômico (`PASS == 8`), limites ativos da pirâmide e escala A/B ao mudar resolução, mantendo as otimizações de barreiras da v17.1.
+- **Refino do Launcher v17.1:**
+  - Padrão seguro na primeira execução (`Series S Nativo` + `1080p` + `AMD FSR 3.1 Qualidade` + `Frame Generation Desligado`).
+  - `Larp-Navi.exe` abre o Seletor na primeira execução se ainda não configurado e, depois disso, respeita a última escolha salva.
+  - Rótulos mais claros e dicas contextuais para `1440p` e Frame Generation.
+
+## Histórico
 
 ### v17.0 — Novo Launcher WPF bilingue + Atualizador GitHub + Otimizações RDNA 1 & PengVIn
 
@@ -38,8 +58,6 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
     - **Cache de `zlib` decodificado no DirectStorage (`LARP_INFLATE_CACHE_MB`, 128 MiB automático em 16 GB RAM):** evita reler/descompactar blocos repetidos ao girar a câmera.
     - **Áudio DSP assíncrono (`LARP_DSP_ASYNC=1`):** convolução FFT de reverb em worker threads de prioridade acima do normal com drenagem segura `in_flight`.
     - **`codegen-units = 1` + Fat LTO** no binário release (`−290 KB`, maior inlining entre `larp-hle` e `larp-gpu`).
-
-## Histórico
 
 ### v16.9.1 — estabilidade, sombras/terreno sem buracos e slots jumbo neutros em VRAM (`3c6e8e12`)
 
@@ -187,8 +205,8 @@ Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` i
 
 Requisitos: Windows 10/11 x64, CPU x86-64-v3, GPU AMD RDNA 1, Visual C++ Redistributable 2015–2022 x64 e uma cópia legal do jogo.
 
-1. Baixe o ZIP da [**v17.0**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.0). Compare `Get-FileHash .\Larp-Navi-v17.0-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
-2. Abra **Larp-Navi Seletor.exe** e indique a pasta com `game_scarlett_master.exe`. Escolha o perfil, resolução, upscaler e Frame Gen e pressione **JOGAR**. **Larp-Navi.exe** inicia em um clique (Series S nativo, FSR 3.1 Native AA, XeSS-FG 2×).
+1. Baixe o ZIP da [**v17.1**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.1) (ou clique em **`↻ Atualizar`** se já estiver na v17.0). Compare `Get-FileHash .\Larp-Navi-v17.1-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
+2. Abra **Larp-Navi Seletor.exe** e indique a pasta com `game_scarlett_master.exe`. Escolha o perfil, resolução, upscaler e Frame Gen e pressione **JOGAR**. Depois de configurado, **Larp-Navi.exe** inicia em um clique respeitando sua última escolha salva.
 3. Nas próximas versões, você pode atualizar direto pelo botão **`↻ Atualizar`** no topo do `Larp-Navi Seletor.exe` (preserva `saves`, `game-dir.txt`, `user.ps1` e `cache\`).
 
 **Atualização:** mantenha a pasta antiga e um backup separado de `data\`. Não sobreponha instalações nem reutilize caches antigos. Os launchers reescrevem `user.env`; um `user.ps1` local é lido depois e pode anular o novo perfil. Para uso manual com `series-s.cmd`, adapte o [exemplo de configuração](tools/rdna1/user.rdna1.example.env). As versões [v16.9](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9) e [v16.7](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7) continuam disponíveis.
