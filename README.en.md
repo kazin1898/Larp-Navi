@@ -12,11 +12,36 @@
 
 ---
 
-## Current Release: v16.9.1
+## Current Release: v17.0
 
-[**Download Larp-Navi-v16.9.1-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v16.9.1/Larp-Navi-v16.9.1-RDNA1.zip) · [Release Notes & SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9.1) · [Installation](#installation-rdna-1) · [Building](BUILD.en.md)
+[**Download Larp-Navi-v17.0-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.0/Larp-Navi-v17.0-RDNA1.zip) · [Release Notes & SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.0) · [Installation](#installation-rdna-1) · [Building](BUILD.en.md)
 
-### v16.9.1 — stability, hole-free terrain/shadows, and VRAM-neutral jumbo slots
+### v17.0 — New Bilingual WPF Launcher + GitHub Auto-Updater + RDNA 1 & PengVIn Ports
+
+- **New `Larp-Navi Seletor.exe` (hardware-accelerated WPF, zero external dependencies):**
+  - Clean, compact dark UI (`Segoe UI Variable` + DirectWrite), 60 FPS animations (sliding pill indicators, custom dark rounded dropdowns), and instant **PT-BR / English** toggle.
+  - **Full preset transparency:** **`RDNA 1 Tuned`** and **`Series S Native`** highlighted as **★ Recommended**, with a live summary of exactly what each preset cuts or keeps + side-by-side **"Compare all 3 presets"** modal.
+  - **Output resolution selector** (`720p`, `936p`, `1080p`, `1440p`) with live internal render-resolution readout.
+  - **Full upscaler support:** Intel XeSS, **AMD FSR 3.1** (all 6 quality scales from Ultra Performance to Native AA), and Native TAAU.
+  - **Frame Generation with `MVFG 2x`** added alongside `MVFG 3x/4x/6x`, `XeSS-FG 2x/3x/4x + XeLL`, and `FSR 3.1 FG 2x`.
+  - **Built-in `↻ Update` button (`kazin1898/Larp-Navi`):** checks GitHub Releases, validates ZIP + SHA-256, and updates cleanly while strictly preserving `data\7952987A\saves`, `game-dir.txt`, `user.ps1`, `Larp-Navi Seletor.ini`, `cache\`, and `logs\`.
+  - **`⚙ Advanced` modal:** v17 engine flags (`LARP_OPT_SKIP_UNTOUCHED_LISTS=1` enabled by default, `LARP_ONE_QUEUE`, `LARP_CARD_TIMES`), built-in `user.ps1` editor, Game Folder picker, and `Open play.log`. Full mouse, keyboard, and Xbox/XInput controller support.
+- **GPU, CPU & Memory Optimizations (zero visual downgrades):**
+  - **VRAM-neutral 3-tier `mesh_emu` split-pool (`LARP_MESH_SPLIT_POOL=1`):** trades unused `output` buffers on `indices_only` fast draws to expand the ring from `34 regular + 4 jumbo` (`38` slots / `325 MiB`) to **`51 fast-only + 8 full + 4 jumbo` (`63` slots / `324 MiB`, −1 MiB VRAM)** — raising `avg_batch` from ~23 to `30–36.7` and cutting ~30% of Compute↔Graphics batch flushes.
+  - **Layer upload list coalescing (`LARP_COALESCE_LAYER_LISTS=1`) + `LARP_OPT_SKIP_UNTOUCHED_LISTS=1`:** folds graphics-queue layer upload lists into the same `ExecuteCommandLists` submission, removing the `~2.25 ms` `mip handles' copies` bubble and trimming ~2.5–3 ms/frame of `between lists` idle time.
+  - **Skip NVIDIA `191ecaed` shadow replacement on AMD by default:** native translator runs drastically faster on RDNA 1 (`~4.3 ms` → `< 0.26 ms`).
+  - **Windows ports from `PengVIn-for-RDNA1`:**
+    - `LARP_MESH_COMPACT_STREAMS=1`: compacts unused slow-path mesh outputs not read by the paired pixel shader.
+    - `LARP_BVH_BOX_KEYS=1`: unsigned `u32` distance-key sorting for inline software BVH box hits on AMD.
+    - `LARP_MESH_ROOT_DELTA=1`: root-binding delta reuse (`output`/`base`/`map`) in `mesh_emu`.
+    - **`mimalloc` low-RAM tuning (`purge_delay=200 ms`, `page_commit_on_demand=1`):** cuts Windows process commit by ~0.8–2.1 GB on 16 GB RAM PCs.
+    - **DirectStorage decoded `zlib` cache (`LARP_INFLATE_CACHE_MB`, 128 MiB auto on 16 GB RAM):** avoids repeated disk reads and zlib inflates on camera turns.
+    - **Async audio DSP (`LARP_DSP_ASYNC=1`):** runs FFT convolution reverb on dedicated above-normal priority workers with safe `in_flight` drain on deactivate.
+    - **`codegen-units = 1` + Fat LTO** in release builds (`−290 KB`, deeper cross-crate inlining).
+
+## Changelog
+
+### v16.9.1 — stability, hole-free terrain/shadows, and VRAM-neutral jumbo slots (`3c6e8e12`)
 
 - **No black polygonal holes in terrain — VRAM-neutral jumbo slots (`LARP_MESH_EMU_JUMBO_MB=12`):** MeshEmu dedicates 4 × 12 MiB slow-path jumbo slots for heavy terrain/tessellation shaders (e.g., `795eb95b` at 25,088 B/group rises from 167/250 to **501 groups** with `capskip=0`), automatically trading regular ring slots to keep total MeshEmu pool memory at **325 MiB exact** (0 MiB extra VRAM under the launchers' `4/4/40` profile: 34 regular + 4 × 12 MiB jumbo).
 - **Shadow, terrain, and distant-window fixes (Bug #2):**
@@ -83,7 +108,7 @@ Test system: Ryzen 5 5500, 16 GB RAM, Radeon RX 5500 XT 8 GB (Navi 14), AMD driv
 
 Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` is the main entry point**; both can be added to Steam as non-Steam games. `series-s.cmd` (with your own `user.env`) is the manual/advanced path. Source in [`launcher/`](launcher/) (C#, compiled with built-in .NET Framework 4 `csc.exe`).
 
-- **`Larp-Navi Seletor.exe`** — interactive selector for preset, upscaler, frame generation, and controller-only mode (step 4/4). Navigable via keyboard, mouse, or XInput controller. Saves last picks in `Larp-Navi Seletor.ini`. Log: `logs\larp-navi-seletor.log`.
+- **`Larp-Navi Seletor.exe`** — modern bilingual (PT-BR / EN) WPF launcher with transparent preset comparison, output resolution (`720p`/`936p`/`1080p`/`1440p`), full XeSS/FSR 3.1/TAAU upscaling, Frame Generation (including `MVFG 2x`), controller-only mode, `user.ps1` editor, log viewer, and built-in GitHub auto-updater. Navigable via mouse, keyboard, or XInput controller. Saves picks in `Larp-Navi Seletor.ini`. Log: `logs\larp-navi-seletor.log`.
 - **`Larp-Navi.exe`** — one-click launcher (`2 / 8 / 1`: Series S native + FSR 3.1 Native AA + XeSS-FG 2× + XeLL). Log: `logs\larp-navi-launcher.log`.
 - **First run:** if `game-dir.txt` is missing or invalid, both launchers open the Windows folder picker to locate `game_scarlett_master.exe`.
 - **`--sem-mouse`** (either launcher): appends `LARP_KBM=0` to `user.env` for controller-only play.
@@ -105,9 +130,9 @@ Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` i
 
 Requirements: Windows 10/11 x64, x86-64-v3 CPU, AMD RDNA 1 GPU, Microsoft Visual C++ Redistributable 2015–2022 x64, and your own legal copy of the game.
 
-1. Download the ZIP from [**v16.9.1**](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9.1). Verify its hash with `Get-FileHash .\Larp-Navi-v16.9.1-RDNA1.zip -Algorithm SHA256` against `SHA256SUMS.txt`. Unblock the ZIP in *Properties* if needed and extract to a **new** writable folder (not Program Files).
-2. Open **`Larp-Navi Seletor.exe`**, select the folder containing `game_scarlett_master.exe`, pick your profile, and click **JOGAR** (Play). Or use **`Larp-Navi.exe`** for one-click `2 / 8 / 1`.
-3. Wait for initial shader compilation on the first launch. See **`README.txt`** (English) or **`LEIA-ME.txt`** (Portuguese) inside the ZIP for Steam, controller, and troubleshooting tips.
+1. Download the ZIP from [**v17.0**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.0). Verify its hash with `Get-FileHash .\Larp-Navi-v17.0-RDNA1.zip -Algorithm SHA256` against `SHA256SUMS.txt`. Unblock the ZIP in *Properties* if needed and extract to a **new** writable folder (not Program Files).
+2. Open **`Larp-Navi Seletor.exe`**, select the folder containing `game_scarlett_master.exe`, pick your profile, and click **PLAY** / **JOGAR**. Or use **`Larp-Navi.exe`** for one-click launch.
+3. Future releases can be installed directly via the **`↻ Update`** button inside `Larp-Navi Seletor.exe` (preserves saves, `game-dir.txt`, `user.ps1`, and shader cache).
 
 **Updating:** keep your previous installation folder and make a separate backup of `data\`. Do not overwrite an existing installation or reuse old shader caches. Check `user.ps1` so it does not override the new `4/4/40` MeshEmu profile. Previous releases ([v16.9](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9), [v16.7](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7)) remain available for rollback.
 
