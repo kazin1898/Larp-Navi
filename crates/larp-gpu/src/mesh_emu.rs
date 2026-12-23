@@ -85,9 +85,10 @@ use crate::host::{Host, host};
 pub(crate) const RING: usize = 128;
 
 /// Dedicated small fast-only slot tier inside `fast_ib_pool` for direct draws
-/// (avg ~7.7 groups = 12 KiB; 512 KiB holds up to 341 groups of 128 prims).
-const FAST_SMALL_SLOTS: usize = 64;
-const FAST_SMALL_BYTES: u64 = 512 << 10;
+/// (avg ~7.7 groups = 12 KiB; 256 KiB holds up to 170 groups of 128 prims while
+/// costing only 6 MiB total, leaving maximum 4 MiB slots for indirect draws).
+const FAST_SMALL_SLOTS: usize = 24;
+const FAST_SMALL_BYTES: u64 = 256 << 10;
 
 /// Fallback per-slot sizes for the intermediate vertex/primitive output buffer.
 const OUTPUT_FALLBACK_SIZES: &[u64] = &[8 << 20, 4 << 20, 2 << 20];
@@ -3922,10 +3923,10 @@ mod tests {
 
         // 4/4/40 + 4x12 MiB jumbo on 8 GB RDNA 1:
         // unsplit = 34 regular + 4 jumbo = 38 slots (325 MiB)
-        // split   = 8 full + 4 jumbo + 64 small fast (512 KiB) + 43 large fast (4 MiB) = 119 slots (<= 128, <= 325 MiB)
+        // split   = 8 full + 4 jumbo + 24 small fast (256 KiB) + 49 large fast (4 MiB) = 85 slots (<= 128, <= 325 MiB)
         let baseline_40 = regular_slots_for_jumbo(40, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
         let (full, large, small) = split_pool_counts(baseline_40, JUMBO_SLOTS, 4 << 20, 4 << 20, true);
-        assert_eq!((full, large, small), (8, 43, 64));
+        assert_eq!((full, large, small), (8, 49, 24));
         assert!(full + JUMBO_SLOTS + large + small <= RING);
         let unsplit_bytes = mesh_pool_bytes(4 << 20, 4 << 20, baseline_40)
             + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS);
@@ -3935,10 +3936,10 @@ mod tests {
             + FAST_SMALL_BYTES * small as u64;
         assert!(split_bytes <= unsplit_bytes, "split {split_bytes} > unsplit {unsplit_bytes}");
 
-        // 4/4/32 + 4x12 MiB jumbo default 8 GB config: 8 full + 4 jumbo + 64 small + 31 large = 107 slots.
+        // 4/4/32 + 4x12 MiB jumbo default 8 GB config: 8 full + 4 jumbo + 24 small + 37 large = 73 slots.
         let baseline_32 = regular_slots_for_jumbo(32, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
         let (full32, large32, small32) = split_pool_counts(baseline_32, JUMBO_SLOTS, 4 << 20, 4 << 20, true);
-        assert_eq!((full32, large32, small32), (8, 31, 64));
+        assert_eq!((full32, large32, small32), (8, 37, 24));
         assert!(full32 + JUMBO_SLOTS + large32 + small32 <= RING);
         assert!(
             mesh_pool_bytes(4 << 20, 4 << 20, full32)
