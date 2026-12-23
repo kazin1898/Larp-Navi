@@ -24,19 +24,18 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("Larp-Navi Seletor")]
 [assembly: AssemblyProduct("Larp-Navi")]
-[assembly: AssemblyDescription("GTA VI Larp-Navi v17: launcher RDNA 1 moderno bilingue com update via GitHub")]
-[assembly: AssemblyVersion("17.0.0.0")]
-[assembly: AssemblyFileVersion("17.0.0.0")]
+[assembly: AssemblyDescription("GTA VI Larp-Navi v17.1: launcher RDNA 1 moderno bilingue com F10 ao vivo e update via GitHub")]
+[assembly: AssemblyVersion("17.1.0.0")]
+[assembly: AssemblyFileVersion("17.1.0.0")]
 
 static class Seletor
 {
     const string ExeName = "Larp-Navi Seletor.exe";
     const string LogName = "larp-navi-seletor.log";
-    const string ArquivoUltima = "Larp-Navi Seletor.ini";
 
     static string Cabecalho(Escolha e)
     {
-        return "# Gerado automaticamente pelo Larp-Navi Seletor.exe (Larp-Navi RDNA1 v17: " + e.Codigo + ")";
+        return "# Gerado automaticamente pelo Larp-Navi Seletor.exe (Larp-Navi RDNA1 " + LarpCore.AppVersion + ": " + e.Codigo + ")";
     }
 
     [STAThread]
@@ -47,10 +46,10 @@ static class Seletor
 
         bool semMouseArg = LarpCore.TirarSemMouse(ref args);
         string root = LarpCore.PastaDoExe();
-        string ultimaPath = Path.Combine(root, ArquivoUltima);
+        string ultimaPath = Path.Combine(root, LarpCore.ArquivoUltima);
 
         bool en;
-        Escolha inicial = LerUltima(ultimaPath, out en);
+        Escolha inicial = LarpCore.LerUltima(ultimaPath, out en);
         if (!LarpCore.GarantirPastaDoJogo(root, en)) return 0;
 
         if (semMouseArg)
@@ -69,12 +68,12 @@ static class Seletor
 
         if (win.Atualizando)
         {
-            SalvarUltima(ultimaPath, win.EscolhaAtual(), win.Ingles);
+            LarpCore.SalvarUltima(ultimaPath, win.EscolhaAtual(), win.Ingles);
             return 0;
         }
         if (win.Resultado == null) return 0;
 
-        SalvarUltima(ultimaPath, win.Resultado, win.Ingles);
+        LarpCore.SalvarUltima(ultimaPath, win.Resultado, win.Ingles);
         return LarpCore.Jogar(root, ExeName, LogName, Cabecalho(win.Resultado), win.Resultado, args, win.Ingles);
     }
 
@@ -127,7 +126,7 @@ static class Seletor
                 e = new Escolha(e.Preset, e.UpscalerEngine, e.UpscalerScale, e.Fg, e.Resolution, true,
                     e.SkipUntouchedLists, e.OneQueue, e.CardTimes);
             }
-            if (data != null) LarpCore.ApplySettings(Path.GetFullPath(data), e.PresetMode);
+            if (data != null) LarpCore.ApplySettings(Path.GetFullPath(data), e);
             LarpCore.WriteEnv(Path.GetFullPath(env), LarpCore.EnvLines(e, Cabecalho(e)));
             Console.WriteLine("[dry-run] Preset=" + e.PresetMode + " ConsoleArg=" + e.ConsoleArg +
                 " Res=" + e.Resolution + " Upscaler=" + e.UpscalerLabel + " FG=" + e.FgLabel +
@@ -139,73 +138,6 @@ static class Seletor
             Console.Error.WriteLine("dry-run: " + ex.Message);
             return 2;
         }
-    }
-
-    static Escolha LerUltima(string path, out bool en)
-    {
-        en = LarpCore.IdiomaPadraoIngles();
-        int preset = 2, legacyUpscaler = 4, fg = 1;
-        string engine = null, scale = null, res = "1920x1080";
-        bool semMouse = false, skipUntouched = true, oneQueue = false, cardTimes = false;
-        try
-        {
-            if (File.Exists(path))
-            {
-                foreach (string linha in File.ReadAllLines(path))
-                {
-                    string t = linha.Trim();
-                    if (t.Length == 0 || t.StartsWith(";") || t.StartsWith("#")) continue;
-                    string[] kv = t.Split(new[] { '=' }, 2);
-                    if (kv.Length != 2) continue;
-                    string k = kv[0].Trim().ToLowerInvariant();
-                    string s = kv[1].Trim();
-                    int v;
-                    switch (k)
-                    {
-                        case "preset": if (int.TryParse(s, out v) && v >= 1 && v <= 3) preset = v; break;
-                        case "upscaler": if (int.TryParse(s, out v) && v >= 1 && v <= 8) legacyUpscaler = v; break;
-                        case "engine": engine = s; break;
-                        case "scale": scale = s; break;
-                        case "resolution": res = Escolha.NormalizarResolucao(s); break;
-                        case "fg": if (int.TryParse(s, out v) && v >= 0 && v <= 8) fg = v; break;
-                        case "mouse": if (int.TryParse(s, out v) && (v == 0 || v == 1)) semMouse = v == 0; break;
-                        case "skip_untouched": if (int.TryParse(s, out v)) skipUntouched = v != 0; break;
-                        case "one_queue": if (int.TryParse(s, out v)) oneQueue = v != 0; break;
-                        case "card_times": if (int.TryParse(s, out v)) cardTimes = v != 0; break;
-                        case "lang": en = string.Equals(s, "en", StringComparison.OrdinalIgnoreCase); break;
-                    }
-                }
-            }
-        }
-        catch { }
-
-        if (!string.IsNullOrEmpty(engine))
-            return new Escolha(preset, engine, scale ?? "quality", fg, res, semMouse, skipUntouched, oneQueue, cardTimes);
-        Escolha leg = Escolha.FromLegacy(preset, legacyUpscaler, fg, semMouse, res, skipUntouched);
-        return new Escolha(leg.Preset, leg.UpscalerEngine, leg.UpscalerScale, leg.Fg, leg.Resolution,
-            leg.SemMouse, skipUntouched, oneQueue, cardTimes);
-    }
-
-    static void SalvarUltima(string path, Escolha e, bool en)
-    {
-        try
-        {
-            var sb = new StringBuilder();
-            sb.AppendLine("; Ultima escolha do Larp-Navi Seletor.exe (v17)");
-            sb.AppendLine("lang=" + (en ? "en" : "pt"));
-            sb.AppendLine("preset=" + e.Preset);
-            sb.AppendLine("resolution=" + e.Resolution);
-            sb.AppendLine("engine=" + e.UpscalerEngine);
-            sb.AppendLine("scale=" + e.UpscalerScale);
-            sb.AppendLine("upscaler=" + e.LegacyUpscalerCode);
-            sb.AppendLine("fg=" + e.Fg);
-            sb.AppendLine("mouse=" + (e.SemMouse ? 0 : 1));
-            sb.AppendLine("skip_untouched=" + (e.SkipUntouchedLists ? 1 : 0));
-            sb.AppendLine("one_queue=" + (e.OneQueue ? 1 : 0));
-            sb.AppendLine("card_times=" + (e.CardTimes ? 1 : 0));
-            File.WriteAllText(path, sb.ToString(), Encoding.ASCII);
-        }
-        catch { }
     }
 }
 
@@ -1250,10 +1182,10 @@ sealed class LauncherWindow : Window
         var upCol = new StackPanel();
         txtUpSec = SectionLabel();
         txtUpSec.Margin = new Thickness(0, 0, 0, 8);
-        int upIdx = inicial.UpscalerEngine == "fsr" ? 1 : (inicial.UpscalerEngine == "off" ? 2 : 0);
+        int upIdx = inicial.UpscalerEngine == "xess" ? 1 : (inicial.UpscalerEngine == "off" ? 2 : 0);
         segUpscaler = new AnimatedSegment(new[]
         {
-            new SegmentOption("XeSS"), new SegmentOption("FSR 3.1"), new SegmentOption("TAAU")
+            new SegmentOption("FSR 3.1"), new SegmentOption("XeSS"), new SegmentOption("TAAU")
         }, upIdx, 42);
         segUpscaler.Changed += delegate { UpdateStateUi(false); };
         upCol.Children.Add(txtUpSec);
@@ -1371,8 +1303,8 @@ sealed class LauncherWindow : Window
 
         ddFg.SetItems(en
             ? new[] {
-                "Off (native FPS)",
-                "Intel XeSS-FG 2x + XeLL (recommended)",
+                "Off (native FPS \u2014 recommended)",
+                "Intel XeSS-FG 2x + XeLL",
                 "AMD FSR 3.1 FG 2x",
                 "MVFG 2x (layer native)",
                 "MVFG 3x",
@@ -1382,8 +1314,8 @@ sealed class LauncherWindow : Window
                 "Intel XeSS-FG 4x + XeLL"
             }
             : new[] {
-                "Desligado (FPS nativo)",
-                "Intel XeSS-FG 2x + XeLL (recomendado)",
+                "Desligado (FPS nativo \u2014 recomendado)",
+                "Intel XeSS-FG 2x + XeLL",
                 "AMD FSR 3.1 FG 2x",
                 "MVFG 2x (nativo da camada)",
                 "MVFG 3x",
@@ -1408,14 +1340,13 @@ sealed class LauncherWindow : Window
         txtSub.Text = en
             ? "GTA VI Recomp \u00b7 Clean, transparent and ready to play"
             : "GTA VI Recomp \u00b7 Simples, transparente e pronto para jogar";
-        txtPresetSec.Text = "CONSOLE / PRESET";
+        txtPresetSec.Text = en ? "1. WORLD & GRAPHICS PRESET" : "1. PRESET GR\u00c1FICO E DO MUNDO";
         txtCompareLink.Text = en ? "Compare all 3 presets" : "Comparar os 3 presets";
-        txtResSec.Text = en ? "OUTPUT RESOLUTION" : "RESOLU\u00c7\u00c3O DE SA\u00cdDA";
-        txtUpSec.Text = "UPSCALER";
-        txtScaleSec.Text = en ? "RENDER QUALITY" : "QUALIDADE INTERNA";
-        txtFgSec.Text = "FRAME GENERATION";
+        txtResSec.Text = en ? "2. OUTPUT RESOLUTION" : "2. RESOLU\u00c7\u00c3O DE SA\u00cdDA";
+        txtUpSec.Text = en ? "3. UPSCALER ENGINE" : "3. MOTOR DE UPSCALER";
+        txtScaleSec.Text = en ? "UPSCALER SCALE (INTERNAL RES)" : "ESCALA DO UPSCALER (RES. INTERNA)";
+        txtFgSec.Text = en ? "4. FRAME GENERATION (LIVE IN F10)" : "4. FRAME GENERATION (AO VIVO NO F10)";
         txtInputSec.Text = en ? "CONTROLS" : "CONTROLES";
-        txtHint.Text = en ? "Enter / A: Play  \u00b7  Esc: Quit" : "Enter / A: Jogar  \u00b7  Esc: Sair";
         btnPlay.ButtonText = en ? "\u25b6  PLAY" : "\u25b6  JOGAR";
 
         string rec = en ? "\u2605 Recommended" : "\u2605 Recomendado";
@@ -1432,8 +1363,8 @@ sealed class LauncherWindow : Window
             });
 
         segUpscaler.UpdateOptions(en
-            ? new[] { new SegmentOption("Intel XeSS"), new SegmentOption("AMD FSR 3.1"), new SegmentOption("Native TAAU") }
-            : new[] { new SegmentOption("Intel XeSS"), new SegmentOption("AMD FSR 3.1"), new SegmentOption("TAAU Nativo") });
+            ? new[] { new SegmentOption("AMD FSR 3.1"), new SegmentOption("Intel XeSS"), new SegmentOption("Native TAAU") }
+            : new[] { new SegmentOption("AMD FSR 3.1"), new SegmentOption("Intel XeSS"), new SegmentOption("TAAU Nativo") });
 
         segInput.UpdateOptions(en
             ? new[] { new SegmentOption("Pad + Keyboard"), new SegmentOption("Controller Only") }
@@ -1447,7 +1378,7 @@ sealed class LauncherWindow : Window
     {
         int preset = segPreset.Selected + 1;
         string res = Escolha.ResolucoesValidas[segRes.Selected];
-        string engine = segUpscaler.Selected == 1 ? "fsr" : (segUpscaler.Selected == 2 ? "off" : "xess");
+        string engine = segUpscaler.Selected == 1 ? "xess" : (segUpscaler.Selected == 2 ? "off" : "fsr");
         string scale = engine == "off" ? "default" : Escolha.EscalasValidas[ddScale.Selected];
         int fg = engine == "off" ? 0 : FgIds[ddFg.Selected];
         bool semMouse = segInput.Selected == 1;
@@ -1463,19 +1394,19 @@ sealed class LauncherWindow : Window
         int p = segPreset.Selected;
         if (p == 0)
         {
-            txtInfoTitle.Text = en ? "What RDNA 1 Tuned cuts (Series S base):" : "O que o RDNA 1 Otimizado reduz (base Series S):";
+            txtInfoTitle.Text = en ? "What RDNA 1 Tuned cuts (Series S base \u2014 editable live in F10):" : "O que o RDNA 1 Otimizado reduz (base Series S \u2014 ajust\u00e1vel no F10):";
             txtInfoTag.Text = en ? "Lighter \u00b7 With cuts" : "Mais leve \u00b7 Com cortes";
             txtInfoBody.Text = en
-                ? "Keeps 3 near shadow cascades (skips distant & dynamic RT shadows); lowers GI, reflections, water (no SSR), volumetrics, grass (25%), and NPC/vehicle textures to Low; disables motion blur/lens flares; trims crowds (15%), traffic (20%), and uses dynamic LOD."
-                : "Mant\u00e9m 3 cascatas de sombra pr\u00f3ximas (corta distantes e RT din\u00e2micas); reduz GI, reflexos, \u00e1gua (sem SSR), volum\u00e9tricos, grama (25%) e texturas de NPCs/ve\u00edculos para Low; desativa motion blur/lens flares; reduz pedestres (15%), tr\u00e1fego (20%) e ativa LOD din\u00e2mico.";
+                ? "Keeps 3 near shadow cascades (skips distant & RT shadows); lowers GI, reflections, water, volumetrics, grass (25%), and NPC/vehicle textures to Low; starts crowds at 15% and traffic at 20% (adjustable live in F10)."
+                : "Mant\u00e9m 3 cascatas de sombra pr\u00f3ximas (corta distantes e RT); reduz GI, reflexos, \u00e1gua, volum\u00e9tricos, grama (25%) e texturas para Low; inicia multid\u00e3o em 15% e tr\u00e1fego em 20% (ajust\u00e1veis ao vivo no F10).";
         }
         else if (p == 1)
         {
             txtInfoTitle.Text = en ? "What Xbox Series S Native includes (ZERO cuts):" : "O que tem no Xbox Series S Nativo (ZERO cortes):";
             txtInfoTag.Text = en ? "Original look \u00b7 8 GB VRAM" : "Visual original \u00b7 8 GB VRAM";
             txtInfoBody.Text = en
-                ? "100% stock Series S look: GI, lighting, shadows, water, particles, grass, crowds (100%), and traffic (100%) untouched. Uses the stock Series S streaming budget (~1.3 GB pool) \u2014 ideal for 8 GB VRAM cards with zero quality loss."
-                : "100% fiel ao console Series S: GI, ilumina\u00e7\u00e3o, sombras, \u00e1gua, part\u00edculas, grama, multid\u00e3o (100%) e tr\u00e1fego (100%) intactos. Usa o or\u00e7amento nativo do Series S (pool ~1,3 GB) \u2014 ideal para placas de 8 GB sem perda visual.";
+                ? "100% stock Series S look: GI, lighting, shadows, water, grass, crowds (100%), and traffic (100%) untouched. Stock Series S streaming pool (~1.3 GB) \u2014 ideal for 8 GB VRAM. Upscaler, FG & densities stay editable live in F10."
+                : "100% fiel ao Series S: GI, ilumina\u00e7\u00e3o, sombras, \u00e1gua, grama, multid\u00e3o (100%) e tr\u00e1fego (100%) intactos. Pool nativo (~1,3 GB) \u2014 ideal para 8 GB de VRAM. Upscaler, FG e densidades ficam ajust\u00e1veis ao vivo no F10.";
         }
         else
         {
@@ -1483,7 +1414,7 @@ sealed class LauncherWindow : Window
             txtInfoTag.Text = en ? "Max fidelity \u00b7 Heavier" : "Fidelidade m\u00e1xima \u00b7 Mais pesado";
             txtInfoBody.Text = en
                 ? "100% stock Series X look: higher LOD draw distances, textures, reflections, shadows, and larger streaming pool (~2.2 GB). Significantly heavier on GPU, 8 GB VRAM, and 16 GB system RAM."
-                : "100% fiel ao console Series X: maior dist\u00e2ncia de detalhes (LOD), texturas, reflexos, sombras e pool de streaming (~2,2 GB). Exige bem mais GPU, VRAM (8 GB) e RAM (16 GB).";
+                : "100% fiel ao Series X: maior dist\u00e2ncia de detalhes (LOD), texturas, reflexos, sombras e pool de streaming (~2,2 GB). Exige bem mais GPU, VRAM (8 GB) e RAM (16 GB).";
         }
 
         if (animateInfo)
@@ -1515,12 +1446,32 @@ sealed class LauncherWindow : Window
 
         string pName = p == 0 ? (en ? "RDNA 1 Tuned" : "RDNA 1 Otimizado") : (p == 1 ? (en ? "Series S Native" : "Series S Nativo") : (en ? "Series X Native" : "Series X Nativo"));
         string rShort = segRes.Selected == 0 ? "720p" : (segRes.Selected == 1 ? "936p" : (segRes.Selected == 2 ? "1080p" : "1440p"));
-        string upShort = segUpscaler.Selected == 0 ? "XeSS" : (segUpscaler.Selected == 1 ? "FSR 3.1" : "TAAU");
+        string upShort = segUpscaler.Selected == 0 ? "FSR 3.1" : (segUpscaler.Selected == 1 ? "XeSS" : "TAAU");
         string scShort = Escolha.LabelEscala(Escolha.EscalasValidas[ddScale.Selected]).Split('-')[0].Trim();
-        string fgShort = taau ? "FG Off" : EscolhaAtual().FgLabel.Split('-')[0].Trim();
+        Escolha cur = EscolhaAtual();
+        string fgShort = taau ? "FG Off" : cur.FgLabel.Split('-')[0].Trim();
         txtSummary.Text = taau
             ? (pName + " \u00b7 " + rShort + " \u00b7 " + upShort)
             : (pName + " \u00b7 " + rShort + " \u00b7 " + upShort + " " + scShort + " \u00b7 " + fgShort);
+
+        if (segRes.Selected == 3)
+        {
+            txtHint.Text = en
+                ? "Tip: 1440p is heavy on 8 GB RDNA 1 (1080p recommended)"
+                : "Dica: 1440p pesa em RDNA 1 de 8 GB (1080p recomendado)";
+        }
+        else if (!taau && cur.Fg != 0)
+        {
+            txtHint.Text = en
+                ? "Tip: FG looks cleanest at 30+ base FPS \u00b7 Toggle live in F10"
+                : "Dica: FG fica mais limpo acima de 30 FPS base \u00b7 Ajuste no F10";
+        }
+        else
+        {
+            txtHint.Text = en
+                ? "Enter / A: Play  \u00b7  F10: live sliders & FG"
+                : "Enter / A: Jogar  \u00b7  F10: sliders e FG ao vivo";
+        }
     }
 
     void OnUpdateClicked()
@@ -1599,7 +1550,7 @@ sealed class LauncherWindow : Window
                 segRes.Selected = 2;
                 segUpscaler.Selected = 0;
                 ddScale.Selected = 3;
-                ddFg.Selected = 1;
+                ddFg.Selected = 0;
                 segInput.Selected = 0;
                 skipUntouched = true;
                 oneQueue = false;

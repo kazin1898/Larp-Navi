@@ -133,6 +133,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
+    (
+        "look.tab.performance",
+        &[("look.section.world_draws", &["draw_scale", "crowd_density", "traffic_density"])],
+    ),
 ];
 
 /// The untested options' tabs, by their keys.

@@ -19119,7 +19119,24 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            if whole {
+            let xefg_hudless = if crate::xefg::presents() && over.is_empty() {
+                crate::hudless::presented(texture)
+            } else {
+                None
+            };
+            if let Some(lease) = &xefg_hudless {
+                list.ResourceBarrier(&[transition(
+                    &lease.texture,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                crate::xefg::tag(list, &lease.texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [own.0, own.1]);
+                list.ResourceBarrier(&[transition(
+                    &lease.texture,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )]);
+            } else if whole {
                 crate::xefg::tag(list, texture, D3D12_RESOURCE_STATE_COPY_SOURCE, [width, height]);
             } else {
                 crate::xefg::tag(list, texture, D3D12_RESOURCE_STATES(0x40 | 0x80), [own.0, own.1]);
@@ -19193,6 +19210,10 @@ impl Host {
             if let Some(panel) = overlay {
                 // Until the list that copies from it has run.
                 retire(panel);
+            }
+            if let Some(lease) = xefg_hudless {
+                // Hold the HUDless ring lease until `copy` has retired on the GPU.
+                retire(Box::new(lease));
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);

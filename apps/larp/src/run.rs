@@ -302,7 +302,6 @@ pub fn run(
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::fov::install(&hash, image.base()) };
     crate::hooks::population(&hash, image.base());
-    larp_hle::population::from_env();
     crate::hooks::rain_height_range(&hash, image.base());
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.

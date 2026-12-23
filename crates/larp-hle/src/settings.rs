@@ -359,6 +359,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         // Nits, any number of the variable's range (`larp_gpu::hdr`).
         Target::HdrPaperWhite => nits_value(&text, 80.0, 500.0),
         Target::HdrPeakNits => nits_value(&text, 200.0, 10_000.0),
+        Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
+        Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),
         Target::Language => {
             let trimmed = text.trim();
             if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("system") {
@@ -435,6 +437,8 @@ fn env_values(s: &Setting) -> String {
         | Target::WeatherFix => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::HdrPaperWhite => format!("{}, or a number of nits from 80 to 500", names()),
         Target::HdrPeakNits => format!("{}, or a number of nits from 200 to 10000", names()),
+        Target::DrawScale => format!("{}, or a ratio from 0.20 to 1.50", names()),
+        Target::CrowdDensity | Target::TrafficDensity => format!("{}, or a ratio from 0.0 to 1.50", names()),
         Target::Language => format!("auto, system, {}", names()),
     }
 }
@@ -466,6 +470,8 @@ fn ours(target: Target, value: Option<f64>) {
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
+        Target::CrowdDensity => crate::population::set_crowd(value.map(|v| v as f32)),
+        Target::TrafficDensity => crate::population::set_traffic(value.map(|v| v as f32)),
         Target::Vignette => crate::screenfx::set(crate::screenfx::Effect::Vignette, value == Some(0.0)),
         Target::FilmGrain => crate::screenfx::set(crate::screenfx::Effect::FilmGrain, value == Some(0.0)),
         Target::LensFlares => crate::screenfx::set(crate::screenfx::Effect::LensFlares, value == Some(0.0)),
@@ -480,7 +486,7 @@ fn ours(target: Target, value: Option<f64>) {
             };
             larp_core::i18n::set_language(tag);
         }
-        Target::Field { .. } | Target::OutputSize { .. } => {}
+        Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => {}
     }
 }
 
@@ -526,6 +532,8 @@ fn ours_status(target: Target) -> String {
         Target::HudPlacement | Target::HudScale => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
+        Target::CrowdDensity => crate::population::crowd_status(),
+        Target::TrafficDensity => crate::population::traffic_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
         Target::WeatherFix => crate::weather::status(),
         Target::Language
@@ -537,6 +545,7 @@ fn ours_status(target: Target) -> String {
         | Target::HdrPaperWhite
         | Target::HdrPeakNits
         | Target::Fov(_)
+        | Target::DrawScale
         | Target::Field { .. }
         | Target::OutputSize { .. } => String::new(),
     }
@@ -1299,7 +1308,10 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
-            | Target::Language => None,
+            | Target::Language
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity => None,
         }
     }
 }
@@ -1354,7 +1366,85 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::HdrPaperWhite
             | Target::HdrPeakNits
             | Target::Fov(_)
-            | Target::Language => {}
+            | Target::Language
+            | Target::DrawScale
+            | Target::CrowdDensity
+            | Target::TrafficDensity => {}
+        }
+    }
+}
+
+fn parse_scale_env(text: &str, min: f64, max: f64) -> Option<f64> {
+    let t = text.trim();
+    let v = if let Some(pct) = t.strip_suffix('%') {
+        pct.trim().parse::<f64>().ok()? / 100.0
+    } else {
+        t.parse::<f64>().ok()?
+    };
+    (v.is_finite() && (min..=max).contains(&v)).then_some(v)
+}
+
+fn is_draw_scale_controlled(key: &str) -> bool {
+    matches!(key, "object_detail_distance" | "grass_lod" | "small_cull_threshold")
+}
+
+fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+    opts.iter()
+        .find(|o| o.def.target == Target::DrawScale)
+        .and_then(Opt::written)
+}
+
+/// Scales un-overridden draw-distance fields (`object_detail_distance`, `grass_lod`,
+/// and inverse `small_cull_threshold` for `< 1.0`) from their captured base `o.title`,
+/// or restores `o.title` when `scale` is `None`.
+///
+/// # Safety
+/// `block` must be a writable settings block of [`BLOCK_SIZE`] bytes.
+unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
+    for o in opts {
+        if !is_draw_scale_controlled(o.def.key) || o.written().is_some() {
+            continue;
+        }
+        let Some(base) = o.title else {
+            continue;
+        };
+        let val = match scale {
+            None => base,
+            Some(s) => match o.def.key {
+                "object_detail_distance" => {
+                    if base > 0.0 {
+                        (base * s).clamp(0.15, 4.0)
+                    } else {
+                        base
+                    }
+                }
+                "grass_lod" => {
+                    if base > 0.0 {
+                        (base * s).clamp(0.10, 4.0)
+                    } else {
+                        base
+                    }
+                }
+                "small_cull_threshold" => {
+                    if s < 1.0 {
+                        if base > 0.0 {
+                            (base / s).min(4.0)
+                        } else {
+                            ((1.0 - s) * 2.5).clamp(0.0, 4.0)
+                        }
+                    } else {
+                        base
+                    }
+                }
+                _ => base,
+            },
+        };
+        // SAFETY: `o.def.target` is a valid `Target::Field` within `BLOCK_SIZE` bytes of `block`.
+        unsafe { put(block, o.def.target, val) };
+        if o.def.key == LOD_KEY {
+            // Hold only finite positive values: a base <= 0 is left unscaled above,
+            // and the engine consumer divides by the held global.
+            lod_want(scale.map(|_| val).filter(|v| v.is_finite() && *v > 0.0));
         }
     }
 }
@@ -1371,6 +1461,7 @@ pub unsafe fn applying(block: *mut u8) {
     let Some(s) = guard.as_mut() else { return };
     let first = !s.applied;
     s.applied = true;
+    let draw_scale = draw_scale_value(&s.opts);
     let mut ours = Vec::new();
     let mut own = Vec::new();
     for o in &mut s.opts {
@@ -1385,7 +1476,14 @@ pub unsafe fn applying(block: *mut u8) {
             own.push((o.def.key, o.number(was)));
         }
         match o.written() {
-            None => o.title = Some(was),
+            None => {
+                if first
+                    || o.title.is_none()
+                    || !(draw_scale.is_some() && is_draw_scale_controlled(o.def.key))
+                {
+                    o.title = Some(was);
+                }
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
@@ -1406,6 +1504,13 @@ pub unsafe fn applying(block: *mut u8) {
                     );
                 }
             }
+        }
+    }
+    if let Some(scale) = draw_scale {
+        // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
+        unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };
+        if first {
+            ours.push(format!("draw_scale {}%", (scale * 100.0).round() as u32));
         }
     }
     // The cap now in the block, ours or the title's: the frame clock's.
@@ -1515,25 +1620,45 @@ unsafe fn hand_over(manager: usize) {
         std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
     };
     let mut given = Vec::new();
+    let mut recalc_draw_scale = false;
     for o in &mut s.opts {
         let Some(pick) = o.queued.take() else {
             continue;
         };
         o.running = pick;
-        // The hold follows the change now: the set may take it as no change
-        // (the title's block already held that value), and then no apply
-        // ([`applying`]) follows to update it, e.g. `1` to `default` with the
-        // title's own `1`.
-        if o.def.key == LOD_KEY {
-            lod_want(o.written());
+        if o.def.target == Target::DrawScale {
+            recalc_draw_scale = true;
+            given.push(format!(
+                "draw_scale={}",
+                pick.map_or("default", |i| o.def.choices[i].text)
+            ));
+        } else {
+            // The hold follows the change now: the set may take it as no change
+            // (the title's block already held that value), and then no apply
+            // ([`applying`]) follows to update it, e.g. `1` to `default` with the
+            // title's own `1`.
+            if o.def.key == LOD_KEY {
+                lod_want(o.written());
+            }
+            if o.def.target.in_block()
+                && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
+            {
+                // SAFETY: our copy, BLOCK_SIZE bytes.
+                unsafe { put(block, o.def.target, v) };
+                given.push(format!("{}={}", o.def.key, o.number(v)));
+                if o.def.key == LOD_KEY {
+                    lod_want(pick.map(|_| v).filter(|v| v.is_finite() && *v > 0.0));
+                }
+                if is_draw_scale_controlled(o.def.key) && pick.is_none() {
+                    recalc_draw_scale = true;
+                }
+            }
         }
-        if o.def.target.in_block()
-            && let Some(v) = pick.map(|i| o.def.choices[i].value).or(o.title)
-        {
-            // SAFETY: our copy, BLOCK_SIZE bytes.
-            unsafe { put(block, o.def.target, v) };
-            given.push(format!("{}={}", o.def.key, o.number(v)));
-        }
+    }
+    if recalc_draw_scale {
+        let scale = draw_scale_value(&s.opts);
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { apply_draw_scale(block, &s.opts, scale) };
     }
     QUEUED.store(false, Ordering::Release);
     drop(guard);

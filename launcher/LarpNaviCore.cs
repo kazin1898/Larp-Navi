@@ -234,10 +234,11 @@ sealed class Escolha
 
 static class LarpCore
 {
-    public const string AppVersion = "v17.0";
+    public const string AppVersion = "v17.1";
     public const string RepoOwner = "kazin1898";
     public const string RepoName = "Larp-Navi";
     public const string StockIniLine = "; Preset NATIVO do console - todas as opcoes graficas no padrao original";
+    public const string ArquivoUltima = "Larp-Navi Seletor.ini";
 
     static readonly string[] Comuns =
     {
@@ -280,9 +281,85 @@ static class LarpCore
         "LARP_SKIP_SHADOW_VS=keep=3",
         "LARP_DYN_LOD=22,28,0.50,0.75",
         "LARP_MIP_BIAS=auto-soft",
-        "LARP_CROWD_DENSITY=0.15",
-        "LARP_TRAFFIC_DENSITY=0.20",
     };
+
+    public static Escolha EscolhaPadrao()
+    {
+        // Padrao seguro v17.1 para RDNA 1: Series S Nativo + 1080p + AMD FSR 3.1 Qualidade + FG Desligado.
+        return new Escolha(2, "fsr", "quality", 0, "1920x1080", false, true, false, false);
+    }
+
+    public static Escolha LerUltima(string path, out bool en)
+    {
+        en = IdiomaPadraoIngles();
+        Escolha padrao = EscolhaPadrao();
+        int preset = padrao.Preset, legacyUpscaler = 0, fg = padrao.Fg;
+        string engine = null, scale = null, res = padrao.Resolution;
+        bool semMouse = padrao.SemMouse, skipUntouched = padrao.SkipUntouchedLists, oneQueue = padrao.OneQueue, cardTimes = padrao.CardTimes;
+        try
+        {
+            if (File.Exists(path))
+            {
+                foreach (string linha in File.ReadAllLines(path))
+                {
+                    string t = linha.Trim();
+                    if (t.Length == 0 || t.StartsWith(";") || t.StartsWith("#")) continue;
+                    string[] kv = t.Split(new[] { '=' }, 2);
+                    if (kv.Length != 2) continue;
+                    string k = kv[0].Trim().ToLowerInvariant();
+                    string s = kv[1].Trim();
+                    int v;
+                    switch (k)
+                    {
+                        case "preset": if (int.TryParse(s, out v) && v >= 1 && v <= 3) preset = v; break;
+                        case "upscaler": if (int.TryParse(s, out v) && v >= 1 && v <= 8) legacyUpscaler = v; break;
+                        case "engine": engine = s; break;
+                        case "scale": scale = s; break;
+                        case "resolution": res = Escolha.NormalizarResolucao(s); break;
+                        case "fg": if (int.TryParse(s, out v) && v >= 0 && v <= 8) fg = v; break;
+                        case "mouse": if (int.TryParse(s, out v) && (v == 0 || v == 1)) semMouse = v == 0; break;
+                        case "skip_untouched": if (int.TryParse(s, out v)) skipUntouched = v != 0; break;
+                        case "one_queue": if (int.TryParse(s, out v)) oneQueue = v != 0; break;
+                        case "card_times": if (int.TryParse(s, out v)) cardTimes = v != 0; break;
+                        case "lang": en = string.Equals(s, "en", StringComparison.OrdinalIgnoreCase); break;
+                    }
+                }
+            }
+        }
+        catch { }
+
+        if (!string.IsNullOrEmpty(engine))
+            return new Escolha(preset, engine, scale ?? "quality", fg, res, semMouse, skipUntouched, oneQueue, cardTimes);
+        if (legacyUpscaler >= 1 && legacyUpscaler <= 8)
+        {
+            Escolha leg = Escolha.FromLegacy(preset, legacyUpscaler, fg, semMouse, res, skipUntouched);
+            return new Escolha(leg.Preset, leg.UpscalerEngine, leg.UpscalerScale, leg.Fg, leg.Resolution,
+                leg.SemMouse, skipUntouched, oneQueue, cardTimes);
+        }
+        return new Escolha(preset, padrao.UpscalerEngine, padrao.UpscalerScale, fg, res, semMouse, skipUntouched, oneQueue, cardTimes);
+    }
+
+    public static void SalvarUltima(string path, Escolha e, bool en)
+    {
+        try
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("; Ultima escolha do Larp-Navi Seletor.exe (" + AppVersion + ")");
+            sb.AppendLine("lang=" + (en ? "en" : "pt"));
+            sb.AppendLine("preset=" + e.Preset);
+            sb.AppendLine("resolution=" + e.Resolution);
+            sb.AppendLine("engine=" + e.UpscalerEngine);
+            sb.AppendLine("scale=" + e.UpscalerScale);
+            sb.AppendLine("upscaler=" + e.LegacyUpscalerCode);
+            sb.AppendLine("fg=" + e.Fg);
+            sb.AppendLine("mouse=" + (e.SemMouse ? 0 : 1));
+            sb.AppendLine("skip_untouched=" + (e.SkipUntouchedLists ? 1 : 0));
+            sb.AppendLine("one_queue=" + (e.OneQueue ? 1 : 0));
+            sb.AppendLine("card_times=" + (e.CardTimes ? 1 : 0));
+            File.WriteAllText(path, sb.ToString(), Encoding.ASCII);
+        }
+        catch { }
+    }
 
     [DllImport("user32.dll")]
     static extern bool AllowSetForegroundWindow(int processId);
@@ -377,30 +454,12 @@ static class LarpCore
         var l = new List<string>();
         l.Add(cabecalho);
         l.Add("# " + e.Resumo);
+        l.Add("# Resolucao, upscaler, frame generation e densidades vao para settings.ini (editaveis ao vivo no F10).");
         l.AddRange(Comuns);
         l.Add("LARP_OPT_SKIP_UNTOUCHED_LISTS=" + (e.SkipUntouchedLists ? "1" : "0"));
         if (e.OneQueue) l.Add("LARP_ONE_QUEUE=1");
         l.Add("LARP_CARD_TIMES=" + (e.CardTimes ? "1" : "0"));
         if (e.PresetMode == "rdna1") l.AddRange(SoRdna1);
-        l.Add("LARP_RESOLUTION=" + e.Resolution);
-        if (e.UpscalerEngine == "off")
-            l.Add("LARP_UPSCALER=off");
-        else
-        {
-            l.Add("LARP_UPSCALER=" + e.UpscalerEngine);
-            l.Add("LARP_UPSCALER_SCALE=" + e.UpscalerScale);
-        }
-        if (e.FgGen == "off")
-        {
-            l.Add("LARP_FRAME_GENERATION=off");
-            l.Add("LARP_XESS_FG=");
-        }
-        else
-        {
-            l.Add("LARP_FRAME_GENERATOR=" + e.FgGen);
-            l.Add("LARP_FRAME_GENERATION=" + e.FgMult);
-            l.Add("LARP_XESS_FG=" + (e.FgGen == "xess" ? e.XessFgNum : ""));
-        }
         l.Add("LARP_FRAME_RATE=");
         if (e.SemMouse) l.Add("LARP_KBM=0");
         return l;
@@ -429,9 +488,10 @@ static class LarpCore
     }
 
     // Troca segura de settings.ini / settings.mode com backup em settings.rdna1.ini. Saves NUNCA sao tocados.
-    public static void ApplySettings(string dataDir, string presetMode)
+    // Aplica tambem resolucao, upscaler, frame generation e densidades no settings.ini para ficarem editaveis ao vivo no F10.
+    public static void ApplySettings(string dataDir, Escolha e)
     {
-        if (!Directory.Exists(dataDir)) return;
+        if (!Directory.Exists(dataDir)) Directory.CreateDirectory(dataDir);
         string curIni = Path.Combine(dataDir, "settings.ini");
         string rdna1Ini = Path.Combine(dataDir, "settings.rdna1.ini");
         string modeFile = Path.Combine(dataDir, "settings.mode");
@@ -447,7 +507,7 @@ static class LarpCore
         }
         bool prevStock = string.Equals(prevMode, "stock", StringComparison.OrdinalIgnoreCase);
 
-        if (presetMode == "rdna1")
+        if (e.PresetMode == "rdna1")
         {
             if (prevStock)
             {
@@ -455,12 +515,101 @@ static class LarpCore
             }
             else if (File.Exists(curIni)) File.Copy(curIni, rdna1Ini, true);
             File.WriteAllText(modeFile, "rdna1\r\n", Encoding.ASCII);
-            return;
+        }
+        else
+        {
+            if (!prevStock && File.Exists(curIni)) File.Copy(curIni, rdna1Ini, true);
+            File.WriteAllText(curIni, StockIniLine + "\r\n", Encoding.ASCII);
+            File.WriteAllText(modeFile, "stock\r\n", Encoding.ASCII);
         }
 
-        if (!prevStock && File.Exists(curIni)) File.Copy(curIni, rdna1Ini, true);
-        File.WriteAllText(curIni, StockIniLine + "\r\n", Encoding.ASCII);
-        File.WriteAllText(modeFile, "stock\r\n", Encoding.ASCII);
+        // Atualiza as chaves de [picture] no settings.ini preservando comentarios e demais ajustes do jogador.
+        var updates = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        updates["resolution"] = e.Resolution;
+        updates["upscaler"] = e.UpscalerEngine;
+        updates["upscaler_mode"] = e.UpscalerEngine == "off" ? "default" : e.UpscalerScale;
+        updates["frame_generation"] = e.FgGen == "off" ? "off" : e.FgMult;
+        updates["frame_generator"] = e.FgGen == "off" ? "default" : e.FgGen;
+        if (e.PresetMode == "rdna1")
+        {
+            // Semente inicial para RDNA 1 Otimizado caso ainda nao exista no settings.rdna1.ini (editavel ao vivo no F10).
+            UpsertPictureSettings(curIni, updates, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+            {
+                { "crowd_density", "15%" },
+                { "traffic_density", "20%" }
+            });
+        }
+        else
+        {
+            updates["crowd_density"] = "default";
+            updates["traffic_density"] = "default";
+            UpsertPictureSettings(curIni, updates, null);
+        }
+    }
+
+    static void UpsertPictureSettings(string iniPath, Dictionary<string, string> alwaysSet, Dictionary<string, string> seedIfMissing)
+    {
+        var lines = File.Exists(iniPath) ? new List<string>(File.ReadAllLines(iniPath, Encoding.UTF8)) : new List<string>();
+        var found = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int pictureHeaderIdx = -1;
+        int pictureEndIdx = -1;
+        bool inPicture = false;
+
+        for (int i = 0; i < lines.Count; i++)
+        {
+            string t = lines[i].Trim();
+            if (t.StartsWith("[") && t.EndsWith("]"))
+            {
+                if (inPicture && pictureEndIdx < 0) pictureEndIdx = i;
+                inPicture = string.Equals(t, "[picture]", StringComparison.OrdinalIgnoreCase);
+                if (inPicture) pictureHeaderIdx = i;
+                continue;
+            }
+            if (t.Length == 0 || t.StartsWith(";") || t.StartsWith("#")) continue;
+            int eq = t.IndexOf('=');
+            if (eq <= 0) continue;
+            string k = t.Substring(0, eq).Trim();
+            string curVal = t.Substring(eq + 1).Trim();
+            if (alwaysSet.ContainsKey(k))
+            {
+                lines[i] = k + " = " + alwaysSet[k];
+                found.Add(k);
+            }
+            else if (seedIfMissing != null && seedIfMissing.ContainsKey(k))
+            {
+                if (string.Equals(curVal, "default", StringComparison.OrdinalIgnoreCase))
+                    lines[i] = k + " = " + seedIfMissing[k];
+                found.Add(k);
+            }
+        }
+
+        var toInsert = new List<string>();
+        foreach (var kv in alwaysSet)
+            if (!found.Contains(kv.Key)) toInsert.Add(kv.Key + " = " + kv.Value);
+        if (seedIfMissing != null)
+        {
+            foreach (var kv in seedIfMissing)
+                if (!found.Contains(kv.Key)) toInsert.Add(kv.Key + " = " + kv.Value);
+        }
+
+        if (toInsert.Count > 0)
+        {
+            if (pictureHeaderIdx < 0)
+            {
+                if (lines.Count > 0 && lines[lines.Count - 1].Trim().Length > 0) lines.Add("");
+                lines.Add("[picture]");
+                lines.AddRange(toInsert);
+            }
+            else
+            {
+                int insertAt = pictureEndIdx >= 0 ? pictureEndIdx : lines.Count;
+                lines.InsertRange(insertAt, toInsert);
+            }
+        }
+
+        var sb = new StringBuilder();
+        foreach (string line in lines) sb.Append(line).Append("\r\n");
+        File.WriteAllText(iniPath, sb.ToString(), new UTF8Encoding(false));
     }
 
     public static int Jogar(string root, string exeName, string logName, string envHeader, Escolha e, string[] args, bool en = false)
@@ -477,7 +626,7 @@ static class LarpCore
             note(exeName + " (" + AppVersion + ") em " + root);
             note(e.Resumo);
             if (e.SemMouse) note("Mouse e teclado: desligados (LARP_KBM=0)");
-            ApplySettings(Path.Combine(root, "data", "7952987A"), e.PresetMode);
+            ApplySettings(Path.Combine(root, "data", "7952987A"), e);
             WriteEnv(Path.Combine(root, "user.env"), EnvLines(e, envHeader));
             note("user.env e settings.ini escritos");
 

@@ -36,7 +36,7 @@ pub(crate) const MOST: u32 = 5;
 /// Pyramid levels below the render size (7 textures in all).
 const LEVELS: usize = 6;
 
-/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys), u2-u8 (the levels),
+/// Descriptors in one generated frame's table: t0-t5, then u0 (dilated motion), u1 (keys: score and winning source index), u2-u8 (the levels),
 /// u9 (the output).
 const TABLE: u32 = 16;
 const SRVS: u32 = 6;
@@ -56,7 +56,23 @@ const DOWN: usize = 4;
 const UP: usize = 5;
 const RESOLVE: usize = 6;
 const INTERFACE: usize = 7;
-const PASSES: usize = 8;
+const TIE: usize = 8;
+const PASSES: usize = 9;
+
+/// Two `u32` elements per render texel (`[score, tie_src_idx]`).
+fn key_buffer_elements(render: [u32; 2]) -> u64 {
+    u64::from(render[0].max(1)) * u64::from(render[1].max(1)) * 2
+}
+
+/// Active mip dimensions at `level` for a frame of size `render`.
+fn active_mip_size(render: [u32; 2], level: u32) -> [u32; 2] {
+    let r = [render[0].max(1), render[1].max(1)];
+    if level == 0 {
+        return r;
+    }
+    let step = 1u32 << level;
+    [r[0].div_ceil(step).max(1), r[1].div_ceil(step).max(1)]
+}
 
 // The shader's flags.
 const F_DEPTH_INVERTED: u32 = 1;
@@ -364,7 +380,7 @@ impl Context {
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
-        let elements = u64::from(render[0].max(1)) * u64::from(render[1].max(1));
+        let elements = key_buffer_elements(render);
         let keys_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: elements * 4,
@@ -380,11 +396,8 @@ impl Context {
         let keys = make_resource(&keys_desc, state, "the scatter keys")?;
         let mut levels = Vec::with_capacity(LEVELS + 1);
         let mut level_size = Vec::with_capacity(LEVELS + 1);
-        let mut s = render;
         for l in 0..=LEVELS {
-            if l > 0 {
-                s = [s[0].div_ceil(2).max(1), s[1].div_ceil(2).max(1)];
-            }
+            let s = active_mip_size(render, l as u32);
             levels.push(make_resource(&texture_desc(s, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "a motion level")?);
             level_size.push(s);
         }
@@ -531,7 +544,7 @@ impl Context {
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_UAV {
                         FirstElement: 0,
-                        NumElements: self.render[0].max(1) * self.render[1].max(1),
+                        NumElements: u32::try_from(key_buffer_elements(self.render)).unwrap_or(u32::MAX),
                         ..Default::default()
                     },
                 },
@@ -570,7 +583,7 @@ impl Context {
             if !show_b {
                 // `PREP` writes `dilated` while `CLEAR(0)` clears `keys` + `levels[0]`;
                 // their outputs are disjoint so they overlap before one batched barrier.
-                dispatch(PREP, tables[0], &base, f.render);
+                dispatch(PREP, tables[0], &base, base.rsz);
             }
             for (k, &table) in tables.iter().enumerate() {
                 let mut c = base;
@@ -579,15 +592,17 @@ impl Context {
                     if k > 0 {
                         list.ResourceBarrier(&uav_keys_lvl0);
                     }
-                    dispatch(CLEAR, table, &c, f.render);
+                    dispatch(CLEAR, table, &c, self.level_size[0]);
                     if k == 0 {
                         list.ResourceBarrier(&uav_dil_keys_lvl0);
                     } else {
                         list.ResourceBarrier(&uav_keys_lvl0);
                     }
-                    dispatch(KEYS, table, &c, f.render);
+                    dispatch(KEYS, table, &c, base.rsz);
                     list.ResourceBarrier(&uav_keys);
-                    dispatch(SCATTER, table, &c, f.render);
+                    dispatch(TIE, table, &c, base.rsz);
+                    list.ResourceBarrier(&uav_keys);
+                    dispatch(SCATTER, table, &c, base.rsz);
                     list.ResourceBarrier(std::slice::from_ref(&uav_levels[0]));
                     for l in 0..LEVELS {
                         c.level = l as u32;
@@ -596,7 +611,7 @@ impl Context {
                     }
                     for l in (0..LEVELS).rev() {
                         c.level = l as u32;
-                        dispatch(UP, table, &c, self.level_size[l]);
+                        dispatch(UP, table, &c, active_mip_size(base.rsz, l as u32));
                         list.ResourceBarrier(std::slice::from_ref(&uav_levels[l]));
                     }
                     c.level = 0;
