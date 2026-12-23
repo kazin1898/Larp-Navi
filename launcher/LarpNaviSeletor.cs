@@ -512,6 +512,7 @@ sealed class ModernDropdown : Border
     int selected;
     bool enabled = true;
     bool isFocusedRow;
+    int lastClosedTick = int.MinValue / 2;
 
     public event EventHandler Changed;
 
@@ -586,15 +587,23 @@ sealed class ModernDropdown : Border
             Child = menuFrame
         };
         popup.Opened += delegate { AnimateChevron(180); };
-        popup.Closed += delegate { AnimateChevron(0); };
+        popup.Closed += delegate { lastClosedTick = Environment.TickCount; AnimateChevron(0); };
 
         MouseEnter += delegate { if (enabled) BorderBrush = UiTheme.B(isFocusedRow ? UiTheme.Accent : UiTheme.BorderHover); };
         MouseLeave += delegate { BorderBrush = UiTheme.B(isFocusedRow ? UiTheme.AccentBorder : UiTheme.BorderSubtle); };
-        MouseLeftButtonDown += delegate
+        MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs ev)
         {
             if (!enabled) return;
+            ev.Handled = true;
+        };
+        MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs ev)
+        {
+            if (!enabled) return;
+            ev.Handled = true;
+            if (Environment.TickCount - lastClosedTick < 220) return;
+            if (popup.IsOpen) { popup.IsOpen = false; return; }
             menuFrame.Width = Math.Max(220, ActualWidth);
-            popup.IsOpen = !popup.IsOpen;
+            popup.IsOpen = true;
         };
     }
 
@@ -706,8 +715,13 @@ sealed class ModernDropdown : Border
             row.Child = rowGrid;
             row.MouseEnter += delegate { if (!sel) row.Background = UiTheme.B(UiTheme.BgHover); };
             row.MouseLeave += delegate { if (!sel) row.Background = Brushes.Transparent; };
-            row.MouseLeftButtonDown += delegate
+            row.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs ev)
             {
+                ev.Handled = true;
+            };
+            row.MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs ev)
+            {
+                ev.Handled = true;
                 popup.IsOpen = false;
                 Selected = idx;
             };
