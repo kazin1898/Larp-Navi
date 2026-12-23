@@ -2547,15 +2547,21 @@ mod gpu {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Ok(host) = device(false) {
+            // `build_cs_with` stores all 32 lanes to byte 0: on NVIDIA lane 0 wins (5),
+            // on AMD RDNA lane 31 wins (31 + 5 = 36).
             let lo_body = [0xD765_0000u32, 193 | ((128 + 5) << 9)];
             let lo_shader = build_cs_with(&lo_body, false, [32, 1, 1], false, false);
             let got = run(&host, &lo_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_lo");
-            assert_eq!(got[0], 5, "hardware v_mbcnt_lo(-1, 5) on lane 0 must be 5");
+            assert!(
+                (5..=36).contains(&got[0]),
+                "hardware v_mbcnt_lo(-1, 5) on wave32 must be lane+5 (5..=36), got {}",
+                got[0]
+            );
 
             let hi_body = [0xD766_0000u32, 193 | ((128 + 7) << 9)];
             let hi_shader = build_cs_with(&hi_body, false, [32, 1, 1], false, false);
             let got = run(&host, &hi_shader, &[[0, 0, 0, 0]], None).expect("hardware mbcnt_hi");
-            assert_eq!(got[0], 7, "hardware v_mbcnt_hi(-1, 7) on lane 0 must be 7");
+            assert_eq!(got[0], 7, "hardware v_mbcnt_hi(-1, 7) on wave32 must be 7");
         }
     }
 

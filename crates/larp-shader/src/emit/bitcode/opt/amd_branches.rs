@@ -240,13 +240,17 @@ mod tests {
         let Some(Term::Br(join)) = orig.blocks[skip].term else {
             unreachable!()
         };
+        // `simplify_cfg` may thread empty trampoline `skip -> join` out of `entry`;
+        // verify either `skip` still jumps to `join` or `entry` reaches `join` directly.
+        let reached = m.reached();
         assert!(
-            matches!(m.blocks[skip].term, Some(Term::Br(to)) if to == join),
-            "the skip still joins the record search"
+            matches!(m.blocks[skip].term, Some(Term::Br(to)) if to == join)
+                || (!reached[skip]
+                    && matches!(m.blocks[0].term, Some(Term::CondBr(_, t, _)) if t == join)),
+            "the skip path must reach join"
         );
         // simplify_cfg merges single-predecessor work into the body. Check
         // that only the found path executes the barrier and then exits.
-        let reached = m.reached();
         let barriers: Vec<_> = m
             .blocks
             .iter()
@@ -272,10 +276,15 @@ mod tests {
     fn a_not_found_join_without_a_test_made_again_is_left_alone() {
         let (m, [skip, body, ..]) = optimised(false, true);
         let (unchanged, _) = searches(false);
-        assert!(matches!(
-            (m.blocks[skip].term, unchanged.blocks[skip].term),
-            (Some(Term::Br(a)), Some(Term::Br(b))) if a == b
-        ));
+        let Some(Term::Br(join)) = unchanged.blocks[skip].term else {
+            unreachable!()
+        };
+        let reached = m.reached();
+        assert!(
+            matches!(m.blocks[skip].term, Some(Term::Br(to)) if to == join)
+                || (!reached[skip]
+                    && matches!(m.blocks[0].term, Some(Term::CondBr(_, t, _)) if t == join))
+        );
         assert!(matches!(m.blocks[body].term, Some(Term::CondBr(..))));
     }
 
