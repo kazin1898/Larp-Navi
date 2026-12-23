@@ -554,15 +554,17 @@ thread_local! {
     static MESH_VS: std::cell::RefCell<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>> = const { std::cell::RefCell::new(None) };
     static MESH_INDEX_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_VS_INDEXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MESH_FAST_COMPACT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MESH_COMPACT_MASK: std::cell::RefCell<Option<(Vec<bool>, Vec<bool>)>> = const { std::cell::RefCell::new(None) };
 }
 pub(super) fn mesh_fast_translation() -> bool {
     MESH_INDEX_ONLY.get()
+        || MESH_FAST_COMPACT.get()
         || MESH_VS.with(|v| v.borrow().is_some())
         || MESH_COMPACT_MASK.with(|v| v.borrow().is_some())
 }
 pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
-    let _reset = MeshScopeReset(Some(MESH_VS_INDEXED.replace(true)), None, None, None);
+    let _reset = MeshScopeReset(Some(MESH_VS_INDEXED.replace(true)), None, None, None, None);
     f()
 }
 
@@ -571,7 +573,7 @@ pub(super) fn with_mesh_vertex_indexed<R>(f: impl FnOnce() -> R) -> R {
 /// the corner's vertex is read from the index word the compute step wrote, and the program
 /// runs as that vertex's thread, writing `plan`'s outputs instead of the buffer.
 pub(super) fn with_mesh_vertex<R>(plan: Vec<super::mesh_emu::UnpackOutput>, f: impl FnOnce() -> R) -> R {
-    let _reset = MeshScopeReset(None, Some(MESH_VS.replace(Some(std::rc::Rc::new(plan)))), None, None);
+    let _reset = MeshScopeReset(None, Some(MESH_VS.replace(Some(std::rc::Rc::new(plan)))), None, None, None);
     f()
 }
 
@@ -579,7 +581,16 @@ pub(super) fn with_mesh_vertex<R>(plan: Vec<super::mesh_emu::UnpackOutput>, f: i
 /// only, not their vertices ([`super::translate_mesh_index_only`]): the vertex program
 /// computes those ([`with_mesh_vertex`]).
 pub(super) fn with_mesh_index_only<R>(f: impl FnOnce() -> R) -> R {
-    let _reset = MeshScopeReset(None, None, Some(MESH_INDEX_ONLY.replace(true)), None);
+    let _reset = MeshScopeReset(None, None, Some(MESH_INDEX_ONLY.replace(true)), None, None);
+    f()
+}
+
+/// Runs `f` with `indices_only` fast mesh compute programs compacting live
+/// non-degenerate triangles directly into `u1` (`D3D12_DRAW_INDEXED_ARGUMENTS`
+/// at bytes `0..20`, compacted `u32` indices at byte `32+`) via wave prefix +
+/// one atomic add per wave.
+pub(super) fn with_mesh_fast_compact<R>(f: impl FnOnce() -> R) -> R {
+    let _reset = MeshScopeReset(None, None, None, None, Some(MESH_FAST_COMPACT.replace(true)));
     f()
 }
 
@@ -591,7 +602,7 @@ pub(super) fn with_mesh_compact_mask<R>(
     f: impl FnOnce() -> R,
 ) -> R {
     let prev = MESH_COMPACT_MASK.replace(Some((keep_vertex, keep_prim)));
-    let _reset = MeshScopeReset(None, None, None, Some(prev));
+    let _reset = MeshScopeReset(None, None, None, Some(prev), None);
     f()
 }
 
@@ -600,6 +611,7 @@ struct MeshScopeReset(
     Option<Option<std::rc::Rc<Vec<super::mesh_emu::UnpackOutput>>>>,
     Option<bool>,
     Option<Option<(Vec<bool>, Vec<bool>)>>,
+    Option<bool>,
 );
 
 impl Drop for MeshScopeReset {
@@ -608,6 +620,7 @@ impl Drop for MeshScopeReset {
         if let Some(v) = self.1.take() { MESH_VS.set(v); }
         if let Some(v) = self.2 { MESH_INDEX_ONLY.set(v); }
         if let Some(v) = self.3.take() { MESH_COMPACT_MASK.set(v); }
+        if let Some(v) = self.4 { MESH_FAST_COMPACT.set(v); }
     }
 }
 
@@ -7362,6 +7375,17 @@ impl<'a> Lower<'a> {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = self.x.p;
+        if MESH_FAST_COMPACT.get() {
+            if !(MESH_INDEX_ONLY.get() && MESH_VS_INDEXED.get() && self.mesh_emu.is_some()) {
+                return Err(Stop::Fail(ShaderError::Unsupported {
+                    offset: 0,
+                    what: "mesh fast compact: requires indexed index-only mesh emulation",
+                }));
+            }
+            if let Err(what) = Self::single_prim_export_per_lane(p, &self.exports) {
+                return Err(Stop::Fail(ShaderError::Unsupported { offset: 0, what }));
+            }
+        }
         self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
@@ -10911,7 +10935,49 @@ impl<'a> Lower<'a> {
         self.s.m.bin(self.cur, Bin::Mul, local_group, mv)
     }
 
-    /// The mesh vertex mode's index buffer (`u1` in `MESH_EMU_SPACE`): the triangle of primitive
+    fn single_prim_export_per_lane(
+    p: &Program,
+    exports: &HashMap<(usize, usize), &Export>,
+) -> Result<(), &'static str> {
+    let mut prim_blocks: Vec<usize> = Vec::new();
+    for (&(b, _), e) in exports {
+        if e.target == Target::Primitive {
+            if prim_blocks.contains(&b) {
+                return Err("mesh fast compact: multiple primitive exports in one block");
+            }
+            prim_blocks.push(b);
+        }
+    }
+    if prim_blocks.is_empty() {
+        return Err("mesh fast compact: no primitive export");
+    }
+    let mut seen = vec![false; p.blocks.len()];
+    let mut stack = Vec::new();
+    for &start in &prim_blocks {
+        seen.fill(false);
+        stack.clear();
+        for succ in p.blocks[start].exit.successors() {
+            if !seen[succ] {
+                seen[succ] = true;
+                stack.push(succ);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            if prim_blocks.contains(&cur) {
+                return Err("mesh fast compact: primitive export in loop or sequential path");
+            }
+            for succ in p.blocks[cur].exit.successors() {
+                if !seen[succ] {
+                    seen[succ] = true;
+                    stack.push(succ);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The mesh vertex mode's index buffer (`u1` in `MESH_EMU_SPACE`): the triangle of primitive
     /// `prim` of the lane's group, three 32-bit indices at `(group * max_primitives + prim) * 12`.
     fn mesh_ib_store(&mut self, prim: V, indices: [V; 3]) {
         let local_group = self.mesh_emu_vals().local_group;
@@ -10970,7 +11036,7 @@ impl<'a> Lower<'a> {
                 &[uav, addr, undef, culled, undef, undef, undef, mask1, align4],
             );
         }
-        if MESH_INDEX_ONLY.get() {
+        if MESH_INDEX_ONLY.get() && !MESH_FAST_COMPACT.get() {
             let first = self.mesh_ib_first_vertex();
             self.mesh_ib_store(flat, [first; 3]);
         }
@@ -20458,14 +20524,80 @@ impl<'a> Lower<'a> {
             );
         }
         if MESH_INDEX_ONLY.get() {
-            let first = self.mesh_ib_first_vertex();
-            let c = self.cur;
-            let mut tri = [first; 3];
-            for (t, i) in tri.iter_mut().zip(corners) {
-                let v = self.s.m.bin(c, Bin::Add, first, i);
-                *t = self.s.m.select(c, culled, first, v);
+            if MESH_FAST_COMPACT.get() {
+                let c = self.cur;
+                let eq01 = self.s.m.cmp(c, pred::EQ, corners[0], corners[1]);
+                let eq12 = self.s.m.cmp(c, pred::EQ, corners[1], corners[2]);
+                let eq20 = self.s.m.cmp(c, pred::EQ, corners[2], corners[0]);
+                let degen = self.s.m.bin(c, Bin::Or, eq01, eq12);
+                let degen = self.s.m.bin(c, Bin::Or, degen, eq20);
+                let dead = self.s.m.bin(c, Bin::Or, culled, degen);
+                let yes = self.s.m.bool(true);
+                let live = self.s.m.bin(c, Bin::Xor, dead, yes);
+                let live_at = self.begin_guarded(Some(live));
+                let first = self.mesh_ib_first_vertex();
+                let lc = self.cur;
+                let tri = [
+                    self.s.m.bin(lc, Bin::Add, first, corners[0]),
+                    self.s.m.bin(lc, Bin::Add, first, corners[1]),
+                    self.s.m.bin(lc, Bin::Add, first, corners[2]),
+                ];
+                let i32t = self.s.t.i32;
+                let zero = self.s.m.i32(0);
+                let one = self.s.m.i32(1);
+                let three = self.s.m.i32(3);
+                let (k0_u8, k1_u8) = (self.s.m.i8(0), self.s.m.i8(1));
+                let lane_off = self.s.op(lc, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[one, k0_u8, k1_u8]);
+                let wave_tris = self.s.op(lc, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, k0_u8, k1_u8]);
+                let is_first = self.s.m.cmp(lc, pred::EQ, lane_off, zero);
+                let atomic_bb = self.s.m.new_block();
+                let join_bb = self.s.m.new_block();
+                self.s.m.terminate(lc, Term::CondBr(is_first, atomic_bb, join_bb));
+
+                let ib = self.s.emu_uav1_handle();
+                let undef_i = self.s.m.undef(i32t);
+                let wave_indices = self.s.m.bin(atomic_bb, Bin::Mul, wave_tris, three);
+                let old_idx = self.s.op(
+                    atomic_bb,
+                    "atomicBinOp.i32",
+                    Attr::NoUnwind,
+                    i32t,
+                    78,
+                    &[ib, zero, zero, undef_i, undef_i, wave_indices],
+                );
+                self.s.m.terminate(atomic_bb, Term::Br(join_bb));
+
+                let phi = self.s.m.phi(join_bb, i32t);
+                self.s.m.set_phi(phi, vec![(old_idx, atomic_bb), (zero, lc)]);
+                let wave_base = self.s.op(join_bb, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[phi]);
+                let lane_idx = self.s.m.bin(join_bb, Bin::Mul, lane_off, three);
+                let dst_idx = self.s.m.bin(join_bb, Bin::Add, wave_base, lane_idx);
+                let k4 = self.s.m.i32(4);
+                let rel_bytes = self.s.m.bin(join_bb, Bin::Mul, dst_idx, k4);
+                let hdr_bytes = self.s.m.i32(32);
+                let store_addr = self.s.m.bin(join_bb, Bin::Add, rel_bytes, hdr_bytes);
+                let mask3 = self.s.m.i8(0b111);
+                self.s.op(
+                    join_bb,
+                    "rawBufferStore.i32",
+                    Attr::NoUnwind,
+                    void,
+                    140,
+                    &[ib, store_addr, undef_i, tri[0], tri[1], tri[2], undef_i, mask3, k4],
+                );
+                self.cur = join_bb;
+                self.s.flags |= flags::WAVE_OPS;
+                self.end_guarded(live_at, &[]);
+            } else {
+                let first = self.mesh_ib_first_vertex();
+                let c = self.cur;
+                let mut tri = [first; 3];
+                for (t, i) in tri.iter_mut().zip(corners) {
+                    let v = self.s.m.bin(c, Bin::Add, first, i);
+                    *t = self.s.m.select(c, culled, first, v);
+                }
+                self.mesh_ib_store(flat, tri);
             }
-            self.mesh_ib_store(flat, tri);
         }
         self.end_guarded(at, &[]);
         Ok(())

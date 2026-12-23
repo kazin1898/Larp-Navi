@@ -564,6 +564,7 @@ pub(crate) struct FastMeshPipeline {
     pub(crate) gfx_map_param: u32,
     pub(crate) indexed: bool,
     pub(crate) indices_only: bool,
+    pub(crate) compacted: bool,
     pub(crate) used: std::sync::atomic::AtomicBool,
 }
 
@@ -1025,7 +1026,31 @@ impl HostPipeline {
                     mesh_fast_interface_matches(&ms_translated.host, cs)
                         && cs.mesh_emu.as_ref() == Some(&emu_meta)
                 };
-                let minimal = if indexed {
+                let blend_enabled = (0..g.targets.NumRenderTargets.min(8) as usize).any(|i| {
+                    let rt_idx = if g.blend.IndependentBlendEnable.as_bool() { i } else { 0 };
+                    g.blend.RenderTarget[rt_idx].BlendEnable.as_bool()
+                });
+                let want_compacted = indexed
+                    && !blend_enabled
+                    && crate::mesh_emu::fast_compact_enabled()
+                    && crate::mesh_emu::fast_batch_enabled()
+                    && crate::mesh_emu::batch_enabled()
+                    && crate::mesh_emu::split_pool_enabled();
+                let compacted_cs = if want_compacted {
+                    emit::translate_mesh_indices_compacted(&ms_shader.container)
+                        .ok()
+                        .filter(compatible)
+                        .and_then(|mut cs| {
+                            validate_mesh_dxil(&mut cs.dxil).ok()?;
+                            Some(cs)
+                        })
+                } else {
+                    None
+                };
+                let compacted = compacted_cs.is_some();
+                let minimal = if compacted {
+                    compacted_cs
+                } else if indexed {
                     emit::translate_mesh_indices_indexed(&ms_shader.container).ok()
                         .filter(compatible)
                         .and_then(|mut cs| {
@@ -1140,10 +1165,10 @@ impl HostPipeline {
                     Ok(pso) => pso,
                     Err(e) => return no(&format!("gfx PSO: {e}")),
                 };
-                tracing::info!(shader = %ms_shader.hash, indexed, indices_only, "mesh fast pipeline accepted");
+                tracing::info!(shader = %ms_shader.hash, indexed, indices_only, compacted, "mesh fast pipeline accepted");
                 Some(FastMeshPipeline {
                     cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
-                    gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed, indices_only,
+                    gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed, indices_only, compacted,
                     used: std::sync::atomic::AtomicBool::new(false),
                 })
             })();

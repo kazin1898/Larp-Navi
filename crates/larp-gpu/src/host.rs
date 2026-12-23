@@ -5378,24 +5378,26 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
-    /// Bitmasks of `mesh_emu` ring slots (0..64) currently left in
+    /// Bitmasks of `mesh_emu` ring slots (0..128) currently left in
     /// `NON_PIXEL_SHADER_RESOURCE` (`output`, `slot_map`) or
     /// `INDIRECT_ARGUMENT` (`indirect`) on this command list so we never
     /// emit per-draw `-> COMMON` full-pipeline drains; transitioned back to
     /// `COMMON` once in `HostList::close()`.
-    mesh_emu_out_srv: u64,
-    mesh_emu_ind_arg: u64,
+    mesh_emu_out_srv: u128,
+    mesh_emu_ind_arg: u128,
     mesh_emu_batch_ind: u8,
     mesh_emu_batch_ind_idx: u8,
+    mesh_emu_fast_pool_state: u8,
     mesh_emu_title_args_clean: bool,
-    mesh_emu_map_srv: u64,
-    mesh_emu_compact_read: u64,
-    mesh_emu_compact_ib: u64,
+    mesh_emu_map_srv: u128,
+    mesh_emu_compact_read: u128,
+    mesh_emu_compact_ib: u128,
     mesh_emu_batch: Vec<crate::mesh_emu::PendingMeshDraw>,
-    mesh_emu_batch_mask: u64,
+    mesh_emu_batch_mask: u128,
     mesh_emu_slot_cursor: Option<usize>,
     mesh_emu_jumbo_cursor: Option<usize>,
     mesh_emu_fast_cursor: Option<usize>,
+    mesh_emu_fast_small_cursor: Option<usize>,
     mesh_emu_om_tail: Vec<crate::mesh_emu::OmChange>,
 }
 
@@ -5444,6 +5446,7 @@ impl Deferred {
             mesh_emu_ind_arg,
             mesh_emu_batch_ind,
             mesh_emu_batch_ind_idx,
+            mesh_emu_fast_pool_state,
             mesh_emu_title_args_clean,
             mesh_emu_map_srv,
             mesh_emu_compact_read,
@@ -5453,6 +5456,7 @@ impl Deferred {
             mesh_emu_slot_cursor,
             mesh_emu_jumbo_cursor,
             mesh_emu_fast_cursor,
+            mesh_emu_fast_small_cursor,
             mesh_emu_om_tail,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
@@ -5485,6 +5489,7 @@ impl Deferred {
         *mesh_emu_ind_arg = 0;
         *mesh_emu_batch_ind = 0;
         *mesh_emu_batch_ind_idx = 0;
+        *mesh_emu_fast_pool_state = 0;
         *mesh_emu_title_args_clean = false;
         *mesh_emu_map_srv = 0;
         *mesh_emu_compact_read = 0;
@@ -5494,6 +5499,7 @@ impl Deferred {
         *mesh_emu_slot_cursor = None;
         *mesh_emu_jumbo_cursor = None;
         *mesh_emu_fast_cursor = None;
+        *mesh_emu_fast_small_cursor = None;
         mesh_emu_om_tail.clear();
     }
 }
@@ -13119,11 +13125,28 @@ impl HostList {
         bufs.slot(base + cur)
     }
 
+    /// Allocates the next dedicated small compact-only fast slot (`512 KiB`),
+    /// falling back to a large fast slot if the small tier is unavailable.
+    pub(crate) fn mesh_emu_next_fast_small_slot<'a>(&self, bufs: &'a crate::mesh_emu::Buffers) -> &'a crate::mesh_emu::Slot {
+        let n = bufs.fast_small_slot_count();
+        if n == 0 {
+            return self.mesh_emu_next_fast_slot(bufs);
+        }
+        let base = bufs.fast_small_slot_base();
+        let mut d = self.deferred();
+        let cur = match d.mesh_emu_fast_small_cursor {
+            Some(c) => c % n,
+            None => bufs.reserve_fast_small_start(),
+        };
+        d.mesh_emu_fast_small_cursor = Some((cur + 1) % n);
+        bufs.slot(base + cur)
+    }
+
     /// Stash an emulated mesh draw for batched 3-phase processing on
     /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
     /// would collide or the batch reached `RING` items.
     pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
-        let bit = 1u64 << item.slot_index;
+        let bit = 1u128 << item.slot_index;
         let mut d = self.deferred();
         if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit() {
             crate::mesh_emu::STAT_FLUSH_COLLISION.fetch_add(1, Ordering::Relaxed);
@@ -13223,7 +13246,7 @@ impl HostList {
     /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
     pub(crate) fn mesh_emu_take_output(&self, idx: usize) -> D3D12_RESOURCE_STATES {
         self.mesh_emu_used.store(true, Ordering::Relaxed);
-        let bit = 1u64 << idx;
+        let bit = 1u128 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_out_srv & bit) != 0 {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -13238,7 +13261,7 @@ impl HostList {
     /// and marks it as `INDIRECT_ARGUMENT`.
     pub(crate) fn mesh_emu_take_indirect(&self, idx: usize) -> D3D12_RESOURCE_STATES {
         self.mesh_emu_used.store(true, Ordering::Relaxed);
-        let bit = 1u64 << idx;
+        let bit = 1u128 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_ind_arg & bit) != 0 {
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
@@ -13260,11 +13283,27 @@ impl HostList {
         }
     }
 
+    /// Returns the current D3D12 state of the contiguous `fast_ib_pool` buffer
+    /// on this list (`COMMON` on first use, else `INDEX_BUFFER` or
+    /// `INDEX_BUFFER | INDIRECT_ARGUMENT`) and records the next read state
+    /// (`compacted == true` -> `INDEX_BUFFER | INDIRECT_ARGUMENT`).
+    pub(crate) fn mesh_emu_take_fast_pool(&self, compacted: bool) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let mut d = self.deferred();
+        let before = match d.mesh_emu_fast_pool_state {
+            2 => D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            1 => D3D12_RESOURCE_STATE_INDEX_BUFFER,
+            _ => D3D12_RESOURCE_STATE_COMMON,
+        };
+        d.mesh_emu_fast_pool_state = if compacted { 2 } else { 1 };
+        before
+    }
+
     /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `slot_map`
     /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
     /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
     pub(crate) fn mesh_emu_take_slot_map(&self, idx: usize) -> D3D12_RESOURCE_STATES {
-        let bit = 1u64 << idx;
+        let bit = 1u128 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_map_srv & bit) != 0 {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -13280,7 +13319,7 @@ impl HostList {
     /// (`ib_only == true` for fast mesh IB-only draws).
     pub(crate) fn mesh_emu_take_compact(&self, idx: usize, ib_only: bool) -> D3D12_RESOURCE_STATES {
         self.mesh_emu_used.store(true, Ordering::Relaxed);
-        let bit = 1u64 << idx;
+        let bit = 1u128 << idx;
         let mut d = self.deferred();
         let before = if (d.mesh_emu_compact_read & bit) != 0 {
             D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
@@ -13302,12 +13341,13 @@ impl HostList {
     /// Transitions all `mesh_emu` buffers touched by this recording back to
     /// `COMMON` in a single batched `ResourceBarrier` call at list close.
     fn mesh_emu_common(&self) {
-        let (out_mask, ind_mask, batch_ind, map_mask, compact_mask, compact_ib_mask) = {
+        let (out_mask, ind_mask, batch_ind, fast_pool_state, map_mask, compact_mask, compact_ib_mask) = {
             let mut d = self.deferred();
             let masks = (
                 d.mesh_emu_out_srv,
                 d.mesh_emu_ind_arg,
                 d.mesh_emu_batch_ind,
+                d.mesh_emu_fast_pool_state,
                 d.mesh_emu_map_srv,
                 d.mesh_emu_compact_read,
                 d.mesh_emu_compact_ib,
@@ -13316,21 +13356,25 @@ impl HostList {
             d.mesh_emu_ind_arg = 0;
             d.mesh_emu_batch_ind = 0;
             d.mesh_emu_batch_ind_idx = 0;
+            d.mesh_emu_fast_pool_state = 0;
             d.mesh_emu_title_args_clean = false;
             d.mesh_emu_map_srv = 0;
             d.mesh_emu_compact_read = 0;
             d.mesh_emu_compact_ib = 0;
             masks
         };
-        if (out_mask | ind_mask | map_mask | compact_mask | compact_ib_mask) == 0 && batch_ind == 0 {
+        if (out_mask | ind_mask | map_mask | compact_mask | compact_ib_mask) == 0
+            && batch_ind == 0
+            && fast_pool_state == 0
+        {
             return;
         }
         let Some(bufs) = crate::mesh_emu::buffers() else {
             return;
         };
         if crate::mesh_emu::precise_sync() {
-            let mut rel: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>; crate::mesh_emu::RING * 4 + 2] =
-                [None; crate::mesh_emu::RING * 4 + 2];
+            let mut rel: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>; crate::mesh_emu::RING * 4 + 3] =
+                [None; crate::mesh_emu::RING * 4 + 3];
             let mut n = 0usize;
             for bank in 0..2 {
                 if (batch_ind & (1u8 << bank)) != 0 {
@@ -13338,8 +13382,17 @@ impl HostList {
                     n += 1;
                 }
             }
+            if fast_pool_state != 0 && let Some(pool) = bufs.fast_ib_pool.as_ref() {
+                let st = if fast_pool_state == 2 {
+                    crate::mesh_emu::COMPACT_READ_STATE
+                } else {
+                    D3D12_RESOURCE_STATE_INDEX_BUFFER
+                };
+                rel[n] = Some((pool, st));
+                n += 1;
+            }
             for i in 0..bufs.slot_count() {
-                let bit = 1u64 << i;
+                let bit = 1u128 << i;
                 let slot = bufs.slot(i);
                 if (out_mask & bit) != 0 && n < rel.len() {
                     rel[n] = Some((&slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
@@ -13378,8 +13431,16 @@ impl HostList {
                 ));
             }
         }
+        if fast_pool_state != 0 && let Some(pool) = bufs.fast_ib_pool.as_ref() {
+            let st = if fast_pool_state == 2 {
+                crate::mesh_emu::COMPACT_READ_STATE
+            } else {
+                D3D12_RESOURCE_STATE_INDEX_BUFFER
+            };
+            barriers.push((pool, st, D3D12_RESOURCE_STATE_COMMON));
+        }
         for i in 0..bufs.slot_count() {
-            let bit = 1u64 << i;
+            let bit = 1u128 << i;
             let slot = bufs.slot(i);
             if (out_mask & bit) != 0 {
                 barriers.push((
@@ -13502,11 +13563,13 @@ impl HostList {
             deferred.mesh_emu_slot_cursor = None;
             deferred.mesh_emu_jumbo_cursor = None;
             deferred.mesh_emu_fast_cursor = None;
+            deferred.mesh_emu_fast_small_cursor = None;
             deferred.mesh_emu_om_tail.clear();
             deferred.mesh_emu_out_srv = 0;
             deferred.mesh_emu_ind_arg = 0;
             deferred.mesh_emu_batch_ind = 0;
             deferred.mesh_emu_batch_ind_idx = 0;
+            deferred.mesh_emu_fast_pool_state = 0;
             deferred.mesh_emu_title_args_clean = false;
             deferred.mesh_emu_map_srv = 0;
             deferred.mesh_emu_compact_read = 0;

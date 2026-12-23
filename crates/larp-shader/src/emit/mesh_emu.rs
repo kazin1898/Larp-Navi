@@ -933,6 +933,48 @@ mod tests {
     }
 
     #[test]
+    fn fast_mesh_compacted_emits_wave_atomic_index_compaction() {
+        use super::super::{emit, lower, validator::Validator};
+        let mut compacted = lower::with_mesh_fast_compact(|| {
+            lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)))
+        })
+        .expect("compacted index compute");
+        assert!(!lower::mesh_fast_translation());
+        let mut validator = Validator::load(Validator::default_path().as_deref())
+            .expect("dxil.dll validator available");
+        validator
+            .validate(&mut compacted.dxil)
+            .expect("dxil.dll validates compacted FastMesh CS");
+        if let Ok(dxc) = std::env::var("DXC") {
+            let tmp = std::env::temp_dir().join("larp_fast_mesh_compacted_test.dxil");
+            std::fs::write(&tmp, &compacted.dxil).expect("write temp dxil");
+            let out = std::process::Command::new(&dxc)
+                .args(["-dumpbin", tmp.to_str().unwrap()])
+                .output()
+                .expect("dxc -dumpbin");
+            let _ = std::fs::remove_file(&tmp);
+            let asm = String::from_utf8_lossy(&out.stdout);
+            assert!(asm.contains("dx.op.wavePrefixOp.i32"), "missing wavePrefixOp.i32:\n{asm}");
+            assert!(asm.contains("dx.op.waveActiveOp.i32"), "missing waveActiveOp.i32:\n{asm}");
+            assert!(asm.contains("dx.op.atomicBinOp.i32"), "missing atomicBinOp.i32:\n{asm}");
+            assert!(asm.contains("dx.op.waveReadLaneFirst.i32"), "missing waveReadLaneFirst.i32:\n{asm}");
+            assert_eq!(
+                asm.matches("call void @dx.op.rawBufferStore.i32").count(),
+                1,
+                "expected 1 compacted rawBufferStore.i32 (no prologue store):\n{asm}"
+            );
+        }
+        // A second primitive export in the same block must be rejected cleanly.
+        let dup = lower::with_mesh_fast_compact(|| {
+            lower::with_mesh_vertex_indexed(|| {
+                lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[0xf800_0941, 4], emit))
+            })
+        });
+        assert!(dup.is_err(), "duplicate primitive export should be refused");
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
     fn fast_mesh_refuses_shared_memory_and_restores_translation_scope() {
         use super::super::{emit, lower};
         let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).unwrap();

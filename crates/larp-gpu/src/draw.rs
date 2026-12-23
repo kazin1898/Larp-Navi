@@ -6439,10 +6439,13 @@ impl State {
                 if batch_ok
                     && crate::mesh_emu::fast_batch_enabled()
                     && crate::mesh_emu::batch_enabled()
+                    && (!fast.compacted || bufs.has_fast_pool())
                 {
                     return self.push_mesh_fast(list, p, emu, fast, bufs, total, 0, 0, fast_cap, None);
                 }
-                return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
+                if !fast.compacted {
+                    return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
+                }
             }
         }
         let use_jumbo = bufs.needs_jumbo_slot(emu.info.group_bytes());
@@ -6776,6 +6779,7 @@ impl State {
             gfx_map_param: fast.gfx_map_param,
             indexed: fast.indexed,
             indices_only: fast.indices_only,
+            compacted: fast.compacted,
         };
         let item = |slot_index: usize, groups: u32, base: u32, cs_binding: crate::mesh_emu::ResolvedStage, gfx_bindings: crate::mesh_emu::GfxBindings| {
             crate::mesh_emu::PendingMeshDraw {
@@ -6803,28 +6807,43 @@ impl State {
                 multi,
             }
         };
-        let next_slot = || {
+        let small_cap = if fast.indices_only {
+            bufs.fast_small_group_cap(emu.info.max_primitives)
+        } else {
+            0
+        };
+        let next_slot = |groups: u32| {
             if fast.indices_only {
-                list.mesh_emu_next_fast_slot(bufs)
+                if groups != 0 && groups <= small_cap {
+                    list.mesh_emu_next_fast_small_slot(bufs)
+                } else {
+                    list.mesh_emu_next_fast_slot(bufs)
+                }
             } else {
                 list.mesh_emu_next_slot(bufs)
             }
         };
         if direct_groups == 0 {
-            let slot = next_slot();
+            let slot = next_slot(0);
             list.mesh_emu_push(item(slot.index, 0, 0, cs_binding, gfx_bindings));
             crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
+            if fast.compacted {
+                crate::mesh_emu::STAT_FAST_COMPACTED.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             let mut base = 0u32;
             while base < direct_groups {
                 let count = (direct_groups - base).min(cap);
-                let slot = next_slot();
+                let slot = next_slot(count);
                 list.mesh_emu_push(item(slot.index, count, base, cs_binding.clone(), gfx_bindings.clone()));
                 base += count;
             }
             crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
+            if fast.compacted {
+                crate::mesh_emu::STAT_FAST_COMPACTED.fetch_add(1, Ordering::Relaxed);
+            }
             crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(direct_groups), Ordering::Relaxed);
             crate::mesh_emu::STAT_DIRECT_VERTS
                 .fetch_add(u64::from(direct_groups) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
@@ -7080,10 +7099,16 @@ impl State {
                         && p.stages.iter().all(Self::mesh_emu_batch_safe_ps)
                         && fast.gfx_stages.first().is_none_or(Self::mesh_emu_batch_safe)
                         && fast.gfx_stages.get(1..).is_none_or(|s| s.iter().all(Self::mesh_emu_batch_safe_ps));
-                    if batch_ok && crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
+                    if batch_ok
+                        && crate::mesh_emu::fast_batch_enabled()
+                        && crate::mesh_emu::batch_enabled()
+                        && (!fast.compacted || bufs.has_fast_pool())
+                    {
                         return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap, multi);
                     }
-                    return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
+                    if !fast.compacted {
+                        return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
+                    }
                 }
                 crate::mesh_emu::STAT_FAST_IND_CAP_SKIP.fetch_add(1, Ordering::Relaxed);
             }

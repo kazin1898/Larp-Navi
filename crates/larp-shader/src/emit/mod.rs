@@ -541,6 +541,16 @@ pub fn translate_mesh_indices_indexed(container: &[u8]) -> Result<HostShader, Sh
     lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| translate(container)))
 }
 
+/// Like [`translate_mesh_indices_indexed`], but compacts live non-degenerate
+/// triangles directly into `u1` (`D3D12_DRAW_INDEXED_ARGUMENTS` at bytes `0..20`,
+/// compacted `u32` indices at byte `32+`) via wave prefix + one atomic add per
+/// wave. Refused if any lane could execute more than one primitive export.
+pub fn translate_mesh_indices_compacted(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_fast_compact(|| {
+        lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| translate(container)))
+    })
+}
+
 /// The mesh program of `container` as the `vs_6_6` of its emulated draw, in place of
 /// [`unpack_vertex_shader`]: `SV_VertexID` names the group, primitive and corner as there; the
 /// corner's vertex comes from the index word [`translate_mesh_index_only`]'s compute step
