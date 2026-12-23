@@ -1,9 +1,9 @@
-// LarpNaviCore.cs - codigo comum do Larp-Navi.exe (um clique, 2 / 8 / 1) e do Larp-Navi Seletor.exe (escolhe a cada vez).
-// Reproduz o "Jogar - RDNA1 v8 XeSS (Escolher Qualidade).cmd": os valores que ele deriva de cada tecla, o user.env que
-// ele escreve, a troca do data\7952987A\settings.ini (com o backup em settings.rdna1.ini) e o launch.ps1 que ele roda.
+// LarpNaviCore.cs - codigo comum do Larp-Navi.exe (um clique) e do Larp-Navi Seletor.exe (v17).
+// Gera user.env, aplica settings.ini/settings.mode (sem nunca tocar em saves) e inicia bin\launch.ps1.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -11,24 +11,68 @@ using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
-// Uma combinacao do .cmd pelas teclas de cada passo: preset 1-3, upscaler 1-8, frame gen 0-7.
-// Com upscaler 7 (TAAU nativo) o .cmd pula o passo 3 e o FG fica desligado; Fg e guardado mesmo assim (ultima escolha).
-// SemMouse (opcao extra, nao existe no .cmd): desliga mouse e teclado no jogo (LARP_KBM=0, so controle).
+// Configuracao completa da v17:
+//   Preset: 1 = RDNA 1 Otimizado, 2 = Series S Nativo, 3 = Series X Nativo
+//   Resolution: "1280x720", "1664x936", "1920x1080", "2560x1440"
+//   UpscalerEngine: "xess", "fsr", "off" (TAAU nativo)
+//   UpscalerScale: "ultra performance", "performance", "balanced", "quality", "ultra quality", "native", "default"
+//   Fg: 0 = Off, 1 = XeSS 2x, 2 = XeSS 3x, 3 = XeSS 4x, 4 = MVFG 3x, 5 = MVFG 4x, 6 = MVFG 6x, 7 = FSR 2x, 8 = MVFG 2x
+//   SemMouse: desliga mouse e teclado no jogo (LARP_KBM=0)
+//   SkipUntouchedLists: LARP_OPT_SKIP_UNTOUCHED_LISTS=1 (padrao v17 ON)
+//   OneQueue: LARP_ONE_QUEUE=1 (avancado, padrao OFF)
+//   CardTimes: LARP_CARD_TIMES=1 (perfilador GPU, padrao OFF)
 sealed class Escolha
 {
-    public readonly int Preset, Upscaler, Fg;
-    public readonly bool SemMouse;
+    public static readonly string[] ResolucoesValidas = { "1280x720", "1664x936", "1920x1080", "2560x1440" };
+    public static readonly string[] EscalasValidas = { "ultra performance", "performance", "balanced", "quality", "ultra quality", "native" };
+
+    public readonly int Preset, Fg;
+    public readonly string Resolution;
+    public readonly string UpscalerEngine, UpscalerScale;
+    public readonly bool SemMouse, SkipUntouchedLists, OneQueue, CardTimes;
+
+    // Campos derivados para user.env / settings.ini / dry-run
     public readonly string PresetMode, PresetLabel, ConsoleArg;
-    public readonly string UpscalerEngine, XessMode, XessLabel;
+    public readonly string UpscalerLabel;
     public readonly string FgGen = "off", FgMult = "off", XessFgNum = "", FgLabel = "Desligado - FPS nativo";
 
-    public Escolha(int preset, int upscaler, int fg, bool semMouse = false)
+    // Construtor principal v17 (suporta todas as combinacoes de motor + escala + resolucao + MVFG 2x).
+    public Escolha(
+        int preset,
+        string upscalerEngine,
+        string upscalerScale,
+        int fg,
+        string resolution = "1920x1080",
+        bool semMouse = false,
+        bool skipUntouchedLists = true,
+        bool oneQueue = false,
+        bool cardTimes = false)
     {
-        SemMouse = semMouse;
         if (preset < 1 || preset > 3) throw new ArgumentException("preset vai de 1 a 3, nao " + preset);
-        if (upscaler < 1 || upscaler > 8) throw new ArgumentException("upscaler vai de 1 a 8, nao " + upscaler);
-        if (fg < 0 || fg > 7) throw new ArgumentException("frame gen vai de 0 a 7, nao " + fg);
-        Preset = preset; Upscaler = upscaler; Fg = fg;
+        if (fg < 0 || fg > 8) throw new ArgumentException("frame gen vai de 0 a 8, nao " + fg);
+
+        Preset = preset;
+        Fg = fg;
+        Resolution = NormalizarResolucao(resolution);
+        SemMouse = semMouse;
+        SkipUntouchedLists = skipUntouchedLists;
+        OneQueue = oneQueue;
+        CardTimes = cardTimes;
+
+        string eng = (upscalerEngine ?? "xess").Trim().ToLowerInvariant();
+        if (eng != "xess" && eng != "fsr" && eng != "off") eng = "xess";
+        UpscalerEngine = eng;
+
+        if (eng == "off")
+        {
+            UpscalerScale = "default";
+        }
+        else
+        {
+            string sc = (upscalerScale ?? "quality").Trim().ToLowerInvariant();
+            if (Array.IndexOf(EscalasValidas, sc) < 0) sc = "quality";
+            UpscalerScale = sc;
+        }
 
         switch (preset)
         {
@@ -37,17 +81,14 @@ sealed class Escolha
             default: PresetMode = "stock_x"; PresetLabel = "Xbox Series X NATIVO - Sem cortes"; ConsoleArg = ""; break;
         }
 
-        UpscalerEngine = "xess";
-        switch (upscaler)
+        if (UpscalerEngine == "off")
         {
-            case 1: XessMode = "ultra performance"; XessLabel = "XeSS Ultra Performance - 33%"; break;
-            case 2: XessMode = "performance"; XessLabel = "XeSS Performance - 50%"; break;
-            case 3: XessMode = "balanced"; XessLabel = "XeSS Balanceado - 58%"; break;
-            case 4: XessMode = "quality"; XessLabel = "XeSS Qualidade - 67%"; break;
-            case 5: XessMode = "ultra quality"; XessLabel = "XeSS Ultra Qualidade - 77%"; break;
-            case 6: XessMode = "native"; XessLabel = "XeSS Native AA - 100%"; break;
-            case 7: UpscalerEngine = "off"; XessMode = "default"; XessLabel = "TAAU Nativo do Console - sem FG"; break;
-            default: UpscalerEngine = "fsr"; XessMode = "native"; XessLabel = "AMD FSR 3.1 Native AA - 100%"; break;
+            UpscalerLabel = "TAAU Nativo do Console - sem FG";
+        }
+        else
+        {
+            string engineName = UpscalerEngine == "fsr" ? "AMD FSR 3.1" : "XeSS";
+            UpscalerLabel = engineName + " " + LabelEscala(UpscalerScale);
         }
 
         if (!TemFg) return;
@@ -60,33 +101,142 @@ sealed class Escolha
             case 5: FgGen = "mvfg"; FgMult = "4x"; FgLabel = "MVFG 4x real"; break;
             case 6: FgGen = "mvfg"; FgMult = "6x"; FgLabel = "MVFG 6x real"; break;
             case 7: FgGen = "fsr"; FgMult = "2x"; FgLabel = "AMD FSR 3.1 FG 2x"; break;
+            case 8: FgGen = "mvfg"; FgMult = "2x"; FgLabel = "MVFG 2x real"; break;
         }
     }
 
-    public bool TemFg { get { return Upscaler != 7; } }
+    // Construtor de compatibilidade com teclas legadas (preset 1-3, upscaler 1-8, fg 0-8).
+    public static Escolha FromLegacy(int preset, int upscaler, int fg, bool semMouse = false, string resolution = "1920x1080", bool skipUntouchedLists = true)
+    {
+        if (upscaler < 1 || upscaler > 8) throw new ArgumentException("upscaler vai de 1 a 8, nao " + upscaler);
+        string eng = "xess";
+        string sc = "quality";
+        switch (upscaler)
+        {
+            case 1: sc = "ultra performance"; break;
+            case 2: sc = "performance"; break;
+            case 3: sc = "balanced"; break;
+            case 4: sc = "quality"; break;
+            case 5: sc = "ultra quality"; break;
+            case 6: sc = "native"; break;
+            case 7: eng = "off"; sc = "default"; break;
+            default: eng = "fsr"; sc = "native"; break;
+        }
+        return new Escolha(preset, eng, sc, fg, resolution, semMouse, skipUntouchedLists, false, false);
+    }
 
-    public string Codigo { get { return Preset + " / " + Upscaler + (TemFg ? " / " + Fg : ""); } }
+    public static string NormalizarResolucao(string r)
+    {
+        if (string.IsNullOrEmpty(r)) return "1920x1080";
+        string t = r.Trim().ToLowerInvariant();
+        if (t == "720p") return "1280x720";
+        if (t == "936p" || t == "900p") return "1664x936";
+        if (t == "1080p") return "1920x1080";
+        if (t == "1440p") return "2560x1440";
+        if (Array.IndexOf(ResolucoesValidas, t) >= 0) return t;
+        return "1920x1080";
+    }
 
-    public string Resumo { get { return "Preset: " + PresetLabel + " | Upscaler: " + XessLabel + " | FG: " + FgLabel; } }
+    public static string LabelEscala(string sc)
+    {
+        switch (sc)
+        {
+            case "ultra performance": return "Ultra Performance - 33%";
+            case "performance": return "Performance - 50%";
+            case "balanced": return "Balanceado - 58%";
+            case "quality": return "Qualidade - 67%";
+            case "ultra quality": return "Ultra Qualidade - 77%";
+            case "native": return "Native AA - 100%";
+            default: return "Padrao";
+        }
+    }
 
-    // "2/8/1", "2,8,1", "2 8 1" ou "281"; com upscaler 7 o FG pode faltar ("1/7").
+    public static double PercentualEscala(string sc)
+    {
+        switch (sc)
+        {
+            case "ultra performance": return 0.3333;
+            case "performance": return 0.50;
+            case "balanced": return 0.58;
+            case "quality": return 0.6667;
+            case "ultra quality": return 0.77;
+            default: return 1.0;
+        }
+    }
+
+    public bool TemFg { get { return UpscalerEngine != "off"; } }
+
+    public int LegacyUpscalerCode
+    {
+        get
+        {
+            if (UpscalerEngine == "off") return 7;
+            if (UpscalerEngine == "fsr" && UpscalerScale == "native") return 8;
+            switch (UpscalerScale)
+            {
+                case "ultra performance": return 1;
+                case "performance": return 2;
+                case "balanced": return 3;
+                case "quality": return 4;
+                case "ultra quality": return 5;
+                default: return 6;
+            }
+        }
+    }
+
+    public string Codigo
+    {
+        get
+        {
+            return Preset + " / " + UpscalerEngine + ":" + UpscalerScale + " / " + (TemFg ? Fg.ToString() : "0") + " @ " + Resolution;
+        }
+    }
+
+    public string Resumo
+    {
+        get
+        {
+            return "Preset: " + PresetLabel + " | Res: " + Resolution + " | Upscaler: " + UpscalerLabel + " | FG: " + FgLabel;
+        }
+    }
+
+    // Aceita legado ("2/8/1", "1/7") ou v17 ("2/fsr:quality/8@1920x1080").
     public static Escolha Parse(string s)
     {
-        string[] p = s.Trim().Split(new[] { '/', ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        string raw = s.Trim();
+        string res = "1920x1080";
+        int at = raw.IndexOf('@');
+        if (at >= 0)
+        {
+            res = NormalizarResolucao(raw.Substring(at + 1));
+            raw = raw.Substring(0, at).Trim();
+        }
+        string[] p = raw.Split(new[] { '/', ',', ' ' }, StringSplitOptions.RemoveEmptyEntries);
         if (p.Length == 1 && p[0].Length > 1)
         {
             p = new string[p[0].Length];
-            for (int i = 0; i < p.Length; i++) p[i] = s.Trim()[i].ToString();
+            for (int i = 0; i < p.Length; i++) p[i] = raw[i].ToString();
         }
         if (p.Length < 2 || p.Length > 3) throw new ArgumentException("escolhas invalidas: " + s);
+
+        int preset = int.Parse(p[0]);
+        if (p[1].Contains(":"))
+        {
+            string[] us = p[1].Split(new[] { ':' }, 2);
+            int fg = p.Length == 3 ? int.Parse(p[2]) : 0;
+            return new Escolha(preset, us[0], us[1].Replace('_', ' '), fg, res);
+        }
         int u = int.Parse(p[1]);
-        if (p.Length == 2 && u != 7) throw new ArgumentException("falta o frame gen (0-7): " + s);
-        return new Escolha(int.Parse(p[0]), u, p.Length == 3 ? int.Parse(p[2]) : 0);
+        if (p.Length == 2 && u != 7) throw new ArgumentException("falta o frame gen (0-8): " + s);
+        return FromLegacy(preset, u, p.Length == 3 ? int.Parse(p[2]) : 0, false, res);
     }
 }
 
 static class LarpCore
 {
+    public const string AppVersion = "v17.0";
+    public const string RepoOwner = "kazin1898";
+    public const string RepoName = "Larp-Navi";
     public const string StockIniLine = "; Preset NATIVO do console - todas as opcoes graficas no padrao original";
 
     static readonly string[] Comuns =
@@ -103,7 +253,6 @@ static class LarpCore
         "LARP_MESH_COMPACT_MB=4",
         "LARP_MESH_EMU_RING=40",
         "LARP_MESH_ROOT_DELTA=1",
-        "LARP_OPT_SKIP_UNTOUCHED_LISTS=0",
         "LARP_EMPTY_WALKS=1",
         "LARP_SKIP_NORT_PROBES=0",
         "LARP_SKIP_PIPELINES=",
@@ -123,7 +272,6 @@ static class LarpCore
         "LARP_NATIVE_F16=1",
         "LARP_COHERENT_VIEWS=smart",
         "LARP_XESS_SANITIZE=1",
-        "LARP_CARD_TIMES=0",
     };
 
     static readonly string[] SoRdna1 =
@@ -139,6 +287,16 @@ static class LarpCore
     [DllImport("user32.dll")]
     static extern bool AllowSetForegroundWindow(int processId);
 
+    public static bool IdiomaPadraoIngles()
+    {
+        try
+        {
+            string name = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName;
+            return !string.Equals(name, "pt", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
     public static string PastaDoExe()
     {
         return Path.GetDirectoryName(Path.GetFullPath(Assembly.GetEntryAssembly().Location));
@@ -146,10 +304,7 @@ static class LarpCore
 
     public const string ExeDoJogo = "game_scarlett_master.exe";
 
-    // Primeira vez (ou pasta do jogo movida): sem um game-dir.txt que aponte para o jogo, pede a pasta do jogo
-    // no seletor de pastas do Windows e grava o game-dir.txt como o configure.cmd (bin\configure.ps1) grava.
-    // Com o game-dir.txt valido nao mostra nada. false = o usuario cancelou.
-    public static bool GarantirPastaDoJogo(string root)
+    public static bool GarantirPastaDoJogo(string root, bool en = false)
     {
         string arquivo = Path.Combine(root, "game-dir.txt");
         string atual = LerPastaDoJogo(arquivo);
@@ -157,26 +312,46 @@ static class LarpCore
 
         Application.EnableVisualStyles();
         if (atual != null)
-            MessageBox.Show("A pasta do jogo salva em game-dir.txt n\u00e3o tem o " + ExeDoJogo + ":\n\n" + atual +
-                "\n\nEscolha a pasta do jogo de novo.", "Larp-Navi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-        string inicial = Directory.GetParent(root) != null ? Directory.GetParent(root).FullName : root;
+        {
+            MessageBox.Show(
+                en
+                    ? ("The game folder saved in game-dir.txt does not contain " + ExeDoJogo + ":\n\n" + atual + "\n\nPlease pick the game folder again.")
+                    : ("A pasta do jogo salva em game-dir.txt n\u00e3o tem o " + ExeDoJogo + ":\n\n" + atual + "\n\nEscolha a pasta do jogo de novo."),
+                "Larp-Navi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        return EscolherPastaDoJogo(root, en);
+    }
+
+    public static bool EscolherPastaDoJogo(string root, bool en)
+    {
+        string arquivo = Path.Combine(root, "game-dir.txt");
+        string atual = LerPastaDoJogo(arquivo);
+        string inicial = atual != null && Directory.Exists(atual)
+            ? atual
+            : (Directory.GetParent(root) != null ? Directory.GetParent(root).FullName : root);
         while (true)
         {
-            string pasta = SeletorDePasta.Escolher("Larp-Navi: escolha a pasta do jogo (a que tem o " + ExeDoJogo + ")", inicial);
+            string titulo = en
+                ? ("Larp-Navi: select the game folder (containing " + ExeDoJogo + ")")
+                : ("Larp-Navi: escolha a pasta do jogo (a que tem o " + ExeDoJogo + ")");
+            string okLabel = en ? "Use this folder" : "Usar esta pasta";
+            string pasta = SeletorDePasta.Escolher(titulo, inicial, okLabel);
             if (pasta == null) return false;
             if (TemJogo(root, pasta))
             {
                 File.WriteAllText(arquivo, Path.GetFullPath(pasta) + "\r\n", new UTF8Encoding(true));
                 return true;
             }
-            MessageBox.Show("N\u00e3o achei o " + ExeDoJogo + " em:\n\n" + pasta +
-                "\n\nEscolha a pasta do jogo que tem esse arquivo.", "Larp-Navi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show(
+                en
+                    ? ("Could not find " + ExeDoJogo + " in:\n\n" + pasta + "\n\nPlease select the folder containing this file.")
+                    : ("N\u00e3o achei o " + ExeDoJogo + " em:\n\n" + pasta + "\n\nEscolha a pasta do jogo que tem esse arquivo."),
+                "Larp-Navi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             inicial = pasta;
         }
     }
 
-    // A 1a linha sem espacos, como o launch.ps1 le (Get-Content -TotalCount 1).Trim(); null se nao houver.
-    static string LerPastaDoJogo(string arquivo)
+    public static string LerPastaDoJogo(string arquivo)
     {
         try
         {
@@ -191,28 +366,29 @@ static class LarpCore
         catch { return null; }
     }
 
-    // Pasta relativa: a partir da pasta do pacote, onde o launch.ps1 roda.
-    static bool TemJogo(string root, string pasta)
+    public static bool TemJogo(string root, string pasta)
     {
         try { return File.Exists(Path.Combine(Path.Combine(root, pasta), ExeDoJogo)); }
         catch { return false; }
     }
 
-    // As linhas do :WRITE_ENV do .cmd, na mesma ordem; so a linha 1 (comentario) e de quem gerou.
     public static List<string> EnvLines(Escolha e, string cabecalho)
     {
         var l = new List<string>();
         l.Add(cabecalho);
         l.Add("# " + e.Resumo);
         l.AddRange(Comuns);
+        l.Add("LARP_OPT_SKIP_UNTOUCHED_LISTS=" + (e.SkipUntouchedLists ? "1" : "0"));
+        if (e.OneQueue) l.Add("LARP_ONE_QUEUE=1");
+        l.Add("LARP_CARD_TIMES=" + (e.CardTimes ? "1" : "0"));
         if (e.PresetMode == "rdna1") l.AddRange(SoRdna1);
-        l.Add("LARP_RESOLUTION=1920x1080");
+        l.Add("LARP_RESOLUTION=" + e.Resolution);
         if (e.UpscalerEngine == "off")
             l.Add("LARP_UPSCALER=off");
         else
         {
             l.Add("LARP_UPSCALER=" + e.UpscalerEngine);
-            l.Add("LARP_UPSCALER_SCALE=" + e.XessMode);
+            l.Add("LARP_UPSCALER_SCALE=" + e.UpscalerScale);
         }
         if (e.FgGen == "off")
         {
@@ -230,10 +406,8 @@ static class LarpCore
         return l;
     }
 
-    // Argumento opcional (por exemplo nas opcoes de inicializacao da Steam): desliga mouse e teclado no jogo.
     public const string ArgSemMouse = "--sem-mouse";
 
-    // Tira ArgSemMouse de args (ele nao vai para o launch.ps1); true se estava la.
     public static bool TirarSemMouse(ref string[] args)
     {
         var resto = new List<string>();
@@ -247,7 +421,6 @@ static class LarpCore
         return achou;
     }
 
-    // Mesmo conteudo e quebras de linha (CRLF) que o "echo >>" do .cmd escreve.
     public static void WriteEnv(string path, IList<string> lines)
     {
         var sb = new StringBuilder();
@@ -255,11 +428,7 @@ static class LarpCore
         File.WriteAllText(path, sb.ToString(), Encoding.ASCII);
     }
 
-    // Igual ao trecho :AFTER_FG do .cmd. Saves nunca sao tocados.
-    //   stock_s / stock_x: guarda o settings.ini em settings.rdna1.ini (so se o modo anterior nao era "stock"),
-    //     troca o settings.ini pela linha do preset nativo e grava "stock" em settings.mode.
-    //   rdna1: se o modo anterior era "stock", volta o settings.rdna1.ini para settings.ini; senao guarda o
-    //     settings.ini atual em settings.rdna1.ini. Grava "rdna1" em settings.mode.
+    // Troca segura de settings.ini / settings.mode com backup em settings.rdna1.ini. Saves NUNCA sao tocados.
     public static void ApplySettings(string dataDir, string presetMode)
     {
         if (!Directory.Exists(dataDir)) return;
@@ -294,10 +463,7 @@ static class LarpCore
         File.WriteAllText(modeFile, "stock\r\n", Encoding.ASCII);
     }
 
-    // Aplica a escolha (settings.ini + user.env) e roda bin\launch.ps1 sem janela de console, como o .cmd faz
-    // ("launch.ps1 <arg do console> <args extras>"). Espera o jogo fechar e devolve o codigo de saida dele.
-    // Grava logs\<logName>; so mostra uma janela se o launch.ps1 falhar com erro.
-    public static int Jogar(string root, string exeName, string logName, string envHeader, Escolha e, string[] args)
+    public static int Jogar(string root, string exeName, string logName, string envHeader, Escolha e, string[] args, bool en = false)
     {
         string logDir = Path.Combine(root, "logs");
         string logPath = Path.Combine(logDir, logName);
@@ -308,7 +474,7 @@ static class LarpCore
         var errText = new StringBuilder();
         try
         {
-            note(exeName + " em " + root);
+            note(exeName + " (" + AppVersion + ") em " + root);
             note(e.Resumo);
             if (e.SemMouse) note("Mouse e teclado: desligados (LARP_KBM=0)");
             ApplySettings(Path.Combine(root, "data", "7952987A"), e.PresetMode);
@@ -369,7 +535,9 @@ static class LarpCore
         if (exitCode != 0 && err.Length > 0)
         {
             if (err.Length > 1500) err = err.Substring(0, 1500) + "...";
-            MessageBox.Show("O jogo nao abriu (codigo " + exitCode + "):\n\n" + err + "\n\nDetalhes: " + logPath,
+            MessageBox.Show(
+                (en ? "Failed to launch the game (exit code " : "O jogo n\u00e3o abriu (c\u00f3digo ") + exitCode + "):\n\n" + err +
+                (en ? "\n\nDetails: " : "\n\nDetalhes: ") + logPath,
                 "Larp-Navi", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         return exitCode;
@@ -382,7 +550,7 @@ static class LarpCore
     }
 }
 
-// Seletor de pastas do Windows (IFileOpenDialog com FOS_PICKFOLDERS): aceita colar ou digitar o caminho.
+// Seletor de pastas do Windows (IFileOpenDialog com FOS_PICKFOLDERS).
 static class SeletorDePasta
 {
     [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
@@ -425,15 +593,14 @@ static class SeletorDePasta
     const uint FosNoChangeDir = 0x8, FosPickFolders = 0x20, FosForceFileSystem = 0x40, FosPathMustExist = 0x800;
     const uint SigdnFileSysPath = 0x80058000;
 
-    // Caminho escolhido, ou null se cancelou.
-    public static string Escolher(string titulo, string inicial)
+    public static string Escolher(string titulo, string inicial, string okLabel = "Usar esta pasta")
     {
         var dlg = (IFileDialog)new FileOpenDialogCo();
         try
         {
             dlg.SetOptions(FosPickFolders | FosForceFileSystem | FosPathMustExist | FosNoChangeDir);
             dlg.SetTitle(titulo);
-            dlg.SetOkButtonLabel("Usar esta pasta");
+            dlg.SetOkButtonLabel(okLabel);
             if (Directory.Exists(inicial))
             {
                 try
