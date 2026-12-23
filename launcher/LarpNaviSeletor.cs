@@ -512,7 +512,7 @@ sealed class ModernDropdown : Border
     int selected;
     bool enabled = true;
     bool isFocusedRow;
-    int lastClosedTick = int.MinValue / 2;
+    bool armedForOpen;
 
     public event EventHandler Changed;
 
@@ -587,21 +587,22 @@ sealed class ModernDropdown : Border
             Child = menuFrame
         };
         popup.Opened += delegate { AnimateChevron(180); };
-        popup.Closed += delegate { lastClosedTick = Environment.TickCount; AnimateChevron(0); };
+        popup.Closed += delegate { armedForOpen = false; AnimateChevron(0); };
 
         MouseEnter += delegate { if (enabled) BorderBrush = UiTheme.B(isFocusedRow ? UiTheme.Accent : UiTheme.BorderHover); };
-        MouseLeave += delegate { BorderBrush = UiTheme.B(isFocusedRow ? UiTheme.AccentBorder : UiTheme.BorderSubtle); };
+        MouseLeave += delegate { armedForOpen = false; BorderBrush = UiTheme.B(isFocusedRow ? UiTheme.AccentBorder : UiTheme.BorderSubtle); };
         MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs ev)
         {
             if (!enabled) return;
             ev.Handled = true;
+            armedForOpen = !popup.IsOpen;
         };
         MouseLeftButtonUp += delegate(object s, MouseButtonEventArgs ev)
         {
             if (!enabled) return;
             ev.Handled = true;
-            if (Environment.TickCount - lastClosedTick < 220) return;
-            if (popup.IsOpen) { popup.IsOpen = false; return; }
+            if (!armedForOpen) return;
+            armedForOpen = false;
             menuFrame.Width = Math.Max(220, ActualWidth);
             popup.IsOpen = true;
         };
