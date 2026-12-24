@@ -12,9 +12,26 @@
 
 ---
 
-## Current Release: v17.2
+## Current Release: v17.3
 
-[**Download Larp-Navi-v17.2-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.2/Larp-Navi-v17.2-RDNA1.zip) · [Release Notes & SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.2) · [Installation](#installation-rdna-1) · [Building](BUILD.en.md)
+[**Download Larp-Navi-v17.3-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.3/Larp-Navi-v17.3-RDNA1.zip) · [Release Notes & SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.3) · [Installation](#installation-rdna-1) · [Building](BUILD.en.md)
+
+### v17.3 — Hardware Wave Bit-Count FastMesh, Async Compute Pre-Flush, Exact `Saturate`/`med3` + `f16` Safe FMad & Upstream Ports
+
+- **Hardware Wave Bit-Count FastMesh Compaction (RDNA 1):**
+  - Replaces both DPP butterfly reductions in the FastMesh shader epilogue with single-cycle RDNA hardware intrinsics (`WavePrefixBitCount` / `v_mbcnt`, `WaveAllBitCount` / `s_bcnt1`, and `WaveIsFirstLane` / `s_ff1`), validated through `dxil.dll` + `dxc` — cutting **`mesh emulation compute` by −32% to −41%** (`1.65–1.91 ms → 1.12 ms`).
+  - VRAM-neutral `arena_pool_plan` rebalance: expands **`jumbo_slots` from `16 → 19`** within the same `≤ 321 MiB` memory budget, cutting jumbo slot wraps by **−30% to −50%**.
+- **Queue Scheduling, Async Compute & Inline Copyback:**
+  - Under `LARP_ASYNC_COMPUTE=1`, flushes pre-upload sends (`PreGraphics::flush` + `sends_signal`) immediately behind upload lists instead of delaying them behind the heavy graphics pass — cutting **`between lists` by −1.54 to −2.30 ms/frame** (`10.00–10.75 ms → 8.46 ms`) and slashing cross-queue stalls (`waits of several kinds`: `0.48–0.76 → 0.12 ms`).
+  - **Inlined `copyback::behind`:** records readbacks directly into the final open graphics command list before `ExecuteCommandLists` (`~5.2–6.9` lists saved/frame).
+  - Lightweight `queues/frame` telemetry under `LARP_CARD_TIMES=1` and fix for the `WARMING` `E_ABORT` short-circuit on `mesh-fast-cs` disk cache hits (eliminating >26,500 bogus refusal log lines and warming `mesh-fast-gfx` on disk too).
+- **Shader Compiler (zero visual downgrades, IEEE/NaN-safe):**
+  - **`f16` & cross-block Safe Non-Strict `FMad`:** extends `contract_non_strict_fmad` to `half` (`dx.op.tertiary.f16(46)`) and single-use cross-block `FMul` (outside loops or with a constant factor), plus bit-exact `half` sign negation, power-of-2 `SDiv`, and `dx.op.unary.f16` (`Saturate`/`FAbs`) folds.
+  - **Exact `Saturate` & `v_med3_f32` / `f16` folds:** unlocks 100% IEEE/NaN bit-exact `FMin(FMax(x, 0), 1) → Saturate(x)` and `med3` collapses under `allow_fmad_contract` (AMD default without `fast_fp`), speeding up the `#1` game compute shader (`39f0e9aeb156a61c`) from `1.99–2.05 ms → 1.75–1.92 ms`.
+- **Upstream Performance Ports (`#5573`, `#5664`, `#2264`, `#4169`, `#5602`):**
+  - Thread-affine reset-allocator pool (`#5573`) + lock-free atomic `recording` flag; lock-free atomic `HeapPass` before `WHOLE_PASS` mutex (`#5664`); runtime AVX2+FMA complex MAC in partitioned audio DSP convolution (`#2264`); packed linear texture copy batching `≤ 64 KiB` (`#4169`); and `fence_wait_detour` `WaitOnAddress` timeout raised from `1 ms → 25 ms` (`#5602`).
+
+## Changelog
 
 ### v17.2 — FastMesh Linear Arena, Deferred Close + Light-List Absorption, Safe FMad & 3× Faster Ambient GI
 
@@ -28,8 +45,6 @@
   - **Safe Non-Strict `FMad` (`LARP_SAFE_FMAD=1`) + exact IEEE/NaN-safe float folds:** enables safe `FMad` contraction (including `Sub(Mul, b)` / `Sub(a, Mul)`) and exact float simplifications on RDNA 1 without `nnan`/`ninf`, protecting `SV_Position`/`SV_Depth*` and transcendentals — speeding up hot compute shaders by **6%–20%** with zero fireflies.
   - **Upstream PR `#5497` (`DATA_STATIC_WHILE_SET_AT_EXECUTE`):** marks read-only root descriptors (`SLOT_STRIDES`, `SLOT_SHIFTS`, and Phase 3 `mesh_emu` VS SRVs) for better D3D12 driver caching.
   - **~3× faster `ambient::gather` & `ambient::raise` (`0.79 ms → 0.25 ms`):** algebraic factorization + `[unroll(4)]` in `gather`'s 33M-iteration loop and cached per-probe linear depths (`POINTS_Z`), eliminating 4 scattered full-res depth loads/pixel in `raise` and `reflect_light` with bit-exact output.
-
-## Changelog
 
 ### v17.1 — In-Shader FastMesh Compaction, Dedicated `pieces_copy_queue`, Live F10 Sliders & XeSS-FG / MVFG Fixes
 
@@ -161,7 +176,7 @@ Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` i
 
 Requirements: Windows 10/11 x64, x86-64-v3 CPU, AMD RDNA 1 GPU, Microsoft Visual C++ Redistributable 2015–2022 x64, and your own legal copy of the game.
 
-1. Download the ZIP from [**v17.2**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.2) (or click **`↻ Update`** inside `Larp-Navi Seletor.exe` if you are already on v17.0/v17.1). Verify its hash with `Get-FileHash .\Larp-Navi-v17.2-RDNA1.zip -Algorithm SHA256` against `SHA256SUMS.txt`. Unblock the ZIP in *Properties* if needed and extract to a **new** writable folder (not Program Files).
+1. Download the ZIP from [**v17.3**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.3) (or click **`↻ Update`** inside `Larp-Navi Seletor.exe` if you are already on v17.0+). Verify its hash with `Get-FileHash .\Larp-Navi-v17.3-RDNA1.zip -Algorithm SHA256` against `SHA256SUMS.txt`. Unblock the ZIP in *Properties* if needed and extract to a **new** writable folder (not Program Files).
 2. Open **`Larp-Navi Seletor.exe`**, select the folder containing `game_scarlett_master.exe`, pick your profile, and click **PLAY** / **JOGAR**. Once configured, **`Larp-Navi.exe`** launches with your saved profile in one click.
 3. Future releases can be installed directly via the **`↻ Update`** button inside `Larp-Navi Seletor.exe` (preserves saves, `game-dir.txt`, `user.ps1`, and shader cache).
 
