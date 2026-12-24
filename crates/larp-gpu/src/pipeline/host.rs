@@ -991,6 +991,7 @@ impl HostPipeline {
                     Ok(())
                 }
             };
+            let mut fast_warmed = false;
             let fast = (|| -> Option<FastMeshPipeline> {
                 if !crate::mesh_emu::fast_enabled(host) {
                     return None;
@@ -1105,10 +1106,18 @@ impl HostPipeline {
                     ..Default::default()
                 };
                 let name = super::blobs::name("mesh-fast-cs", &cs_blob, &[&cs.dxil], "");
+                let mut warmed_abort = false;
                 let cs_pso = match super::blobs::pipeline(&name, "mesh-fast-cs", |cached| unsafe {
                     host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
                 }) {
-                    Ok(pso) => pso,
+                    Ok(pso) => Some(pso),
+                    Err(e) if e.code() == windows::Win32::Foundation::E_ABORT => {
+                        // Preload warming hit on disk for `mesh-fast-cs`: still proceed to
+                        // check/warm `mesh-fast-gfx` instead of bailing out early and
+                        // logging a bogus refusal or falling through to slow-path compaction.
+                        warmed_abort = true;
+                        None
+                    }
                     Err(e) => return no(&format!("cs PSO: {e}")),
                 };
                 let mut params = Vec::new();
@@ -1168,9 +1177,18 @@ impl HostPipeline {
                 let gfx_pso = match super::blobs::pipeline(&name, "mesh-fast-gfx", |cached| unsafe {
                     host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
                 }) {
-                    Ok(pso) => pso,
+                    Ok(pso) => Some(pso),
+                    Err(e) if e.code() == windows::Win32::Foundation::E_ABORT => {
+                        warmed_abort = true;
+                        None
+                    }
                     Err(e) => return no(&format!("gfx PSO: {e}")),
                 };
+                if warmed_abort {
+                    fast_warmed = true;
+                    return None;
+                }
+                let (cs_pso, gfx_pso) = (cs_pso?, gfx_pso?);
                 tracing::info!(shader = %ms_shader.hash, indexed, indices_only, compacted, "mesh fast pipeline accepted");
                 Some(FastMeshPipeline {
                     cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
@@ -1178,6 +1196,9 @@ impl HostPipeline {
                     used: std::sync::atomic::AtomicBool::new(false),
                 })
             })();
+            if fast_warmed {
+                return None;
+            }
 
             // Compact slow-path mesh stream: strip vertex/primitive outputs the paired
             // PS never reads (e.g. depth-only / shadow slow-path draws drop everything

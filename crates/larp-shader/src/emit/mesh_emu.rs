@@ -954,8 +954,9 @@ mod tests {
                 .expect("dxc -dumpbin");
             let _ = std::fs::remove_file(&tmp);
             let asm = String::from_utf8_lossy(&out.stdout);
-            assert!(asm.contains("dx.op.wavePrefixOp.i32"), "missing wavePrefixOp.i32:\n{asm}");
-            assert!(asm.contains("dx.op.waveActiveOp.i32"), "missing waveActiveOp.i32:\n{asm}");
+            assert!(asm.contains("WavePrefixBitCount"), "missing WavePrefixBitCount:\n{asm}");
+            assert!(asm.contains("WaveAllBitCount"), "missing WaveAllBitCount:\n{asm}");
+            assert!(asm.contains("WaveIsFirstLane"), "missing WaveIsFirstLane:\n{asm}");
             assert!(asm.contains("dx.op.atomicBinOp.i32"), "missing atomicBinOp.i32:\n{asm}");
             assert!(asm.contains("dx.op.waveReadLaneFirst.i32"), "missing waveReadLaneFirst.i32:\n{asm}");
             assert_eq!(

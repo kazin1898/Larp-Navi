@@ -20555,12 +20555,15 @@ impl<'a> Lower<'a> {
             let i = self.s.m.bin(lc, Bin::And, i, mask);
             *out = self.s.m.bin(lc, Bin::Add, first, i);
         }
-        let one = self.s.m.i32(1);
+        let i1t = self.s.t.i1;
+        let true_i1 = self.s.m.bool(true);
         let three = self.s.m.i32(3);
-        let (k0_u8, k1_u8) = (self.s.m.i8(0), self.s.m.i8(1));
-        let lane_off = self.s.op(lc, "wavePrefixOp.i32", Attr::NoUnwind, i32t, 121, &[one, k0_u8, k1_u8]);
-        let wave_tris = self.s.op(lc, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, k0_u8, k1_u8]);
-        let is_first = self.s.m.cmp(lc, pred::EQ, lane_off, zero);
+        // Single-instruction RDNA hardware bit-count/first-lane ops
+        // (`v_mbcnt_lo_u32_b32`, `s_bcnt1_i32_b32`, `s_ff1_i32_b32`) instead of
+        // two multi-stage DPP butterfly prefix/active sum reductions per wave.
+        let lane_off = self.s.op(lc, "wavePrefixOp", Attr::NoUnwind, i32t, 136, &[true_i1]);
+        let wave_tris = self.s.op(lc, "waveAllOp", Attr::NoUnwind, i32t, 135, &[true_i1]);
+        let is_first = self.s.op(lc, "waveIsFirstLane", Attr::NoUnwind, i1t, 110, &[]);
         let atomic_bb = self.s.m.new_block();
         let join_bb = self.s.m.new_block();
         self.s.m.terminate(lc, Term::CondBr(is_first, atomic_bb, join_bb));

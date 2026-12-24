@@ -3814,11 +3814,15 @@ impl Module {
                     if a == b && (self.fast_fp || self.bounded(a, 4).is_some()) {
                         return Some(a);
                     }
-                    if self.fast_fp {
+                    if self.fast_fp || self.allow_fmad_contract {
                         for (v, k) in [(a, b), (b, a)] {
                             if let Some(k) = self.f32_value(k)
                                 && (if op_code == 35 { k <= 0.0 } else { k >= 1.0 })
-                                && self.is_unit_interval(v, 3)
+                                && (if self.fast_fp {
+                                    self.is_unit_interval(v, 3)
+                                } else {
+                                    self.unary_float_arg(v, 7).is_some()
+                                })
                             {
                                 return Some(v);
                             }
@@ -3839,9 +3843,10 @@ impl Module {
                             }
                         };
                         // `FMin(FMax(x, k1), k2)` / `FMax(FMin(x, k1), k2)`:
-                        // - If `k1 == 0.0, k2 == 1.0` (or `1.0, 0.0`): fold to `Saturate(x)`!
-                        // - If `FMin(FMax(x, k1), k2)` with `k2 <= k1`: always `k2`!
-                        // - If `FMax(FMin(x, k1), k2)` with `k2 >= k1`: always `k2`!
+                        // - `FMin(FMax(x, 0.0), 1.0)` -> `Saturate(x)` (bit-exact for all floats incl. NaN).
+                        // - `FMax(FMin(x, 1.0), 0.0)` -> `Saturate(x)` when `fast_fp` or `x` is finite.
+                        // - If `FMin(FMax(x, k1), k2)` with `k2 <= k1`: always `k2` (even for NaN)!
+                        // - If `FMax(FMin(x, k1), k2)` with `k2 >= k1`: always `k2` (even for NaN)!
                         for (inner_v, outer_k_v) in [(a, b), (b, a)] {
                             if let Some(k2) = self.float_k(outer_k_v)
                                 && k2.is_finite()
@@ -3851,9 +3856,22 @@ impl Module {
                                     if let Some(k1) = self.float_k(inner_k_v)
                                         && k1.is_finite()
                                     {
-                                        if (op_code == 36 && k1 == 0.0 && k2 == 1.0)
-                                            || (op_code == 35 && k1 == 1.0 && k2 == 0.0)
-                                        {
+                                        let to_sat = (op_code == 36
+                                            && k1 == 0.0
+                                            && !k1.is_sign_negative()
+                                            && k2 == 1.0)
+                                            || (op_code == 35
+                                                && k1 == 1.0
+                                                && k2 == 0.0
+                                                && !k2.is_sign_negative()
+                                                && (self.fast_fp
+                                                    || self.is_provably_finite_f32(x, 6)))
+                                            || (self.fast_fp
+                                                && ((op_code == 36 && k1 == 0.0 && k2 == 1.0)
+                                                    || (op_code == 35
+                                                        && k1 == 1.0
+                                                        && k2 == 0.0)));
+                                        if to_sat {
                                             let f32t = self.float();
                                             let i32t = self.int(32);
                                             let sig = self.func_ty(f32t, vec![i32t, f32t]);
@@ -3870,8 +3888,12 @@ impl Module {
                                             *changed = true;
                                             return None;
                                         }
-                                        if (op_code == 36 && k2 <= k1)
-                                            || (op_code == 35 && k2 >= k1)
+                                        if ((op_code == 36 && k2 <= k1)
+                                            || (op_code == 35 && k2 >= k1))
+                                            && (self.fast_fp
+                                                || !(k1 == 0.0
+                                                    && k2 == 0.0
+                                                    && k1.to_bits() != k2.to_bits()))
                                         {
                                             return Some(self.f32(k2.to_bits()));
                                         }
@@ -3882,6 +3904,7 @@ impl Module {
                         // GCN `v_med3_f32(x, lo, hi)` with constant bounds `lo <= hi`:
                         // `FMax(FMin(x, lo), FMin(FMax(x, lo), hi))` -> `FMin(FMax(x, lo), hi)`
                         // and dual `FMin(FMax(x, hi), FMax(FMin(x, hi), lo))` -> `FMax(FMin(x, hi), lo)`.
+                        // Bit-exact for every float including NaN when `!(lo==0 && hi==0 && sign differs)`.
                         for (clamp_side, inner_side) in [(b, a), (a, b)] {
                             if let Some((ca, cb)) = bin_f32(clamp_side, other_code)
                                 && let Some((pa, pb)) = bin_f32(inner_side, other_code)
@@ -3896,6 +3919,10 @@ impl Module {
                                                 && k1.is_finite()
                                                 && ((op_code == 35 && k1 <= k2)
                                                     || (op_code == 36 && k1 >= k2))
+                                                && (self.fast_fp
+                                                    || !(k1 == 0.0
+                                                        && k2 == 0.0
+                                                        && k1.to_bits() != k2.to_bits()))
                                             {
                                                 let matches_p = (pa == x1
                                                     && self.float_k(pb) == Some(k1))
@@ -3983,6 +4010,93 @@ impl Module {
                                 }
                             }
                         }
+                    }
+                    return None;
+                }
+                if (self.fast_fp || self.allow_fmad_contract)
+                    && name == "dx.op.binary.f16"
+                    && let [op_v, a, b] = args.as_slice()
+                    && let Some((32, op_code @ (35 | 36))) = self.int_k(*op_v)
+                {
+                    let (a, b) = (*a, *b);
+                    let is_le_zero_h = |kb: u16| (kb & 0x7c00) != 0x7c00 && ((kb & 0x8000) != 0 || kb == 0x0000);
+                    let is_ge_one_h = |kb: u16| (kb & 0x7c00) != 0x7c00 && (kb & 0x8000) == 0 && kb >= 0x3c00;
+                    for (v, k) in [(a, b), (b, a)] {
+                        if self.unary_half_arg(v, 7).is_some()
+                            && let Some(kb) = self.f16_bits(k)
+                            && (if op_code == 35 { is_le_zero_h(kb) } else { is_ge_one_h(kb) })
+                        {
+                            return Some(v);
+                        }
+                    }
+                    let other_code = if op_code == 35 { 36 } else { 35 };
+                    let bin_f16 = |v: V, want: u64| -> Option<(V, V)> {
+                        let V::Inst(vi) = v else { return None };
+                        let Op::Call(vf, vargs) = &self.insts[vi as usize].op else {
+                            return None;
+                        };
+                        if self.funcs[*vf as usize].name == "dx.op.binary.f16"
+                            && let [vop, va, vb] = vargs.as_slice()
+                            && self.int_k(*vop) == Some((32, want))
+                        {
+                            Some((*va, *vb))
+                        } else {
+                            None
+                        }
+                    };
+                    // `FMin.f16(FMax.f16(x, +0.0h), 1.0h) -> Saturate.f16(x)` (bit-exact incl. NaN).
+                    if op_code == 36 {
+                        for (inner_v, outer_k_v) in [(a, b), (b, a)] {
+                            if self.f16_bits(outer_k_v) == Some(0x3c00)
+                                && let Some((ia, ib)) = bin_f16(inner_v, 35)
+                            {
+                                for (x, inner_k_v) in [(ia, ib), (ib, ia)] {
+                                    if self.f16_bits(inner_k_v) == Some(0x0000) {
+                                        let f16t = self.half();
+                                        let i32t = self.int(32);
+                                        let sig = self.func_ty(f16t, vec![i32t, f16t]);
+                                        let V::Func(uf) = self.function(
+                                            "dx.op.unary.f16",
+                                            sig,
+                                            Some(Attr::ReadNone),
+                                            false,
+                                        ) else {
+                                            unreachable!()
+                                        };
+                                        let k7 = self.i32(7);
+                                        self.insts[i as usize].op = Op::Call(uf, vec![k7, x]);
+                                        *changed = true;
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // Post-saturate `v_med3_f16(x, 0.0h, 1.0h)` collapse.
+                    for (sat_side, inner_side) in [(b, a), (a, b)] {
+                        if let Some(sx) = self.unary_half_arg(sat_side, 7)
+                            && let Some((pa, pb)) = bin_f16(inner_side, other_code)
+                        {
+                            let matches_bound = [(pa, pb), (pb, pa)].into_iter().any(|(px, pk)| {
+                                px == sx
+                                    && self.f16_bits(pk).is_some_and(|kb| {
+                                        if op_code == 35 { is_le_zero_h(kb) } else { is_ge_one_h(kb) }
+                                    })
+                            });
+                            if matches_bound {
+                                return Some(sat_side);
+                            }
+                        }
+                    }
+                    if let Some((ia, ib)) = bin_f16(a, op_code)
+                        && (ia == b || ib == b)
+                    {
+                        return Some(a);
+                    }
+                    if let Some((ia, ib)) = bin_f16(b, op_code)
+                        && (ia == a || ib == a)
+                    {
+                        return Some(b);
                     }
                     return None;
                 }
@@ -17874,6 +17988,59 @@ mod pr3145_tests {
         assert_eq!(s.m.unary_half_arg(h_abs_neg, 6), Some(ha), "f16 FAbs(-x) -> FAbs(x)");
         assert_eq!(s.m.unary_half_arg(h_sat_mx, 7), Some(ha), "f16 Saturate(FMax(x, 0)) -> Saturate(x)");
 
+        let _bc = s.m.write();
+    }
+
+    #[test]
+    fn exact_saturate_and_med3_collapse_without_fast_fp() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let fty = s.t.f32;
+        let hty = s.m.half();
+        let ptr_f = s.m.global("fbuf", fty, 3);
+        let ptr_h = s.m.global("hbuf", hty, 3);
+        let x = s.m.load(b, ptr_f);
+        let hx = s.m.load(b, ptr_h);
+
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let f1 = s.m.f32(1.0f32.to_bits());
+        let f2 = s.m.f32(2.0f32.to_bits());
+        let f5 = s.m.f32(5.0f32.to_bits());
+        // FMin(FMax(x, 0.0), 1.0) -> Saturate(x)
+        let f_mx0 = s.op(b, "binary.f32", Attr::ReadNone, fty, 35, &[x, f0]);
+        let f_sat = s.op(b, "binary.f32", Attr::ReadNone, fty, 36, &[f_mx0, f1]);
+        // v_med3_f32(x, 2.0, 5.0) = FMax(FMin(x, 2.0), FMin(FMax(x, 2.0), 5.0)) -> FMin(FMax(x, 2.0), 5.0)
+        let m_lo = s.op(b, "binary.f32", Attr::ReadNone, fty, 36, &[x, f2]);
+        let m_hi1 = s.op(b, "binary.f32", Attr::ReadNone, fty, 35, &[x, f2]);
+        let m_hi2 = s.op(b, "binary.f32", Attr::ReadNone, fty, 36, &[m_hi1, f5]);
+        let m_med3 = s.op(b, "binary.f32", Attr::ReadNone, fty, 35, &[m_lo, m_hi2]);
+        // f16 FMin(FMax(hx, 0.0h), 1.0h) -> Saturate.f16(hx)
+        let h0 = s.m.f16(0x0000);
+        let h1 = s.m.f16(0x3c00);
+        let h_mx0 = s.op(b, "binary.f16", Attr::ReadNone, hty, 35, &[hx, h0]);
+        let h_sat = s.op(b, "binary.f16", Attr::ReadNone, hty, 36, &[h_mx0, h1]);
+
+        s.m.store(b, ptr_f, f_sat);
+        s.m.store(b, ptr_f, m_med3);
+        s.m.store(b, ptr_h, h_sat);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_fast_fp(false);
+        s.m.set_allow_fmad_contract(true);
+        s.m.optimise(FOLD | DEAD | REUSE);
+
+        assert_eq!(s.m.unary_float_arg(f_sat, 7), Some(x), "FMin(FMax(x, 0), 1) must fold to Saturate(x)");
+        assert_eq!(s.m.unary_half_arg(h_sat, 7), Some(hx), "f16 FMin(FMax(hx, 0h), 1h) must fold to Saturate.f16(hx)");
+        let stored_f: Vec<V> = s.m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match s.m.insts[id as usize].op {
+                Op::Store(p, v) if p == ptr_f => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored_f[1], m_hi2, "v_med3_f32(x, 2.0, 5.0) must collapse to FMin(FMax(x, 2.0), 5.0)");
         let _bc = s.m.write();
     }
 }
