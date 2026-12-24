@@ -11,6 +11,9 @@
 
 O pacote não contém o jogo. Você precisa da sua própria cópia legal. O projeto não tem vínculo com a desenvolvedora nem com a distribuidora do jogo.
 
+> [!NOTE]
+> **Sobre o projeto:** Eu faço o **Larp-Navi** apenas por diversão e sem nenhuma obrigação com o projeto. O objetivo inicial era fazer só uma build privada para eu conseguir jogar na minha própria placa de vídeo, que era mais fraca, e o projeto acabou tomando proporções muito maiores do que a intenção inicial. Agradeço de coração o apoio de todo mundo!
+
 ---
 
 ## Versão atual: v17.3
@@ -318,7 +321,7 @@ Larp-Navi is only possible thanks to the extraordinary work of the upstream proj
 
 ## Apoie o projeto
 
-Se o **Larp-Navi** ajudou você a rodar melhor o jogo na sua GPU AMD RDNA 1 e você quiser apoiar o desenvolvimento contínuo do projeto, qualquer contribuição é muito bem-vinda:
+O **Larp-Navi** é feito apenas por diversão, sem nenhuma obrigação ou compromisso — começou como uma build privada para a minha própria placa de vídeo e acabou crescendo muito além do esperado. Se o projeto ajudou você na sua GPU AMD RDNA 1 e você quiser apoiar de forma totalmente opcional, muito obrigado pelo apoio de todo mundo:
 
 [![Apoie no Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kazin1898)
 

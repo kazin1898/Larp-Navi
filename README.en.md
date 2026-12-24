@@ -11,6 +11,9 @@
 
 > **Disclaimer:** This repository and its release packages contain **no game files**. You must supply your own legal copy of the game. This project is not affiliated with or endorsed by the game's developer or publisher.
 
+> [!NOTE]
+> **About this project:** I work on **Larp-Navi** purely for fun and have no obligations toward the project. The original goal was just to make a private build so I could play on my own weaker GPU, and it ended up growing far beyond what I initially intended. Thank you so much to everyone for the support!
+
 ---
 
 ## Current Release: v17.3
@@ -238,7 +241,7 @@ See [BUILD.en.md](BUILD.en.md) for prerequisites, offline/online runtime builds,
 
 ## Support the Project
 
-If **Larp-Navi** helped you get better performance on your AMD RDNA 1 GPU and you'd like to support ongoing development, any contribution is greatly appreciated:
+**Larp-Navi** is made purely for fun with no obligations or commitments — it started as a private build for my own GPU and ended up growing far beyond what I expected. If it helped you on your AMD RDNA 1 GPU and you'd like to leave a completely optional tip, thank you so much to everyone for the support:
 
 [![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kazin1898)
 
