@@ -5,6 +5,7 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Base: LarpCity v1.3.1-amd-rc.4](https://img.shields.io/badge/base-LarpCity%20v1.3.1--amd--rc.4-informational)](https://github.com/larpcity/larp)
 [![Target: AMD RDNA 1 (Navi 10 / 14)](https://img.shields.io/badge/target-AMD%20RDNA%201%20(RX%205000)-red)](CREDITS.md)
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20project-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/kazin1898)
 
 **Larp-Navi** is a community fork of [LarpCity](https://github.com/larpcity/larp) focused on **AMD RDNA 1 GPUs** (RX 5500 XT, 5600 XT, 5700, and 5700 XT), which lack hardware Mesh Shaders and hardware Ray Tracing. It is built on **LarpCity v1.3.1-amd-rc.4** with **`larp-nomesh-patch`**.
 
@@ -232,6 +233,14 @@ Additional documentation in `docs/`:
 ## Building from Source
 
 See [BUILD.en.md](BUILD.en.md) for prerequisites, offline/online runtime builds, and launcher oracle tests.
+
+---
+
+## Support the Project
+
+If **Larp-Navi** helped you get better performance on your AMD RDNA 1 GPU and you'd like to support ongoing development, any contribution is greatly appreciated:
+
+[![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kazin1898)
 
 ---
 

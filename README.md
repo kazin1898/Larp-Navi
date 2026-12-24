@@ -5,6 +5,7 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Base: LarpCity v1.3.1-amd-rc.4](https://img.shields.io/badge/base-LarpCity%20v1.3.1--amd--rc.4-informational)](https://github.com/larpcity/larp)
 [![Target: AMD RDNA 1 (Navi 10 / 14)](https://img.shields.io/badge/target-AMD%20RDNA%201%20(RX%205000)-red)](CREDITS.md)
+[![Apoie no Ko-fi](https://img.shields.io/badge/Ko--fi-Apoie%20o%20projeto-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/kazin1898)
 
 **Larp-Navi** é um fork comunitário do [LarpCity](https://github.com/larpcity/larp) voltado para AMD RDNA 1 (RX 5500 XT, 5600 XT, 5700 e 5700 XT), sem Mesh Shaders nem ray tracing em hardware. A base é o **LarpCity v1.3.1-amd-rc.4** com o **larp-nomesh-patch**.
 
@@ -312,6 +313,14 @@ Larp-Navi is only possible thanks to the extraordinary work of the upstream proj
 - **[`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10)** (`GPL-3.0-or-later`) — non-RT ray clean-miss lowering and shader optimizations.
 - **[Darner (`tyr0nsur/Darner`)](https://github.com/tyr0nsur/Darner)**, **[XCL (`ivall/xcl`)](https://github.com/ivall/xcl)**, **ReVIctory** (`staticman256`), **VIctory-Hydra** (`ToLIManl`), **VIctory-Belobug-AMD** (`beloooo`), **VIctory-7900XTX** (`avatarmanz`), **DILIH** (`cullfirst`), **GIMZZY larp V4** (`recguard.rs`), and **MiniXS**.
 - **Third-Party SDKs**: [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (MIT), Intel XeSS / XeSS-FG / XeLL SDK, and Microsoft DirectX 12 Agility SDK.
+
+---
+
+## Apoie o projeto
+
+Se o **Larp-Navi** ajudou você a rodar melhor o jogo na sua GPU AMD RDNA 1 e você quiser apoiar o desenvolvimento contínuo do projeto, qualquer contribuição é muito bem-vinda:
+
+[![Apoie no Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kazin1898)
 
 ---
 
