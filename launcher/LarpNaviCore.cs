@@ -8,6 +8,7 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -234,11 +235,37 @@ sealed class Escolha
 
 static class LarpCore
 {
-    public const string AppVersion = "v17.1";
+    public const string CompiledVersion = "v17.3";
+    public static readonly string AppVersion = DetectAppVersion();
     public const string RepoOwner = "kazin1898";
     public const string RepoName = "Larp-Navi";
     public const string StockIniLine = "; Preset NATIVO do console - todas as opcoes graficas no padrao original";
     public const string ArquivoUltima = "Larp-Navi Seletor.ini";
+
+    public static string ParseBuildTxtVersion(string firstLine)
+    {
+        if (string.IsNullOrEmpty(firstLine)) return null;
+        Match m = Regex.Match(firstLine, @"Larp-Navi\s+(v\d+(?:\.\d+)+)\b", RegexOptions.IgnoreCase);
+        return m.Success ? m.Groups[1].Value : null;
+    }
+
+    static string DetectAppVersion()
+    {
+        try
+        {
+            string buildTxt = Path.Combine(PastaDoExe(), "BUILD.txt");
+            if (File.Exists(buildTxt))
+            {
+                using (var sr = new StreamReader(buildTxt, Encoding.UTF8))
+                {
+                    string v = ParseBuildTxtVersion(sr.ReadLine());
+                    if (!string.IsNullOrEmpty(v)) return v;
+                }
+            }
+        }
+        catch { }
+        return CompiledVersion;
+    }
 
     static readonly string[] Comuns =
     {
