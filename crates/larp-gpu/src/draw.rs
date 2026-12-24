@@ -6496,7 +6496,7 @@ impl State {
             return false;
         }
         if let Some(fast) = emu.fast.as_ref() {
-            let fast_cap = bufs.fast_group_cap(&emu.info);
+            let fast_cap = bufs.fast_group_cap_for(&emu.info, fast.indices_only);
             if fast_cap != 0 {
                 let batch_ok = Self::mesh_emu_batch_safe(&emu.cs_stage)
                     && p.stages.iter().all(Self::mesh_emu_batch_safe_ps)
@@ -7189,7 +7189,7 @@ impl State {
         });
         if let Some(fast) = emu.fast.as_ref() {
             if single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()) {
-                if let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info)) {
+                if let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap_for(&emu.info, fast.indices_only)) {
                     let batch_ok = Self::mesh_emu_batch_safe(&emu.cs_stage)
                         && p.stages.iter().all(Self::mesh_emu_batch_safe_ps)
                         && fast.gfx_stages.first().is_none_or(Self::mesh_emu_batch_safe)

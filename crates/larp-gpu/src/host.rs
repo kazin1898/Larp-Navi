@@ -13193,6 +13193,16 @@ impl HostList {
         };
         if need_flush {
             crate::mesh_emu::STAT_FLUSH_COLLISION.fetch_add(1, Ordering::Relaxed);
+            if is_arena {
+                crate::mesh_emu::STAT_FLUSH_COLLISION_ARENA.fetch_add(1, Ordering::Relaxed);
+            } else if crate::mesh_emu::buffers().is_some_and(|b| {
+                let reg = b.regular_slot_count();
+                item.slot_index >= reg && item.slot_index < reg + b.jumbo_slot_count()
+            }) {
+                crate::mesh_emu::STAT_FLUSH_COLLISION_JUMBO.fetch_add(1, Ordering::Relaxed);
+            } else {
+                crate::mesh_emu::STAT_FLUSH_COLLISION_REG.fetch_add(1, Ordering::Relaxed);
+            }
             let mut items = std::mem::take(&mut d.mesh_emu_batch);
             let mut tail = std::mem::take(&mut d.mesh_emu_om_tail);
             d.mesh_emu_batch_mask = 0;

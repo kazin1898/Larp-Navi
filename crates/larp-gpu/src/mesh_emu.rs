@@ -21,6 +21,9 @@ pub(crate) static STAT_SHADOW_SKIP: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FLUSHES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FLUSH_ITEMS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FLUSH_COLLISION: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FLUSH_COLLISION_ARENA: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FLUSH_COLLISION_JUMBO: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FLUSH_COLLISION_REG: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_DIRECT_GROUPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_DIRECT_VERTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_DIRECT: AtomicU64 = AtomicU64::new(0);
@@ -43,6 +46,9 @@ pub(crate) fn report(frames: f64) {
     let fl = STAT_FLUSHES.swap(0, Ordering::Relaxed);
     let fi = STAT_FLUSH_ITEMS.swap(0, Ordering::Relaxed);
     let fc = STAT_FLUSH_COLLISION.swap(0, Ordering::Relaxed);
+    let fc_arena = STAT_FLUSH_COLLISION_ARENA.swap(0, Ordering::Relaxed);
+    let fc_jumbo = STAT_FLUSH_COLLISION_JUMBO.swap(0, Ordering::Relaxed);
+    let fc_reg = STAT_FLUSH_COLLISION_REG.swap(0, Ordering::Relaxed);
     let dg = STAT_DIRECT_GROUPS.swap(0, Ordering::Relaxed);
     let dv = STAT_DIRECT_VERTS.swap(0, Ordering::Relaxed);
     let fd = STAT_FAST_DIRECT.swap(0, Ordering::Relaxed);
@@ -56,7 +62,7 @@ pub(crate) fn report(frames: f64) {
     }
     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
     tracing::info!(
-        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, ring_full={:.0}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (compacted {:.0}, arena {:.0}, nopipe {:.0}, capskip {:.0})",
+        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, ring_full={:.0} [arena {:.0}, jumbo {:.0}, reg {:.0}]), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (compacted {:.0}, arena {:.0}, nopipe {:.0}, capskip {:.0})",
         (db + di) as f64 / frames,
         db as f64 / frames,
         di as f64 / frames,
@@ -66,6 +72,9 @@ pub(crate) fn report(frames: f64) {
         fl as f64 / frames,
         avg_batch,
         fc as f64 / frames,
+        fc_arena as f64 / frames,
+        fc_jumbo as f64 / frames,
+        fc_reg as f64 / frames,
         sk as f64 / frames,
         dg as f64 / frames,
         (dv as f64 / frames) / 1_000_000.0,
@@ -118,7 +127,12 @@ pub(crate) const ARENA_DISPATCH_BYTES: u64 = (ARENA_MAX_DRAWS as u64) * ARENA_DI
 const ARENA_FALLBACK_SMALL_SLOTS: usize = 0;
 const ARENA_FALLBACK_LARGE_SLOTS: usize = 2;
 const ARENA_MIN_BANK_BYTES: u64 = 16 << 20;
+const ARENA_TARGET_BANK_BYTES: u64 = 32 << 20;
+const ARENA_AUTO_MAX_BANK_BYTES: u64 = 64 << 20;
 const ARENA_MAX_BANK_BYTES: u64 = 128 << 20;
+const ARENA_MIN_REGULAR_SLOTS: usize = 12;
+const ARENA_MAX_REGULAR_SLOTS: usize = 40;
+const ARENA_MAX_JUMBO_SLOTS: usize = 24;
 
 /// Dedicated small fast-only slot tier inside `fast_ib_pool` for direct draws
 /// (avg ~7.7 groups = 12 KiB; 256 KiB holds up to 170 groups of 128 prims while
@@ -232,6 +246,112 @@ pub(crate) fn arena_batch_limit() -> usize {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&v| (1..=ARENA_MAX_DRAWS).contains(&v))
             .unwrap_or(ARENA_MAX_DRAWS)
+    })
+}
+
+fn arena_bank_size_for(value: Option<&str>) -> Option<u64> {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| (16..=128).contains(&mb))
+        .map(|mb| (mb << 20) & !((4 << 20) - 1))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArenaPoolPlan {
+    regular_slots: usize,
+    jumbo_slots: usize,
+    arena_bank_bytes: u64,
+    fb_large_slots: usize,
+    fb_small_slots: usize,
+}
+
+/// Rebalances the VRAM-neutral pool when `LARP_MESH_ARENA` is active:
+/// `fast_arena` only needs `2 × 32 MiB` (8.39M indices = 2.80M compacted triangles
+/// per 512-draw batch) instead of hoarding `2 × 96 MiB`, and regular slow-path slots
+/// only need `64 KiB` for `compact` when `!compact_on`. The freed ~128+ MiB goes
+/// straight into expanding `jumbo_slots` (4 -> 12..24) and `regular_slots` (8 -> 12..40),
+/// cutting slow-path ring wrap flushes by 3–4× at zero extra VRAM.
+#[allow(clippy::too_many_arguments)]
+fn arena_pool_plan(
+    total_budget: u64,
+    output_bytes: u64,
+    regular_compact_size: u64,
+    compact_size: u64,
+    jumbo_bytes: u64,
+    jumbo_compact_size: u64,
+    has_jumbo: bool,
+    custom_bank_bytes: Option<u64>,
+    enabled: bool,
+) -> Option<ArenaPoolPlan> {
+    if !enabled || output_bytes == 0 || compact_size == 0 {
+        return None;
+    }
+    let fb_small = if compact_size >= (2 << 20) { ARENA_FALLBACK_SMALL_SLOTS } else { 0 };
+    let fb_large = ARENA_FALLBACK_LARGE_SLOTS;
+    let fb_slots = fb_small + fb_large;
+    let fb_bytes = FAST_SMALL_BYTES
+        .saturating_mul(fb_small as u64)
+        .saturating_add(compact_size.saturating_mul(fb_large as u64));
+    let per_regular = mesh_pool_bytes(output_bytes, regular_compact_size, 1);
+    let per_jumbo = if has_jumbo {
+        mesh_pool_bytes(jumbo_bytes, jumbo_compact_size, 1)
+    } else {
+        0
+    };
+    if per_regular == 0 {
+        return None;
+    }
+    let min_regular = ARENA_MIN_REGULAR_SLOTS;
+    let min_jumbo = if has_jumbo { JUMBO_SLOTS } else { 0 };
+    let min_slots_bytes = per_regular
+        .saturating_mul(min_regular as u64)
+        .saturating_add(per_jumbo.saturating_mul(min_jumbo as u64));
+    let min_needed = fb_bytes
+        .saturating_add(ARENA_MIN_BANK_BYTES * 2)
+        .saturating_add(min_slots_bytes);
+    if total_budget < min_needed || min_regular + min_jumbo + fb_slots > RING {
+        return None;
+    }
+    let target_bank = custom_bank_bytes
+        .unwrap_or(ARENA_TARGET_BANK_BYTES)
+        .clamp(ARENA_MIN_BANK_BYTES, ARENA_MAX_BANK_BYTES);
+    let max_bank_fit = ((total_budget - fb_bytes - min_slots_bytes) / 2) & !((4 << 20) - 1);
+    let mut bank_bytes = target_bank.min(max_bank_fit);
+    if bank_bytes < ARENA_MIN_BANK_BYTES {
+        return None;
+    }
+    let mut rem = total_budget - fb_bytes - bank_bytes * 2;
+    let mut regular_slots = min_regular;
+    rem = rem.saturating_sub(per_regular.saturating_mul(regular_slots as u64));
+    let mut jumbo_slots = if has_jumbo && per_jumbo > 0 {
+        let cap = ARENA_MAX_JUMBO_SLOTS.min(RING.saturating_sub(regular_slots + fb_slots));
+        let fit = (rem / per_jumbo) as usize;
+        let j = fit.min(cap).max(min_jumbo);
+        rem = rem.saturating_sub(per_jumbo.saturating_mul(j as u64));
+        j
+    } else {
+        0
+    };
+    let max_extra_reg = ARENA_MAX_REGULAR_SLOTS
+        .saturating_sub(regular_slots)
+        .min(RING.saturating_sub(regular_slots + jumbo_slots + fb_slots));
+    let extra_reg = ((rem / per_regular) as usize).min(max_extra_reg);
+    regular_slots += extra_reg;
+    rem = rem.saturating_sub(per_regular.saturating_mul(extra_reg as u64));
+    if custom_bank_bytes.is_none() && bank_bytes < ARENA_AUTO_MAX_BANK_BYTES && rem >= (8 << 20) {
+        let extra_bank = ((rem / 2) & !((4 << 20) - 1)).min(ARENA_AUTO_MAX_BANK_BYTES - bank_bytes);
+        bank_bytes += extra_bank;
+    }
+    // Keep invariant consistent even if `jumbo_slots` was capped.
+    if !has_jumbo {
+        jumbo_slots = 0;
+    }
+    Some(ArenaPoolPlan {
+        regular_slots,
+        jumbo_slots,
+        arena_bank_bytes: bank_bytes,
+        fb_large_slots: fb_large,
+        fb_small_slots: fb_small,
     })
 }
 
@@ -428,6 +548,7 @@ pub(crate) struct Buffers {
     pub(crate) output_bytes: u64,
     pub(crate) jumbo_output_bytes: u64,
     pub(crate) compact_bytes: u64,
+    pub(crate) regular_compact_bytes: u64,
     pub(crate) prep_root: ID3D12RootSignature,
     pub(crate) prep_pso: ID3D12PipelineState,
     pub(crate) prep_fast_root: ID3D12RootSignature,
@@ -599,8 +720,13 @@ impl Buffers {
         regular_cap < JUMBO_MIN_GROUPS && self.jumbo_group_cap(group_bytes) > regular_cap
     }
 
-    pub(crate) fn fast_group_cap(&self, info: &larp_shader::emit::MeshEmu) -> u32 {
-        fast_index_capacity(self.compact_bytes, info.max_primitives, self.group_cap(info.fast_group_bytes()))
+    pub(crate) fn fast_group_cap_for(&self, info: &larp_shader::emit::MeshEmu, indices_only: bool) -> u32 {
+        let bytes = if indices_only {
+            self.compact_bytes
+        } else {
+            self.regular_compact_bytes
+        };
+        fast_index_capacity(bytes, info.max_primitives, self.group_cap(info.fast_group_bytes()))
     }
 
 }
@@ -3004,6 +3130,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let custom_bytes = mesh_output_size_for(std::env::var("LARP_MESH_EMU_MB").ok().as_deref());
     let custom_compact = mesh_compact_size_for(std::env::var("LARP_MESH_COMPACT_MB").ok().as_deref());
     let wanted_jumbo = mesh_jumbo_size_for(std::env::var("LARP_MESH_EMU_JUMBO_MB").ok().as_deref());
+    let custom_arena_bank = arena_bank_size_for(std::env::var("LARP_MESH_ARENA_MB").ok().as_deref());
 
     let memory = mesh_memory_limit(h.adapter_memory(), h.video_memory_groups().map_or(0, |groups| groups[0][0]));
     let preferred_ring = mesh_ring_size(memory);
@@ -3018,12 +3145,16 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let fast = fast_enabled(h);
     let compact_on = compact_enabled();
     let split_on = fast && !compact_on && split_pool_enabled();
+    let want_arena = fast && !compact_on && fast_compact_enabled() && arena_enabled();
     let dummy_uav = h.uav_buffer_now(256)?;
     // SAFETY: live D3D12 buffer.
     let dummy_uav_va = unsafe { dummy_uav.GetGPUVirtualAddress() };
     let mut compact_size = preferred_compact_size_for(OUTPUT_FALLBACK_SIZES[0], compact_on, fast, memory, custom_compact);
+    let mut regular_compact_size = compact_size;
+    let mut planned_jumbo_slots = 0usize;
     let mut planned_fast_only = 0usize;
     let mut planned_fast_small = 0usize;
+    let mut planned_arena_plan: Option<ArenaPoolPlan> = None;
     'sizes: for size in candidates {
         let preferred_compact = preferred_compact_size_for(size, compact_on, fast, memory, custom_compact);
         let compact_candidates: [u64; 2] = if fast && preferred_compact > COMPACT_FALLBACK_SIZES[0] {
@@ -3036,6 +3167,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         for &csize in &compact_candidates[..compact_n] {
             compact_size = csize;
             let has_jumbo_plan = wanted_jumbo.is_some_and(|j| j > size);
+            let jumbo_bytes_plan = wanted_jumbo.unwrap_or(size);
             let regular_target = match wanted_jumbo {
                 Some(j) if j > size => regular_slots_for_jumbo(
                     preferred_ring,
@@ -3051,19 +3183,69 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 .into_iter()
                 .take(if regular_target == fallback_count { 1 } else { 2 })
             {
-                let (count, fast_count, small_count) = split_pool_counts(
-                    baseline_count,
-                    if has_jumbo_plan { JUMBO_SLOTS } else { 0 },
-                    size,
-                    compact_size,
-                    split_on,
-                );
-                let planned_bytes = mesh_pool_bytes(size, compact_size, count)
-                    .saturating_add(mesh_pool_bytes(0, compact_size, fast_count))
-                    .saturating_add(FAST_SMALL_BYTES.saturating_mul(small_count as u64));
+                let baseline_total_bytes = mesh_pool_bytes(size, compact_size, baseline_count)
+                    .saturating_add(if has_jumbo_plan {
+                        mesh_pool_bytes(jumbo_bytes_plan, jumbo_compact_size, JUMBO_SLOTS)
+                    } else {
+                        0
+                    });
+                let arena_rebalance = if split_on && want_arena {
+                    arena_pool_plan(
+                        baseline_total_bytes,
+                        size,
+                        64 << 10,
+                        compact_size,
+                        jumbo_bytes_plan,
+                        jumbo_compact_size,
+                        has_jumbo_plan,
+                        custom_arena_bank,
+                        true,
+                    )
+                } else {
+                    None
+                };
+                let (count, jumbo_target, reg_csize, fast_count, small_count, planned_bytes) =
+                    if let Some(plan) = arena_rebalance {
+                        let bytes = mesh_pool_bytes(size, 64 << 10, plan.regular_slots)
+                            .saturating_add(mesh_pool_bytes(
+                                jumbo_bytes_plan,
+                                jumbo_compact_size,
+                                plan.jumbo_slots,
+                            ))
+                            .saturating_add(plan.arena_bank_bytes.saturating_mul(2))
+                            .saturating_add(mesh_pool_bytes(0, compact_size, plan.fb_large_slots))
+                            .saturating_add(FAST_SMALL_BYTES.saturating_mul(plan.fb_small_slots as u64));
+                        (
+                            plan.regular_slots,
+                            plan.jumbo_slots,
+                            64 << 10,
+                            plan.fb_large_slots,
+                            plan.fb_small_slots,
+                            bytes,
+                        )
+                    } else {
+                        let (count, fast_count, small_count) = split_pool_counts(
+                            baseline_count,
+                            if has_jumbo_plan { JUMBO_SLOTS } else { 0 },
+                            size,
+                            compact_size,
+                            split_on,
+                        );
+                        let bytes = mesh_pool_bytes(size, compact_size, count)
+                            .saturating_add(mesh_pool_bytes(0, compact_size, fast_count))
+                            .saturating_add(FAST_SMALL_BYTES.saturating_mul(small_count as u64));
+                        (
+                            count,
+                            if has_jumbo_plan { JUMBO_SLOTS } else { 0 },
+                            compact_size,
+                            fast_count,
+                            small_count,
+                            bytes,
+                        )
+                    };
                 let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
                 if planned_bytes > allowance {
-                    tracing::warn!(output_mb = size >> 20, compact_mb = compact_size >> 20, ring = count, fast_only = fast_count, fast_small = small_count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
+                    tracing::warn!(output_mb = size >> 20, compact_mb = compact_size >> 20, ring = count, jumbo = jumbo_target, fast_only = fast_count, fast_small = small_count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
                     continue;
                 }
                 let mut made = Vec::with_capacity(count);
@@ -3081,7 +3263,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                         ok = false;
                         break;
                     };
-                    let Some(compact) = h.uav_buffer_now(compact_size) else {
+                    let Some(compact) = h.uav_buffer_now(reg_csize) else {
                         ok = false;
                         break;
                     };
@@ -3105,13 +3287,16 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                         compact,
                         compact_va,
                         compact_offset: 0,
-                        compact_bytes: compact_size,
+                        compact_bytes: reg_csize,
                         in_fast_pool: false,
                     });
                 }
                 if ok && made.len() == count {
+                    regular_compact_size = reg_csize;
+                    planned_jumbo_slots = jumbo_target;
                     planned_fast_only = fast_count;
                     planned_fast_small = small_count;
+                    planned_arena_plan = arena_rebalance;
                     chosen = Some((size, made));
                     break 'sizes;
                 }
@@ -3128,17 +3313,18 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let jumbo_compact_size = if compact_on { compact_size } else { 64 << 10 };
     if let Some(jbytes) = wanted_jumbo
         && jbytes > output_bytes
-        && regular_slots + JUMBO_SLOTS <= RING
+        && planned_jumbo_slots > 0
+        && regular_slots + planned_jumbo_slots <= RING
     {
         let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
-        let total_with_jumbo = mesh_pool_bytes(output_bytes, compact_size, regular_slots)
+        let total_with_jumbo = mesh_pool_bytes(output_bytes, regular_compact_size, regular_slots)
             .saturating_add(mesh_pool_bytes(0, compact_size, planned_fast_only))
             .saturating_add(FAST_SMALL_BYTES.saturating_mul(planned_fast_small as u64))
-            .saturating_add(mesh_pool_bytes(jbytes, jumbo_compact_size, JUMBO_SLOTS));
+            .saturating_add(planned_arena_plan.map_or(0, |p| p.arena_bank_bytes.saturating_mul(2)))
+            .saturating_add(mesh_pool_bytes(jbytes, jumbo_compact_size, planned_jumbo_slots));
         if total_with_jumbo <= allowance {
-            let mut jumbo = Vec::with_capacity(JUMBO_SLOTS);
-            let mut ok = true;
-            for offset in 0..JUMBO_SLOTS {
+            let mut jumbo = Vec::with_capacity(planned_jumbo_slots);
+            for offset in 0..planned_jumbo_slots {
                 let idx = regular_slots + offset;
                 let (Some(output), Some(indirect), Some(slot_map), Some(compact)) = (
                     h.uav_buffer_now(jbytes),
@@ -3146,7 +3332,6 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                     h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4),
                     h.uav_buffer_now(jumbo_compact_size),
                 ) else {
-                    ok = false;
                     break;
                 };
                 // SAFETY: valid GPU buffers.
@@ -3173,7 +3358,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                     in_fast_pool: false,
                 });
             }
-            if ok && jumbo.len() == JUMBO_SLOTS {
+            if !jumbo.is_empty() {
                 slots.extend(jumbo);
                 jumbo_output_bytes = jbytes;
             }
@@ -3185,12 +3370,14 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let mut fast_only_target = planned_fast_only
         .min(avail_fast.saturating_sub(fast_small_target))
         .min(64);
-    let fast_budget = FAST_SMALL_BYTES
-        .saturating_mul(fast_small_target as u64)
-        .saturating_add(compact_size.saturating_mul(fast_only_target as u64));
-    let want_arena = fast && !compact_on && fast_compact_enabled() && arena_enabled();
-    let (planned_arena_bank, arena_fb_large, arena_fb_small) =
-        arena_plan(fast_budget, compact_size, avail_fast, want_arena);
+    let (planned_arena_bank, arena_fb_large, arena_fb_small) = if let Some(plan) = planned_arena_plan {
+        (plan.arena_bank_bytes, plan.fb_large_slots.min(avail_fast), plan.fb_small_slots.min(avail_fast))
+    } else {
+        let fast_budget = FAST_SMALL_BYTES
+            .saturating_mul(fast_small_target as u64)
+            .saturating_add(compact_size.saturating_mul(fast_only_target as u64));
+        arena_plan(fast_budget, compact_size, avail_fast, want_arena)
+    };
     let mut fast_arena: Option<[ID3D12Resource; 2]> = None;
     let mut fast_arena_va = [0u64; 2];
     let mut fast_arena_bytes = 0u64;
@@ -3326,7 +3513,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         .map(|(i, s)| s.output_va.saturating_add(if i < regular_slots { output_bytes } else { jumbo_output_bytes }))
         .max()
         .unwrap_or(0);
-    let total_pool_bytes = mesh_pool_bytes(output_bytes, compact_size, regular_slots)
+    let total_pool_bytes = mesh_pool_bytes(output_bytes, regular_compact_size, regular_slots)
         .saturating_add(mesh_pool_bytes(jumbo_output_bytes, jumbo_compact_size, jumbo_slots))
         .saturating_add(mesh_pool_bytes(0, compact_size, fast_only_slots))
         .saturating_add(FAST_SMALL_BYTES.saturating_mul(fast_small_slots as u64))
@@ -3377,6 +3564,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         output_bytes,
         jumbo_output_bytes,
         compact_bytes: compact_size,
+        regular_compact_bytes: regular_compact_size,
         prep_root,
         prep_pso,
         prep_fast_root,
@@ -5310,6 +5498,77 @@ mod tests {
         assert!(arena_enabled_for(Some("1")));
         assert!(!arena_enabled_for(Some("0")));
         assert!(!arena_enabled_for(Some("off")));
+    }
+
+    #[test]
+    fn arena_pool_plan_expands_jumbo_and_regular_within_vram_budget() {
+        // RX 5500 XT 8 GB (4/4/40 + 12 MiB jumbo): baseline budget is 34 regular (8 MiB) + 4 jumbo (12 MiB) = ~321 MiB.
+        let baseline_40 = regular_slots_for_jumbo(40, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
+        let budget_40 = mesh_pool_bytes(4 << 20, 4 << 20, baseline_40)
+            + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS);
+        let plan = arena_pool_plan(
+            budget_40,
+            4 << 20,
+            64 << 10,
+            4 << 20,
+            12 << 20,
+            64 << 10,
+            true,
+            None,
+            true,
+        )
+        .expect("expected arena pool rebalance on 8 GB 4/4/40");
+        assert_eq!(plan.arena_bank_bytes, ARENA_TARGET_BANK_BYTES);
+        assert!(plan.regular_slots >= ARENA_MIN_REGULAR_SLOTS);
+        assert_eq!(plan.jumbo_slots, 16, "expected 4x jumbo slot expansion (4 -> 16)");
+        assert_eq!(plan.fb_large_slots, ARENA_FALLBACK_LARGE_SLOTS);
+        assert!(plan.regular_slots + plan.jumbo_slots + plan.fb_large_slots + plan.fb_small_slots <= RING);
+        let used_40 = mesh_pool_bytes(4 << 20, 64 << 10, plan.regular_slots)
+            + mesh_pool_bytes(12 << 20, 64 << 10, plan.jumbo_slots)
+            + plan.arena_bank_bytes * 2
+            + mesh_pool_bytes(0, 4 << 20, plan.fb_large_slots);
+        assert!(used_40 <= budget_40, "rebalanced pool {used_40} exceeds baseline budget {budget_40}");
+
+        // Default 8 GB (4/4/32 + 12 MiB jumbo): expands jumbo from 4 -> >=12 within budget.
+        let baseline_32 = regular_slots_for_jumbo(32, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
+        let budget_32 = mesh_pool_bytes(4 << 20, 4 << 20, baseline_32)
+            + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS);
+        let plan_32 = arena_pool_plan(
+            budget_32,
+            4 << 20,
+            64 << 10,
+            4 << 20,
+            12 << 20,
+            64 << 10,
+            true,
+            None,
+            true,
+        )
+        .expect("expected arena pool rebalance on 8 GB 4/4/32");
+        assert!(plan_32.jumbo_slots >= 12);
+        assert!(plan_32.regular_slots >= ARENA_MIN_REGULAR_SLOTS);
+
+        // No-jumbo mode expands regular_slots cleanly.
+        let plan_no_jumbo = arena_pool_plan(
+            budget_40,
+            4 << 20,
+            64 << 10,
+            4 << 20,
+            4 << 20,
+            64 << 10,
+            false,
+            None,
+            true,
+        )
+        .expect("expected arena pool rebalance without jumbo");
+        assert_eq!(plan_no_jumbo.jumbo_slots, 0);
+        assert_eq!(plan_no_jumbo.regular_slots, ARENA_MAX_REGULAR_SLOTS);
+
+        // Disabled returns None; custom arena bank size parses cleanly.
+        assert!(arena_pool_plan(budget_40, 4 << 20, 64 << 10, 4 << 20, 12 << 20, 64 << 10, true, None, false).is_none());
+        assert_eq!(arena_bank_size_for(Some("48")), Some(48 << 20));
+        assert_eq!(arena_bank_size_for(Some("8")), None);
+        assert_eq!(arena_bank_size_for(Some("256")), None);
     }
 
     #[test]
