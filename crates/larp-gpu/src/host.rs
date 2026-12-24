@@ -3778,6 +3778,11 @@ pub(crate) struct HostList {
     /// via `CreateCommandList1` or after `HostList::close()`). Guards against
     /// double-`Close()` and post-`Close()` recording, which return `E_FAIL (0x80004005)`.
     closed: std::sync::atomic::AtomicBool,
+    /// True once close-time recording finalization (`flush_mesh_emu`,
+    /// `mesh_emu_common`, `query::close`, `card_budget_out`, `at_close.run(true)`)
+    /// has already run on the recording thread while deferring `ID3D12GraphicsCommandList::Close`
+    /// until submission-time list coalescing (`LARP_MERGE_LISTS`).
+    close_prepared: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -8542,6 +8547,7 @@ impl Host {
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 closed: std::sync::atomic::AtomicBool::new(!open),
+                close_prepared: std::sync::atomic::AtomicBool::new(!open),
                 twins: Mutex::default(),
                 twin_kept: Mutex::default(),
                 has_twin_kept: std::sync::atomic::AtomicBool::new(false),
@@ -13017,6 +13023,26 @@ impl HostList {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Runs recording-thread close finalization (`mesh_emu` flush + return to
+    /// `COMMON`, occlusion queries, card budget, and `at_close` constant fills)
+    /// without calling `ID3D12GraphicsCommandList::Close()`, leaving the host
+    /// list open so submission-time coalescing (`list::merged`) can append
+    /// trailing lightweight barrier/clear/copy lists directly before closing.
+    pub(crate) fn prepare_close(&self) {
+        if self.close_prepared.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Flush any deferred emulated mesh draws and return their ring
+        // slots to `COMMON` in one batched barrier before the list's close.
+        self.flush_mesh_emu();
+        self.mesh_emu_common();
+        crate::query::close(self);
+        self.card_budget_out();
+        // The fills held for the close (`crate::fillclose`), on the thread
+        // that closes the list.
+        self.deferred().at_close.run(true);
+    }
+
     pub(crate) fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             static DOUBLE_CLOSE: std::sync::Once = std::sync::Once::new();
@@ -13029,15 +13055,7 @@ impl HostList {
             });
             return;
         }
-        // Flush any deferred emulated mesh draws and return their ring
-        // slots to `COMMON` in one batched barrier before the list's close.
-        self.flush_mesh_emu();
-        self.mesh_emu_common();
-        crate::query::close(self);
-        self.card_budget_out();
-        // The fills held for the close (`crate::fillclose`), on the thread
-        // that closes the list.
-        self.deferred().at_close.run(true);
+        self.prepare_close();
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
@@ -13674,6 +13692,9 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        if !self.is_closed() {
+            self.close();
+        }
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
@@ -13698,6 +13719,7 @@ impl HostList {
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
             self.closed.store(false, Ordering::Release);
+            self.close_prepared.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -14471,6 +14493,12 @@ impl HostList {
     pub(crate) fn mark(&self, repeat: Repeat) {
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
+    }
+
+    /// Marks `Repeat::syncs` on this host list without overwriting `again` or `worked`
+    /// (used when submission-time coalescing absorbs a trailing `LightBuf` that recorded `sync_wait`).
+    pub(crate) fn mark_syncs(&self) {
+        self.repeat.fetch_or(1, Ordering::Relaxed);
     }
 
     /// What [`HostList::mark`] was told.
@@ -21786,6 +21814,7 @@ pub(crate) mod pix_test_support {
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
+            close_prepared: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             twin_kept: Mutex::default(),
             has_twin_kept: std::sync::atomic::AtomicBool::new(false),

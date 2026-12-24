@@ -169,6 +169,11 @@ impl OpenEvents {
 
 impl Drop for List {
     fn drop(&mut self) {
+        if let Some(host) = self.host.as_ref()
+            && !host.is_closed()
+        {
+            host.close();
+        }
         crate::dlssfg::discard_recording(std::ptr::from_ref(self).cast());
     }
 }
@@ -518,14 +523,21 @@ pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
     // SAFETY: the title passes one of our lists, closed: nothing records
     // into it.
     let list = unsafe { &*this.cast::<List>() };
-    list.earlier
+    let out: Vec<&'a crate::host::HostList> = list
+        .earlier
         .iter()
         .filter_map(|p| match &p.kind {
             PartKind::Host(h) => Some(h),
             PartKind::Light(_) => None,
         })
         .chain(list.host.as_ref())
-        .collect()
+        .collect();
+    for h in &out {
+        if !h.is_closed() {
+            h.close();
+        }
+    }
+    out
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -1497,7 +1509,19 @@ extern "system" fn close(this: This) -> HRESULT {
         host.flush_mesh_emu();
         host.mesh_emu_mark_title_args_dirty();
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.close();
+        if can_use_light_mode(host.compute)
+            && !host.ends_at_write()
+            && !host.released()
+            && crate::host::late()
+        {
+            // Defer `ID3D12GraphicsCommandList::Close()` until submission-time
+            // coalescing (`list::merged::coalesce_queued`) so trailing light
+            // barrier/clear/copy lists are absorbed straight into this heavy
+            // list instead of becoming separate command lists.
+            host.prepare_close();
+        } else {
+            host.close();
+        }
     } else if list.pending_from_cut
         && list.light.as_ref().is_none_or(merged::LightBuf::is_empty)
     {

@@ -506,9 +506,12 @@ Texture2D<float> depth : register(t0);
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
 RWStructuredBuffer<float4> cells : register(u1);
-// Three a point: red, green and blue, each a mean and a direction.
+// Three a point: red, green and blue, each a mean and a direction, followed by
+// the readiness element and cached per-probe linear depths (`POINTS_Z`) written by
+// `gather` so `raise` and `reflect_light` skip 4 scattered full-res depth reads/pixel.
 RWStructuredBuffer<float4> points : register(u2);
 #define POINTS_READY (PX * PY * 3)
+#define POINTS_Z (POINTS_READY + 1)
 #define HX 320
 #define HY 180
 #define TX 80
@@ -790,8 +793,14 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     uint2 grid = probe_grid();
     bool valid = (cells[CELLS].a != 0.0) && (at.x < grid.x && at.y < grid.y);
     float2 size = float2(width, height);
-    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(grid)), size) : float3(0, 0, 1);
+    float2 inv_size = 1.0 / size;
+    int2 max_p = max(int2(int(width) - 1, int(height) - 1), int2(0, 0));
+    float tan_x = tan_y * (size.x * inv_size.y);
+    float2 xy_scale = float2(2.0 * tan_x * inv_size.x, -2.0 * tan_y * inv_size.y);
+    float2 xy_bias = float2(tan_x * (inv_size.x - 1.0), tan_y * (1.0 - inv_size.y));
+    float3 p = valid ? seen_fast(int2((float2(at.xy) + 0.5) * size / float2(grid)), max_p, xy_scale, xy_bias) : float3(0, 0, 1);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2_quarter = 0.25 * r2;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint tile = 0; tile < CELLS; tile += 128) {
@@ -800,22 +809,25 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
         sh_clight[tid] = cells[idx].rgb;
         GroupMemoryBarrierWithGroupSync();
         if (valid) {
+            [unroll(4)]
             for (uint k = 0; k < 128; k++) {
                 float4 c = sh_cpos[k];
                 float3 L = sh_clight[k];
                 float3 d = c.xyz - p;
                 float dd = dot(d, d);
                 float w = c.w * rcp(dd + r2);
-                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                float3 wd = d * (w * rsqrt(dd + r2_quarter));
                 whole += w;
-                toward += w * dir;
+                toward += wd;
                 light += w * L;
-                red += w * L.r * dir;
-                green += w * L.g * dir;
-                blue += w * L.b * dir;
+                red += L.r * wd;
+                green += L.g * wd;
+                blue += L.b * wd;
             }
         }
-        GroupMemoryBarrierWithGroupSync();
+        if (tile + 128 < CELLS) {
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
     if (!valid) {
         if (at.x == 0 && at.y == 0) points[POINTS_READY] = 0;
@@ -829,6 +841,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     points[at0] = float4(red * inv_whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
+    points[POINTS_Z + at.y * grid.x + at.x] = float4(p.z, 0.0, 0.0, 0.0);
     // The UAV barrier after this dispatch makes the points and flag visible together.
     if (at0 == 0) points[POINTS_READY] = float4(1, float2(grid), 0);
 }
@@ -886,12 +899,19 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     float2 size = float2(width, height);
+    float2 inv_size = 1.0 / size;
+    int2 max_p = max(int2(int(width) - 1, int(height) - 1), int2(0, 0));
+    float tan_x = tan_y * (size.x * inv_size.y);
+    float2 xy_scale = float2(2.0 * tan_x * inv_size.x, -2.0 * tan_y * inv_size.y);
+    float2 xy_bias = float2(tan_x * (inv_size.x - 1.0), tan_y * (1.0 - inv_size.y));
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
-    float3 c = seen(p, size);
+    float3 c = seen_fast(p, max_p, xy_scale, xy_bias);
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 l = seen_fast(p + int2(-1, 0), max_p, xy_scale, xy_bias);
+    float3 r = seen_fast(p + int2(1, 0), max_p, xy_scale, xy_bias);
+    float3 u = seen_fast(p + int2(0, -1), max_p, xy_scale, xy_bias);
+    float3 d = seen_fast(p + int2(0, 1), max_p, xy_scale, xy_bias);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -899,17 +919,20 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 v = normalize(c);
     float3 ray = v - 2.0 * dot(v, n) * n;
     uint2 grid = ready_grid();
-    float2 g = (float2(p) + 0.5) / size * float2(grid) - 0.5;
+    float2 g = (float2(p) + 0.5) * inv_size * float2(grid) - 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
+    float inv_cz = 1.0 / c.z;
     float4 sr = 0, sg = 0, sb = 0;
     float sum = 0;
+    [unroll]
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
+        uint qidx = q.y * grid.x + q.x;
+        float z = points[POINTS_Z + qidx].x;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * grid.x + q.x) * 3;
+        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) * inv_cz);
+        uint at0 = qidx * 3;
         sr += wgt * points[at0];
         sg += wgt * points[at0 + 1];
         sb += wgt * points[at0 + 2];
@@ -1000,7 +1023,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (at.x >= width || at.y >= height) return;
     float2 size = float2(width, height);
     float2 inv_size = 1.0 / size;
-    int2 max_p = int2(int(width) - 1, int(height) - 1);
+    int2 max_p = max(int2(int(width) - 1, int(height) - 1), int2(0, 0));
     float tan_x = tan_y * (size.x * inv_size.y);
     float2 xy_scale = float2(2.0 * tan_x * inv_size.x, -2.0 * tan_y * inv_size.y);
     float2 xy_bias = float2(tan_x * (inv_size.x - 1.0), tan_y * (1.0 - inv_size.y));
@@ -1056,7 +1079,6 @@ void raise(uint3 at : SV_DispatchThreadID) {
     // four is dithered a little.
     uint2 grid = ready_grid();
     float2 grid_f = float2(grid);
-    float2 cell_to_px = size / grid_f;
     float inv_cz = 1.0 / c.z;
     float2 g = (float2(p) + 0.5) * inv_size * grid_f - 0.5 + (noise - 0.5) * 0.5;
     int2 g0 = int2(floor(g));
@@ -1067,10 +1089,11 @@ void raise(uint3 at : SV_DispatchThreadID) {
     [unroll]
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
-        float z = seen_z_fast(int2((float2(q) + 0.5) * cell_to_px), max_p);
+        uint qidx = q.y * grid.x + q.x;
+        float z = points[POINTS_Z + qidx].x;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
         float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) * inv_cz);
-        uint at0 = (q.y * grid.x + q.x) * 3;
+        uint at0 = qidx * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
@@ -1168,8 +1191,8 @@ const LEAST: usize = 13;
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45) * 16;
-// Includes the readiness element at POINTS_READY in the shaders.
-const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
+// Includes the readiness element at POINTS_READY and cached per-probe linear depths at POINTS_Z.
+const POINT_BYTES: u64 = (160 * 90 * 4 + 1) * 16;
 
 /// `LARP_AMBIENT_AIR_ROOM=1` (off by default; read once, when the passes are made): the air
 /// pass (`clear_air`, after the title's local-light inscattering volume) holds the air near the
