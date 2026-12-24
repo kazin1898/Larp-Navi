@@ -11958,10 +11958,15 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission. When submitting asynchronously on the
-        // graphics queue, coalesce layer upload lists directly into the same
-        // `ExecuteCommandLists` call to avoid extra WDDM submission bubbles.
+        // graphics queue without true async compute, coalesce layer upload
+        // lists directly into the same `ExecuteCommandLists` call to avoid
+        // extra WDDM submission bubbles. When true async compute is active,
+        // flush the batched `pre` upload lists ahead of `lists` and signal
+        // `sends_at` immediately behind them so `COMPUTE` overlaps with the
+        // graphics pass instead of stalling until the end of `lists`.
         let coalesce_layer = late
             && queue == crate::queues::GRAPHICS
+            && !crate::queues::async_compute()
             && crate::perf_flags::opt_coalesce_layer_lists();
         let mut pre = PreGraphics::new(coalesce_layer);
         self.object_send(this_submission, Some(&mut pre));
@@ -17148,6 +17153,7 @@ impl Meter {
             crate::descriptor::fill_line();
             crate::mesh_emu::report(line_frames);
             crate::list::report_merge(line_frames);
+            crate::queues::report(line_frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }

@@ -177,8 +177,15 @@ pub(crate) const WHY_SETUP: usize = 4;
 /// on the graphics queue (a wait on the relay's own fence).
 pub(crate) const WHY_FETCH: usize = 5;
 /// The reasons counted.
-#[cfg(feature = "diagnostics")]
 const WHYS: usize = 6;
+
+/// Lightweight per-frame counters logged when `LARP_CARD_TIMES=1` (always
+/// compiled so release builds can diagnose cross-queue waits and group splits).
+static LIVE_SUBMITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static LIVE_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static LIVE_WAITS: [[std::sync::atomic::AtomicU64; WHYS]; 2] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; WHYS] }; 2];
+static LIVE_UNTOLD_SENDS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// Diagnostics, since the last report, per host queue: the title's
 /// submissions prepared for it, the `ExecuteCommandLists` of their lists,
@@ -251,12 +258,11 @@ fn count(queue: usize, at: usize) {
     COUNTS[queue][at].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// A submission is prepared for host queue `queue` (diagnostics).
+/// A submission is prepared for host queue `queue`.
 pub(crate) fn submitted(queue: usize) {
+    LIVE_SUBMITS[queue].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     count(queue, 0);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = queue;
 }
 
 /// A submission's lists went to host queue `queue`; `beside`: the other
@@ -274,13 +280,11 @@ pub(crate) fn sent(queue: usize, beside: bool) {
     let _ = (queue, beside);
 }
 
-/// Host queue `queue` was told to wait for the other, for `why`
-/// (diagnostics).
+/// Host queue `queue` was told to wait for the other, for `why`.
 pub(crate) fn waited(queue: usize, why: usize) {
+    LIVE_WAITS[queue][why].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = (queue, why);
 }
 
 /// The textures `crate::host`'s `untold` and `bracketed` found for a
@@ -298,12 +302,11 @@ pub(crate) fn untold_textures(queue: usize, found: [u32; 2], waited: bool) {
 }
 
 /// The graphics queue was told to wait for [`WHY_UNTOLD`] by a send of the
-/// layer's of `kind` (a `SEND_` place; diagnostics).
+/// layer's of `kind` (a `SEND_` place).
 pub(crate) fn untold_send(kind: usize) {
+    LIVE_UNTOLD_SENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     UNTOLD_SENDS[kind].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = kind;
 }
 
 /// A settle waited while compute flights were in the air (diagnostics).
@@ -359,13 +362,57 @@ pub(crate) fn write(what: usize) {
     let _ = what;
 }
 
-/// A submission to host queue `queue` was sent in one more group
-/// (diagnostics).
+/// A submission to host queue `queue` was sent in one more group.
 pub(crate) fn marked(queue: usize) {
+    LIVE_GROUPS[queue].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     #[cfg(feature = "diagnostics")]
     WRITES[8 + queue].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = queue;
+}
+
+/// Logs the per-frame cross-queue wait & group-split breakdown when
+/// `LARP_CARD_TIMES=1` is active.
+pub(crate) fn report(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let subs = LIVE_SUBMITS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let grps = LIVE_GROUPS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    let waits = LIVE_WAITS
+        .each_ref()
+        .map(|q| q.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames));
+    let us = LIVE_UNTOLD_SENDS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / frames);
+    if !crate::cardzones::times() || frames <= 0.0 {
+        return;
+    }
+    let gw = &waits[GRAPHICS];
+    let cw = &waits[COMPUTE];
+    tracing::info!(
+        "queues/frame: gfx submits={:.1} (+groups={:.1}), waits={:.1} [title={:.1} shared={:.1} send={:.1} \
+         untold={:.1} setup={:.1}] (untold_sends: rb={:.1} ev={:.1} mip={:.1} obj={:.1} card={:.1} tiles={:.1}); \
+         cmp submits={:.1} (+groups={:.1}), waits={:.1} [title={:.1} shared={:.1} send={:.1} untold={:.1} \
+         setup={:.1} fetch={:.1}]",
+        subs[GRAPHICS],
+        grps[GRAPHICS],
+        gw.iter().sum::<f64>(),
+        gw[WHY_TITLE],
+        gw[WHY_SHARED],
+        gw[WHY_SEND],
+        gw[WHY_UNTOLD],
+        gw[WHY_SETUP],
+        us[SEND_READBACK],
+        us[SEND_EVENT_TEXTURES],
+        us[SEND_MIP_HANDLES],
+        us[SEND_OBJECT_TEXTURES],
+        us[SEND_COPIES],
+        us[SEND_TILES],
+        subs[COMPUTE],
+        grps[COMPUTE],
+        cw.iter().sum::<f64>(),
+        cw[WHY_TITLE],
+        cw[WHY_SHARED],
+        cw[WHY_SEND],
+        cw[WHY_UNTOLD],
+        cw[WHY_SETUP],
+        cw[WHY_FETCH],
+    );
 }
 
 /// A wait for a memory value was met by the write of a flight in the air;

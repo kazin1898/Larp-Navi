@@ -125,14 +125,14 @@ pub(crate) const ARENA_DISPATCH_BYTES: u64 = (ARENA_MAX_DRAWS as u64) * ARENA_DI
 /// arena for rare multi-indirect `indices_only` fast draws (both compacted and
 /// order-preserving single-indirect/direct `indices_only` draws run in `fast_arena`).
 const ARENA_FALLBACK_SMALL_SLOTS: usize = 0;
-const ARENA_FALLBACK_LARGE_SLOTS: usize = 2;
+const ARENA_FALLBACK_LARGE_SLOTS: usize = 1;
 const ARENA_MIN_BANK_BYTES: u64 = 16 << 20;
 const ARENA_TARGET_BANK_BYTES: u64 = 32 << 20;
 const ARENA_AUTO_MAX_BANK_BYTES: u64 = 64 << 20;
 const ARENA_MAX_BANK_BYTES: u64 = 128 << 20;
-const ARENA_MIN_REGULAR_SLOTS: usize = 12;
+const ARENA_MIN_REGULAR_SLOTS: usize = 4;
 const ARENA_MAX_REGULAR_SLOTS: usize = 40;
-const ARENA_MAX_JUMBO_SLOTS: usize = 24;
+const ARENA_MAX_JUMBO_SLOTS: usize = 32;
 
 /// Dedicated small fast-only slot tier inside `fast_ib_pool` for direct draws
 /// (avg ~7.7 groups = 12 KiB; 256 KiB holds up to 170 groups of 128 prims while
@@ -5520,7 +5520,7 @@ mod tests {
         .expect("expected arena pool rebalance on 8 GB 4/4/40");
         assert_eq!(plan.arena_bank_bytes, ARENA_TARGET_BANK_BYTES);
         assert!(plan.regular_slots >= ARENA_MIN_REGULAR_SLOTS);
-        assert_eq!(plan.jumbo_slots, 16, "expected 4x jumbo slot expansion (4 -> 16)");
+        assert_eq!(plan.jumbo_slots, 19, "expected jumbo slot expansion (4 -> 19) within 321 MiB budget");
         assert_eq!(plan.fb_large_slots, ARENA_FALLBACK_LARGE_SLOTS);
         assert!(plan.regular_slots + plan.jumbo_slots + plan.fb_large_slots + plan.fb_small_slots <= RING);
         let used_40 = mesh_pool_bytes(4 << 20, 64 << 10, plan.regular_slots)
