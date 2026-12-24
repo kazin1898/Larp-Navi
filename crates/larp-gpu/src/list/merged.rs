@@ -131,6 +131,7 @@ static HEAVY_LISTS: AtomicU64 = AtomicU64::new(0);
 static CONSEC_HEAVY_PAIRS: AtomicU64 = AtomicU64::new(0);
 static LAZY_CUT_SAVED: AtomicU64 = AtomicU64::new(0);
 static LIGHT_MATERIALIZED: AtomicU64 = AtomicU64::new(0);
+static BEHIND_INLINED: AtomicU64 = AtomicU64::new(0);
 
 #[inline]
 pub(crate) fn note_lazy_cut_saved() {
@@ -140,6 +141,11 @@ pub(crate) fn note_lazy_cut_saved() {
 #[inline]
 pub(crate) fn note_materialized() {
     LIGHT_MATERIALIZED.fetch_add(1, Ordering::Relaxed);
+}
+
+#[inline]
+pub(crate) fn note_behind_inlined() {
+    BEHIND_INLINED.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Logs the per-frame list-merge summary alongside `mesh_emu::report(frames)`.
@@ -157,12 +163,14 @@ pub(crate) fn report(frames: f64) {
     let consec_heavy = CONSEC_HEAVY_PAIRS.swap(0, Ordering::Relaxed) as f64 / frames;
     let lazy_cut_saved = LAZY_CUT_SAVED.swap(0, Ordering::Relaxed) as f64 / frames;
     let materialized = LIGHT_MATERIALIZED.swap(0, Ordering::Relaxed) as f64 / frames;
+    let behind_inlined = BEHIND_INLINED.swap(0, Ordering::Relaxed) as f64 / frames;
     let host_out = heavy + merged_out;
     let saved = (title - host_out).max(0.0);
     tracing::info!(
         "list_merge/frame: title={title:.1} -> host={host_out:.1} (saved={saved:.1}: light={light:.1} -> \
          merged={merged_out:.1}, absorbed={absorbed:.1}, empty_dropped={empty_dropped:.1}, \
-         writes_folded={writes_folded:.1}, lazy_cut_saved={lazy_cut_saved:.1}; heavy={heavy:.1}, \
+         writes_folded={writes_folded:.1}, lazy_cut_saved={lazy_cut_saved:.1}, \
+         behind_inlined={behind_inlined:.1}; heavy={heavy:.1}, \
          consec_heavy_pairs={consec_heavy:.1}, materialized={materialized:.1})"
     );
 }
@@ -220,19 +228,23 @@ impl LightLike for LightBuf {
 ///   single-use, non-released closed host item (preserving `ends_at_write`).
 /// - Merges every remaining contiguous run of light items into a single host
 ///   list, splitting immediately after any light item with `ends_at_write`.
-/// - Guarantees `finish_host` is called on every emitted host item before returning.
+/// - Guarantees `finish_host` is called on every emitted host item before
+///   returning, except at most the final single-use non-`ends_at_write` host
+///   item in `out_order` when `keep_last_open` is `true` (so `Host::submit`
+///   can inline `copyback::behind` onto it before closing).
 /// - Preserves exact execution order including duplicate `order` indices.
 #[allow(clippy::too_many_arguments)]
 fn coalesce_generic<H, L: LightLike>(
     items: Vec<Item<H, L>>,
     order: Vec<usize>,
+    keep_last_open: bool,
     host_is_foldable: impl Fn(&H) -> bool,
     host_is_appendable: impl Fn(&H) -> bool,
     host_ends_at_write: impl Fn(&H) -> bool,
     fold_writes: impl FnMut(&H, &L),
     append_light: impl FnMut(&H, &L),
     finish_host: impl FnMut(&H),
-    merge_lights: impl FnMut(&[&L]) -> Option<H>,
+    merge_lights: impl FnMut(&[&L], bool) -> Option<H>,
 ) -> (Vec<H>, Vec<usize>, CoalesceCounts) {
     let mut fold_writes = fold_writes;
     let mut append_light = append_light;
@@ -269,12 +281,13 @@ fn coalesce_generic<H, L: LightLike>(
                          out_hosts: &mut Vec<H>,
                          out_order: &mut Vec<usize>,
                          counts: &mut CoalesceCounts,
-                         merge_lights: &mut dyn FnMut(&[&L]) -> Option<H>,
+                         merge_lights: &mut dyn FnMut(&[&L], bool) -> Option<H>,
                          prev_foldable_host: &mut Option<(usize, usize)>,
                          prev_open_host: &mut Option<(usize, usize)>,
-                         last_heavy_open: &mut bool| {
+                         last_heavy_open: &mut bool,
+                         leave_open: bool| -> Option<usize> {
         if pending.is_empty() {
-            return;
+            return None;
         }
         let batch: Vec<&L> = pending
             .iter()
@@ -285,9 +298,11 @@ fn coalesce_generic<H, L: LightLike>(
             .collect();
         pending.clear();
         if batch.is_empty() {
-            return;
+            return None;
         }
-        if let Some(merged) = merge_lights(&batch) {
+        let can_leave_open =
+            leave_open && !batch.iter().any(|b| b.ends_at_write_light());
+        if let Some(merged) = merge_lights(&batch, can_leave_open) {
             let out_idx = out_hosts.len();
             out_hosts.push(merged);
             out_order.push(out_idx);
@@ -295,7 +310,9 @@ fn coalesce_generic<H, L: LightLike>(
             *prev_foldable_host = None;
             *prev_open_host = None;
             *last_heavy_open = false;
+            return can_leave_open.then_some(out_idx);
         }
+        None
     };
 
     for orig_idx in order {
@@ -369,6 +386,7 @@ fn coalesce_generic<H, L: LightLike>(
                     &mut prev_foldable_host,
                     &mut prev_open_host,
                     &mut last_heavy_open,
+                    false,
                 );
             }
             continue;
@@ -388,6 +406,7 @@ fn coalesce_generic<H, L: LightLike>(
             &mut prev_foldable_host,
             &mut prev_open_host,
             &mut last_heavy_open,
+            false,
         );
 
         let out_idx = if let Some(existing) = host_remap[orig_idx] {
@@ -417,22 +436,40 @@ fn coalesce_generic<H, L: LightLike>(
         last_heavy_open = !host_ends_at_write(&out_hosts[out_idx]);
     }
 
-    if let Some((_, prev_out)) = prev_open_host.take() {
-        finish_host(&out_hosts[prev_out]);
-    }
-    flush_pending(
-        &mut pending_light,
-        &slots,
-        &mut out_hosts,
-        &mut out_order,
-        &mut counts,
-        &mut merge_lights,
-        &mut prev_foldable_host,
-        &mut prev_open_host,
-        &mut last_heavy_open,
-    );
-    for host in &out_hosts {
-        finish_host(host);
+    let kept_open_idx = if !pending_light.is_empty() {
+        if let Some((_, prev_out)) = prev_open_host.take() {
+            finish_host(&out_hosts[prev_out]);
+        }
+        flush_pending(
+            &mut pending_light,
+            &slots,
+            &mut out_hosts,
+            &mut out_order,
+            &mut counts,
+            &mut merge_lights,
+            &mut prev_foldable_host,
+            &mut prev_open_host,
+            &mut last_heavy_open,
+            keep_last_open,
+        )
+    } else if keep_last_open
+        && let Some((prev_orig, prev_out)) = prev_open_host.take()
+        && use_counts[prev_orig] == 1
+        && out_order.last() == Some(&prev_out)
+        && host_is_appendable(&out_hosts[prev_out])
+    {
+        Some(prev_out)
+    } else {
+        if let Some((_, prev_out)) = prev_open_host.take() {
+            finish_host(&out_hosts[prev_out]);
+        }
+        None
+    };
+
+    for (idx, host) in out_hosts.iter().enumerate() {
+        if Some(idx) != kept_open_idx {
+            finish_host(host);
+        }
     }
 
     (out_hosts, out_order, counts)
@@ -539,9 +576,12 @@ pub(crate) fn coalesce_queued(
         .collect();
 
     let compute = host_queue == crate::queues::COMPUTE;
+    let keep_last_open =
+        !compute && crate::perf_flags::opt_merge_lists() && crate::host::host().is_some();
     let (out_lists, out_order, counts) = coalesce_generic(
         items,
         order,
+        keep_last_open,
         |d| !d.host().released(),
         |d| !d.host().is_closed() && !d.host().released() && !d.host().ends_at_write(),
         |d| d.host().ends_at_write(),
@@ -579,7 +619,7 @@ pub(crate) fn coalesce_queued(
                 d.host().close();
             }
         },
-        |batch| {
+        |batch, leave_open| {
             let host = super::fresh_list(compute)?;
             crate::cardzones::own(&host, crate::cardzones::START);
             let mut any_syncs = false;
@@ -599,7 +639,9 @@ pub(crate) fn coalesce_queued(
             if ends_at_write {
                 host.end_at_write();
             }
-            host.close();
+            if !leave_open || ends_at_write {
+                host.close();
+            }
             Some(Detached::from_host(host))
         },
     );
@@ -705,13 +747,15 @@ mod tests {
         }
     }
 
-    fn run_coalesce(
+    fn run_coalesce_opt(
         items: Vec<Item<MockHost, MockLight>>,
         order: Vec<usize>,
+        keep_last_open: bool,
     ) -> (Vec<MockHost>, Vec<usize>, CoalesceCounts) {
         coalesce_generic(
             items,
             order,
+            keep_last_open,
             |h| !h.released,
             |h| !*h.closed.borrow() && !h.released && !*h.ends_at_write.borrow(),
             |h| *h.ends_at_write.borrow(),
@@ -731,7 +775,7 @@ mod tests {
             |h| {
                 *h.closed.borrow_mut() = true;
             },
-            |batch| {
+            |batch, leave_open| {
                 let mut ops = Vec::new();
                 let mut eaw = false;
                 for b in batch {
@@ -741,11 +785,55 @@ mod tests {
                 Some(MockHost {
                     ops: RefCell::new(ops),
                     ends_at_write: RefCell::new(eaw),
-                    closed: RefCell::new(true),
+                    closed: RefCell::new(!leave_open || eaw),
                     released: false,
                 })
             },
         )
+    }
+
+    fn run_coalesce(
+        items: Vec<Item<MockHost, MockLight>>,
+        order: Vec<usize>,
+    ) -> (Vec<MockHost>, Vec<usize>, CoalesceCounts) {
+        run_coalesce_opt(items, order, false)
+    }
+
+    #[test]
+    fn keep_last_open_leaves_only_final_single_use_non_eaw_host_open() {
+        // Case 1: ends with open heavy + trailing light (no ends_at_write).
+        let items = vec![
+            Item::Host(MockHost::open("heavy1")),
+            Item::Host(MockHost::open("heavy2")),
+            Item::Light(MockLight::ops(&["b1"], false)),
+        ];
+        let (hosts, order, _) = run_coalesce_opt(items, vec![0, 1, 2], true);
+        assert_eq!(order, vec![0, 1]);
+        assert!(*hosts[0].closed.borrow(), "earlier heavy must be closed");
+        assert!(!*hosts[1].closed.borrow(), "final open heavy stays open for copyback::behind");
+
+        // Case 2: ends with ends_at_write light -> final host MUST be closed.
+        let items = vec![
+            Item::Host(MockHost::open("heavy1")),
+            Item::Light(MockLight::ops(&["w1"], true)),
+        ];
+        let (hosts, _, _) = run_coalesce_opt(items, vec![0, 1], true);
+        assert!(*hosts[0].closed.borrow(), "ends_at_write host must be closed");
+
+        // Case 3: duplicate final host -> MUST be closed.
+        let items = vec![Item::Host(MockHost::open("dup"))];
+        let (hosts, _, _) = run_coalesce_opt(items, vec![0, 0], true);
+        assert!(*hosts[0].closed.borrow(), "duplicate host must be closed");
+
+        // Case 4: ends with merged light (no ends_at_write) -> stays open.
+        let items = vec![
+            Item::Host(MockHost::new("closed_h", false)),
+            Item::Light(MockLight::ops(&["b2"], false)),
+        ];
+        let (hosts, order, _) = run_coalesce_opt(items, vec![0, 1], true);
+        assert_eq!(order, vec![0, 1]);
+        assert!(*hosts[0].closed.borrow());
+        assert!(!*hosts[1].closed.borrow(), "final merged light stays open for copyback::behind");
     }
 
     #[test]

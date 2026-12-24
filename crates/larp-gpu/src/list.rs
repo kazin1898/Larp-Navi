@@ -94,7 +94,9 @@ struct Allocator {
 }
 
 mod merged;
-pub(crate) use merged::{Queued, coalesce_queued, report as report_merge};
+pub(crate) use merged::{
+    Queued, coalesce_queued, note_behind_inlined, report as report_merge,
+};
 
 /// The layout the title's inlined code reads.
 #[repr(C)]

@@ -12070,6 +12070,7 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut last_pushed_to_lists = false;
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -12116,6 +12117,9 @@ impl Host {
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
             if list.released() {
+                if !list.is_closed() {
+                    list.close();
+                }
                 crate::allocators::skipped();
             } else if crate::perf_flags::opt_skip_untouched_lists()
                 && !crate::pix::capturing()
@@ -12128,6 +12132,9 @@ impl Host {
                 // lists such as present(), rt, capture, or passrec, which record
                 // directly onto the host list without touching `deferred`). Kept
                 // in `runs` for normal allocator reset.
+                if !list.is_closed() {
+                    list.close();
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
@@ -12137,6 +12144,9 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(list.list.cast().ok());
+                if i + 1 == runs.len() {
+                    last_pushed_to_lists = true;
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -12153,8 +12163,23 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            let inline_behind = last_pushed_to_lists
+                && runs.last().is_some_and(|last| {
+                    !last.is_closed()
+                        && !last.ends_at_write()
+                        && runs.iter().filter(|r| std::ptr::eq(**r, *last)).count() == 1
+                });
+            if let Some(behind) =
+                crate::copyback::behind(self, runs, this_submission, &mut noted.moves, inline_behind)
+            {
                 lists.push(Some(behind));
+            }
+        }
+        // Close any deferred-close host list that stayed open for `copyback::behind`
+        // before `ExecuteCommandLists` is reached.
+        for list in runs.iter() {
+            if !list.is_closed() {
+                list.close();
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
