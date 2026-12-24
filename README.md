@@ -12,9 +12,24 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 
 ---
 
-## Versão atual: v17.1
+## Versão atual: v17.2
 
-[**Baixar Larp-Navi-v17.1-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.1/Larp-Navi-v17.1-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.1) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+[**Baixar Larp-Navi-v17.2-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.2/Larp-Navi-v17.2-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.2) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+
+### v17.2 — Arena Linear FastMesh, Deferred Close + Absorção de Listas, Safe FMad & Ambient 3× Mais Rápido
+
+- **Arena Linear Double-Buffered FastMesh + Rebalanceamento Arena-Aware (`LARP_MESH_ARENA=1`):**
+  - Alocador linear atômico double-buffered na GPU (`fast_arena[2]`, `2 × 32 MiB`, até **512 draws por batch**) para todos os draws FastMesh `indices_only` (compactados e blended em ordem, diretos e indiretos), ajustável via `LARP_MESH_ARENA_MB`.
+  - Planejador `arena_pool_plan` neutro em VRAM: libera a folga do `fast_arena` e do buffer `compact` dos slots regulares para expandir **`jumbo_slots` de `4 → 16` (4×)** e **`regular_slots` de `8 → 13`** dentro do mesmo orçamento (`~321 MiB`), derrubando flushes de `mesh_emu` de ~114–143 para **`~51–64`/frame** (**−55% a −64%**), `ring_full` em **−80%** (`reg = 0`) e elevando `avg_batch` para **`101–145` draws/flush**.
+- **Coalescência de Command Lists + Deferred Close (`LARP_MERGE_LISTS=1`):**
+  - `cut` / `end_at_write` preguiçosos e gravação deferida de listas leves (`LightBuf`: barreiras, clears, cópias de textura, resolves, bottom-of-pipe writes) com coalescência no envio.
+  - **Deferred Close** nas listas gráficas `heavy`: executa a finalização da thread de gravação (`flush_mesh_emu`, `query::close`, `at_close.run`) no `Close()` do título e mantém o command list aberto até `ExecuteCommandLists` para absorver **~64–78 listas `light`/frame** direto no fim da lista `heavy` (respeitando limites `ends_at_write` e `Repeat::syncs`), reduzindo o total de command lists gráficas de **~214 → ~89–97/frame (−56%)** e cortando pela metade `list start` e `lists of one submission`.
+- **Compilador de Shaders, Root Flags & Ambient GI (zero perda visual):**
+  - **Safe Non-Strict `FMad` (`LARP_SAFE_FMAD=1`) + dobras float IEEE/NaN-safe:** habilita contração segura de `FMad` (incluindo `Sub(Mul, b)` / `Sub(a, Mul)`) e simplificações exatas na RDNA 1 sem `nnan`/`ninf`, preservando `SV_Position`/`SV_Depth*` e transcendentais — reduzindo o tempo dos principais compute shaders em **6%–20%** sem fireflies.
+  - **Port do upstream PR `#5497` (`DATA_STATIC_WHILE_SET_AT_EXECUTE`):** marca descritores root somente-leitura (`SLOT_STRIDES`, `SLOT_SHIFTS` e SRVs da Fase 3 do `mesh_emu`) para melhor caching no driver D3D12.
+  - **`ambient::gather` & `ambient::raise` ~3× mais rápidos (`0,79 ms → 0,25 ms`):** fatoração algébrica + `[unroll(4)]` no loop quente de `gather` (33M iterações/frame) e cache de depth por probe (`POINTS_Z`), eliminando 4 leituras espalhadas de depth por pixel em `raise` e `reflect_light` com saída bit-idêntica.
+
+## Histórico
 
 ### v17.1 — Compactação FastMesh In-Shader, `pieces_copy_queue`, Sliders F10 ao Vivo e Fixes de XeSS-FG / MVFG
 
@@ -33,8 +48,6 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
   - Padrão seguro na primeira execução (`Series S Nativo` + `1080p` + `AMD FSR 3.1 Qualidade` + `Frame Generation Desligado`).
   - `Larp-Navi.exe` abre o Seletor na primeira execução se ainda não configurado e, depois disso, respeita a última escolha salva.
   - Rótulos mais claros e dicas contextuais para `1440p` e Frame Generation.
-
-## Histórico
 
 ### v17.0 — Novo Launcher WPF bilingue + Atualizador GitHub + Otimizações RDNA 1 & PengVIn
 
@@ -205,7 +218,7 @@ Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` i
 
 Requisitos: Windows 10/11 x64, CPU x86-64-v3, GPU AMD RDNA 1, Visual C++ Redistributable 2015–2022 x64 e uma cópia legal do jogo.
 
-1. Baixe o ZIP da [**v17.1**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.1) (ou clique em **`↻ Atualizar`** se já estiver na v17.0). Compare `Get-FileHash .\Larp-Navi-v17.1-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
+1. Baixe o ZIP da [**v17.2**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.2) (ou clique em **`↻ Atualizar`** se já estiver na v17.0/v17.1). Compare `Get-FileHash .\Larp-Navi-v17.2-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
 2. Abra **Larp-Navi Seletor.exe** e indique a pasta com `game_scarlett_master.exe`. Escolha o perfil, resolução, upscaler e Frame Gen e pressione **JOGAR**. Depois de configurado, **Larp-Navi.exe** inicia em um clique respeitando sua última escolha salva.
 3. Nas próximas versões, você pode atualizar direto pelo botão **`↻ Atualizar`** no topo do `Larp-Navi Seletor.exe` (preserva `saves`, `game-dir.txt`, `user.ps1` e `cache\`).
 
