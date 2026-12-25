@@ -530,9 +530,15 @@ impl Hosted {
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
-    /// not made yet. `None`: the description is no texture's.
+    /// not made yet. Rests in `SHADER_READ | COPY_SOURCE` (just like
+    /// [`Hosted::for_loaded`]) so `Op::Copy` during mip-level upgrades can
+    /// read an already-live mip texture on `GRAPHICS` concurrently with
+    /// `COMPUTE` shader reads, with no barrier and no cross-queue stall.
+    /// `None`: the description is no texture's.
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        Some(Arc::new(hosted))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as

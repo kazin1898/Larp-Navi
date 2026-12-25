@@ -9482,10 +9482,10 @@ impl Host {
     }
 
     fn mips_send_needs_sync(
-        ready: impl IntoIterator<Item = bool>,
-        copy_sources_ready: impl IntoIterator<Item = bool>,
+        written_ready: impl IntoIterator<Item = bool>,
+        copy_sources_need_transition: impl IntoIterator<Item = bool>,
     ) -> bool {
-        ready.into_iter().any(|r| r) || copy_sources_ready.into_iter().any(|r| r)
+        written_ready.into_iter().any(|r| r) || copy_sources_need_transition.into_iter().any(|r| r)
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -9635,10 +9635,20 @@ impl Host {
             Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
-            if seen[i].state != state {
-                barriers.push(transition(&seen[i].texture, seen[i].state, state));
-                seen[i].state = state;
+            if seen[i].state == state {
+                return;
             }
+            // A texture already resting in a combined read-only state that includes
+            // `COPY_SOURCE` (e.g. `SHADER_READ | COPY_SOURCE`) can be read by
+            // `CopyTextureRegion` with no transition barrier and concurrently with
+            // `COMPUTE` shader reads.
+            if state == D3D12_RESOURCE_STATE_COPY_SOURCE
+                && (seen[i].state.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) != 0
+            {
+                return;
+            }
+            barriers.push(transition(&seen[i].texture, seen[i].state, state));
+            seen[i].state = state;
         }
         let mut seen: Vec<Seen> = Vec::new();
         let mut indices = FastMap::default();
@@ -9678,12 +9688,19 @@ impl Host {
             }
         }
         if !seen.is_empty() {
-            // Only stall GRAPHICS behind COMPUTE if any destination is already
-            // `ready()` or an `Op::Copy` reads an existing (`ready()`) texture.
+            // Only stall GRAPHICS behind COMPUTE if a *written* destination is
+            // already `ready()` (could be read by in-flight COMPUTE) or an
+            // `Op::Copy` source is `ready()` and lacks `COPY_SOURCE` in its
+            // resting state (so it would need a transition barrier).
             let need_sync = Self::mips_send_needs_sync(
-                seen.iter().map(|s| s.hosted.ready()),
                 ops.iter().filter_map(|op| match op {
-                    Op::Copy { from, .. } => Some(from.ready()),
+                    Op::Upload { into, .. } | Op::Copy { into, .. } => Some(into.ready()),
+                    Op::Shows { .. } => None,
+                }),
+                ops.iter().filter_map(|op| match op {
+                    Op::Copy { from, .. } => {
+                        Some(from.ready() && (from.rest().0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) == 0)
+                    }
                     _ => None,
                 }),
             );
