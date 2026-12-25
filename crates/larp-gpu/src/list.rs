@@ -1507,6 +1507,7 @@ extern "system" fn close(this: This) -> HRESULT {
     if list.closed {
         return S_OK;
     }
+    list.state.get_mut().flush_counts();
     if let Some(host) = list.host.as_ref()
         && !host.is_closed()
     {
@@ -1840,7 +1841,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         || crate::heapfeed::holds(src, len)
         || crate::pieces::holds(dst, len)
         || crate::pieces::holds(src, len);
-    if len == 0 || !(owned_side || crate::bufobj::in_one(src as usize, n)) {
+    if !copy_may_record(len, owned_side, || crate::bufobj::in_one(src as usize, n)) {
         // Partly over a taken buffer (`crate::wcheap`): made in title
         // memory, whose bytes there are not the GPU's (counted).
         if len > 0 && (crate::regions::touches_taken(dst as usize, n) || crate::regions::touches_taken(src as usize, n)) {
@@ -1848,6 +1849,8 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         }
         return false;
     }
+    // On the card from here: behind the emulated mesh draws held back.
+    list.flush_mesh_emu();
     let (Some(from), Some(to), Some(host)) =
         (crate::shadow::find(src, len), crate::shadow::find(dst, len), crate::host::host())
     else {
@@ -1931,6 +1934,46 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     true
 }
 
+/// Whether a title copy of `len` bytes may be recorded on the card
+/// ([`copy_owned`]) and not only deferred to the submission: a side is
+/// memory whose bytes are on the card (`owned_side`), or the source lies in
+/// a buffer object (`from_object`, asked last). Emulated mesh draws held
+/// back then go on the list ahead of it; a copy made at submission records
+/// nothing, and their batch stays open over it.
+fn copy_may_record(len: u64, owned_side: bool, from_object: impl FnOnce() -> bool) -> bool {
+    len != 0 && (owned_side || from_object())
+}
+
+#[cfg(test)]
+#[test]
+fn only_copies_on_the_card_close_a_mesh_batch() {
+    assert!(copy_may_record(16, true, || unreachable!("asked last")));
+    assert!(copy_may_record(16, false, || true));
+    assert!(!copy_may_record(16, false, || false));
+    assert!(!copy_may_record(0, true, || true));
+    assert!(!copy_may_record(0, false, || true));
+}
+
+/// The host list behind a title list for a command that may record nothing
+/// on it (a copy made at submission, barriers of which none is left): a
+/// batch of emulated mesh draws is left open, and what does record flushes
+/// it first ([`copy_owned`], [`crate::barriers::title_groups`]). What the
+/// batch's indirect draws read is waited for at its flush all the same.
+fn host_list_deferring<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list_raw(this)?;
+    list.mesh_emu_mark_title_args_dirty();
+    Some(list)
+}
+
+/// [`crate::rt::size_copied`], behind the emulated mesh draws held back.
+fn size_copied(list: &crate::host::HostList, to: usize, from: usize, len: u64) -> bool {
+    let answered = crate::rt::size_copied(list, to, from, len);
+    if answered {
+        list.flush_mesh_emu();
+    }
+    answered
+}
+
 /// Buffer to buffer: both are host memory, copied at submission (on the
 /// card where a side is memory the GPU owns, [`copy_owned`]).
 extern "system" fn copy_buffer_region(
@@ -1942,10 +1985,10 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("list: copy buffer region");
-    if let Some(list) = host_list(this)
+    if let Some(list) = host_list_deferring(this)
         && let Some(to) = buffer_range(dst, dst_offset, len)
         && let Some(from) = buffer_range(src, src_offset, len)
-        && !crate::rt::size_copied(list, to as usize, from as usize, len)
+        && !size_copied(list, to as usize, from as usize, len)
         && !copy_owned(list, to as u64, from as u64, len)
     {
         list.defer_copy(to, from, len as usize, crate::host::StepFrom::CopyRegion);
@@ -2755,7 +2798,7 @@ extern "system" fn clear_dsv(
 /// are title memory, copied at submission like buffer copies (if mapped).
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
     let _zone = larp_tracy::zone_fine!("list: copy memory");
-    if let Some(list) = host_list(this)
+    if let Some(list) = host_list_deferring(this)
         && dst != 0
         && src != 0
         && !copy_owned(list, dst, src, len)
@@ -3600,7 +3643,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         buf.push(merged::LightOp::BarrierGroups(saved));
         return;
     }
-    if let Some(list) = host_list(this) {
+    if let Some(list) = host_list_deferring(this) {
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {

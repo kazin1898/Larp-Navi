@@ -2388,6 +2388,26 @@ fn record_focus_masks(list: &HostList, read: &Read, indices: &[usize], zero: &ID
     }
 }
 
+/// Whether a title call read as so many global and texture barriers, twins
+/// to give or be given their depth textures, and textures to clear
+/// ([`Read`]) records commands: a batch of emulated mesh draws held back
+/// then goes on the list ahead of them. A call of which nothing is left
+/// orders nothing, and the batch stays open over it.
+fn records_commands(kept: usize, textures: usize, twins: usize, zeroed: usize) -> bool {
+    kept + textures + twins + zeroed != 0
+}
+
+#[cfg(test)]
+#[test]
+fn only_barrier_calls_that_record_close_a_mesh_batch() {
+    assert!(!records_commands(0, 0, 0, 0));
+    assert!(records_commands(1, 0, 0, 0));
+    assert!(records_commands(0, 1, 0, 0));
+    assert!(records_commands(0, 0, 1, 0));
+    assert!(records_commands(0, 0, 0, 1));
+    assert!(records_commands(2, 3, 1, 1));
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -2409,6 +2429,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.widen();
         read.host_access();
         read.coalesce_globals();
+        if records_commands(read.kept.len(), read.textures.len(), read.twins.len(), read.zeroed.len()) {
+            list.flush_mesh_emu();
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {

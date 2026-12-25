@@ -18,8 +18,9 @@ static CAPTURE: OnceLock<Option<Mutex<Capture>>> = OnceLock::new();
 static FAST: AtomicU64 = AtomicU64::new(0);
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn fast_draw() {
-    FAST.fetch_add(1, Relaxed);
+/// `n` fast mesh draws were recorded (`crate::draw::DrawCounts`).
+pub(crate) fn fast_draws(n: u64) {
+    FAST.fetch_add(n, Relaxed);
 }
 
 pub(crate) fn dropped_draw() {

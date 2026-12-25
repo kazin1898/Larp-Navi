@@ -424,9 +424,117 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// What the commands of one title list count, kept with its state and added
+/// to the totals of all lists at its close or reset ([`DrawCounts::flush`]):
+/// the title records on several threads at once, and a count added to a
+/// total at every draw moves its cache line from core to core.
+#[derive(Default)]
+struct DrawCounts {
+    /// [`DRAWN`], [`DISPATCHED`], and the fast mesh draws (`crate::benchmark`).
+    drawn: u64,
+    dispatched: u64,
+    fast: u64,
+    /// The `STAT_` totals of `crate::mesh_emu` of these names.
+    direct_batch: u64,
+    direct_imm: u64,
+    indirect_batch: u64,
+    indirect_imm: u64,
+    shadow_skip: u64,
+    direct_groups: u64,
+    direct_verts: u64,
+    fast_direct: u64,
+    fast_indirect: u64,
+    fast_compacted: u64,
+    fast_arena: u64,
+    fast_ind_no_pipe: u64,
+    fast_ind_cap_skip: u64,
+}
+
+impl DrawCounts {
+    /// Adds what is counted to the totals and starts again from none.
+    fn flush(&mut self) {
+        use crate::mesh_emu as m;
+        let fast = std::mem::take(&mut self.fast);
+        if fast != 0 {
+            crate::benchmark::fast_draws(fast);
+        }
+        for (mine, total) in [
+            (&mut self.drawn, &DRAWN),
+            (&mut self.dispatched, &DISPATCHED),
+            (&mut self.direct_batch, &m::STAT_DIRECT_BATCH),
+            (&mut self.direct_imm, &m::STAT_DIRECT_IMM),
+            (&mut self.indirect_batch, &m::STAT_INDIRECT_BATCH),
+            (&mut self.indirect_imm, &m::STAT_INDIRECT_IMM),
+            (&mut self.shadow_skip, &m::STAT_SHADOW_SKIP),
+            (&mut self.direct_groups, &m::STAT_DIRECT_GROUPS),
+            (&mut self.direct_verts, &m::STAT_DIRECT_VERTS),
+            (&mut self.fast_direct, &m::STAT_FAST_DIRECT),
+            (&mut self.fast_indirect, &m::STAT_FAST_INDIRECT),
+            (&mut self.fast_compacted, &m::STAT_FAST_COMPACTED),
+            (&mut self.fast_arena, &m::STAT_FAST_ARENA),
+            (&mut self.fast_ind_no_pipe, &m::STAT_FAST_IND_NO_PIPE),
+            (&mut self.fast_ind_cap_skip, &m::STAT_FAST_IND_CAP_SKIP),
+        ] {
+            let n = std::mem::take(mine);
+            if n != 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// A state let go without a close or reset still counts.
+impl Drop for DrawCounts {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+/// The parts a direct mesh dispatch of `total` groups is drawn in, at most
+/// `cap` (not 0) groups each: the first group, the groups, and whether it is
+/// the last part.
+fn mesh_parts(total: u32, cap: u32) -> impl Iterator<Item = (u32, u32, bool)> {
+    (0..total).step_by(cap.max(1) as usize).map(move |base| {
+        let left = total - base;
+        (base, left.min(cap), left <= cap)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn mesh_parts_cover_the_groups_and_end_once() {
+    let parts = |total, cap| mesh_parts(total, cap).collect::<Vec<_>>();
+    assert_eq!(parts(0, 8), []);
+    assert_eq!(parts(1, 8), [(0, 1, true)]);
+    assert_eq!(parts(8, 8), [(0, 8, true)]);
+    assert_eq!(parts(9, 8), [(0, 8, false), (8, 1, true)]);
+    assert_eq!(parts(24, 8), [(0, 8, false), (8, 8, false), (16, 8, true)]);
+    assert_eq!(parts(u32::MAX, u32::MAX), [(0, u32::MAX, true)]);
+}
+
+#[cfg(test)]
+#[test]
+fn a_lists_counts_reach_the_totals_once() {
+    // (A total no other test adds to: they run at the same time.)
+    let total = || crate::mesh_emu::STAT_FAST_IND_CAP_SKIP.load(Ordering::Relaxed);
+    let before = total();
+    let mut state = State::default();
+    state.counts.fast_ind_cap_skip += 3;
+    assert_eq!(total(), before, "kept with the list");
+    state.flush_counts();
+    assert_eq!(total(), before + 3);
+    state.flush_counts();
+    assert_eq!(total(), before + 3, "added once");
+    state.counts.fast_ind_cap_skip += 2;
+    drop(state);
+    assert_eq!(total(), before + 5, "a state let go still counts");
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
+    /// What its commands count ([`DrawCounts`]).
+    counts: DrawCounts,
     hud_radar_group: u8,
     pipeline: usize,
     /// View heap, sampler heap.
@@ -699,6 +807,14 @@ impl Memo {
     /// found and kept.
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.find_ref(address, len, asker).cloned()
+    }
+
+    /// [`Memo::find`], lent and not counted as held: the recording threads
+    /// bind the same few copies at every draw, and each count of a holder
+    /// moves the copy's cache line from core to core.
+    #[track_caller]
+    fn find_ref(&mut self, address: u64, len: u64, asker: Asker) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -723,7 +839,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(fed);
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -758,24 +874,22 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
-        }
-        #[cfg(feature = "diagnostics")]
-        drawstat::add(
-            match asker {
-                Asker::RootSrv => drawstat::FIND_ROOT_SRV,
-                asker => drawstat::FINDS + asker as usize,
-            },
-            1,
-        );
-        let found = crate::shadow::find(address, len);
-        if let Some(shadow) = &found {
+        } else {
+            #[cfg(feature = "diagnostics")]
+            drawstat::add(
+                match asker {
+                    Asker::RootSrv => drawstat::FIND_ROOT_SRV,
+                    asker => drawstat::FINDS + asker as usize,
+                },
+                1,
+            );
+            let found = crate::shadow::find(address, len)?;
             if self.slots[i].is_none() {
                 self.filled += 1;
             }
-            self.slots[i] = Some((address, len, shadow.clone()));
+            self.slots[i] = Some((address, len, found));
         }
-        found
+        self.slots[i].as_ref().map(|(_, _, shadow)| shadow)
     }
 }
 
@@ -1646,6 +1760,7 @@ fn table_constants(
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
+            #[cfg(feature = "diagnostics")]
             crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
@@ -1749,7 +1864,7 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
+/// Draws recorded on the host GPU by the lists closed so far ([`DrawCounts`]).
 static DRAWN: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
@@ -2467,7 +2582,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
-    let shadow = memo.find(address, 1, Asker::RootCbv)?;
+    let shadow = memo.find_ref(address, 1, Asker::RootCbv)?;
     let len = shadow.left(address).min(1 << 16);
     let gpu = shadow.gpu(address);
     // Who asks: with the engine's size, it is what the reader may read.
@@ -2480,7 +2595,7 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+        if let Some(gpu) = list.card_constants(shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
         }
@@ -2497,11 +2612,11 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
 /// of `blocks` the list handed out (on 16 bytes in title memory and in the
 /// list's upload memory alike).
 /// shortcut: found again here, not taken from the list's slot.
-fn view_bias(
+fn view_bias<S: std::borrow::Borrow<std::sync::Arc<crate::shadow::Shadow>>>(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    find: impl FnOnce(u64) -> Option<S>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -2510,6 +2625,7 @@ fn view_bias(
         return (address & 15) as u32;
     }
     find(address).map_or(0, |s| {
+        let s = s.borrow();
         // SAFETY: a live buffer.
         let base = unsafe { s.buffer.GetGPUVirtualAddress() };
         ((s.gpu(address) - base) & 15) as u32
@@ -2946,6 +3062,7 @@ impl State {
             targets_key,
             depth_state,
             targets_noted,
+            counts,
             topology,
             topology_set,
             host_topology,
@@ -3009,6 +3126,7 @@ impl State {
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
+        counts.flush();
         *hud_radar_group = 0;
         *pipeline = 0;
         *heaps = [0; 2];
@@ -3106,25 +3224,24 @@ impl State {
     }
 
     /// For a root view at `address` inside a block the list handed out:
-    /// the buffer of `list`'s upload memory that holds the block's bytes,
-    /// the offset of `address` there, its host GPU address and the bytes
-    /// of the block from there on. The bytes are filled when the list is
-    /// submitted, once per block and host list.
-    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(ID3D12Resource, u64, u64, u64)> {
+    /// the offset of `address` in the buffer of `list`'s upload memory that
+    /// holds the block's bytes, and its host GPU address there. The bytes
+    /// are filled when the list is submitted, once per block and host list.
+    fn upload_view(&mut self, list: &HostList, address: u64) -> Option<(u64, u64)> {
         let block = self.upload_blocks.iter_mut().find(|b| b.start <= address && address - b.start < b.len)?;
         if block.copy.is_none() {
             let (buffer, offset, gpu, to) = list.scratch_view(block.len)?;
             list.defer_fill(to, block.start as *const u8, block.len as usize, crate::host::StepFrom::FillUpload);
             block.copy = Some((buffer.to_owned(), offset, gpu));
         }
-        let (buffer, offset, gpu) = block.copy.as_ref()?;
+        let (_, offset, gpu) = block.copy.as_ref()?;
         let into = address - block.start;
         #[cfg(feature = "diagnostics")]
         {
             UPLOAD_VIEWS[0].fetch_add(1, Ordering::Relaxed);
             UPLOAD_VIEWS[1].fetch_add(block.len - into, Ordering::Relaxed);
         }
-        Some((buffer.clone(), offset + into, gpu + into, block.len - into))
+        Some((offset + into, gpu + into))
     }
 
     /// The title's topology; console-only ones become host lists (see
@@ -4506,7 +4623,7 @@ impl State {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute_title { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
+                            self.memo.find_ref(a, 1, Asker::ViewBias)
                         });
                         continue;
                     }
@@ -4632,7 +4749,7 @@ impl State {
                     // out: the block's bytes (on 256 bytes of it only).
                     let block = self
                         .upload_view(list, address)
-                        .map(|(_, _, gpu, _)| gpu)
+                        .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
                     let gpu = if p.mesh_emu.is_some() { gpu.or_else(crate::shadow::zeros) } else { gpu };
@@ -4815,19 +4932,19 @@ impl State {
             return None;
         }
         let (gpu, offset) = if self.in_upload_block(address) {
-            let Some((_, offset, gpu, _)) = self.upload_view(list, address) else {
+            let Some((offset, gpu)) = self.upload_view(list, address) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
             };
             (gpu, offset)
         } else {
-            let Some(s) = self.memo.find(address, 1, Asker::RootSrv) else {
+            let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
             };
-            refresh_root_srv(list, &s, address, size, s.left(address));
+            refresh_root_srv(list, s, address, size, s.left(address));
             // SAFETY: a live buffer.
             let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             (s.gpu(address), s.gpu(address) - base)
@@ -5424,7 +5541,7 @@ impl State {
                 }
                 #[cfg(feature = "diagnostics")]
                 self.note_views(list, true, None);
-                DISPATCHED.fetch_add(1, Ordering::Relaxed);
+                self.counts.dispatched += 1;
                 self.host_roots[1] = 0;
                 self.host_pipeline = 0;
                 self.sent.begin(true);
@@ -5457,7 +5574,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.counts.dispatched += 1;
         if let Some(role) = role
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
@@ -6519,7 +6636,7 @@ impl State {
             let p = self.quad_pipeline(p);
             if p.mesh_emu.is_some() {
                 if self.is_shadow_mesh_pass() {
-                    crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+                    self.counts.shadow_skip += 1;
                     return;
                 }
                 let ran = self.dispatch_mesh_emulated(list, p, x);
@@ -6551,7 +6668,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    self.counts.drawn += 1;
                     true
                 }
                 Err(_) => false,
@@ -6789,7 +6906,7 @@ impl State {
             for u in &t.host.user_data {
                 if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                     slice[u.index as usize] = view_bias(&self.graphics, &self.upload_blocks, u.slot, |a| {
-                        self.memo.find(a, 1, Asker::ViewBias)
+                        self.memo.find_ref(a, 1, Asker::ViewBias)
                     });
                     continue;
                 }
@@ -6861,7 +6978,7 @@ impl State {
                 }
                 let block = self
                     .upload_view(list, address)
-                    .map(|(_, _, gpu, _)| gpu)
+                    .map(|(_, gpu)| gpu)
                     .filter(|gpu| gpu % 256 == 0);
                 let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size))
                     .or_else(crate::shadow::zeros)?;
@@ -6963,10 +7080,8 @@ impl State {
             if self.mesh_emu_kept != kept_key {
                 self.mesh_emu_kept = kept_key;
                 list.used_pipeline(&p.name);
-                list.keep(&emu.cs_pso);
-                list.keep(&emu.cs_root);
-                list.keep(&p.pso);
-                list.keep(&p.root);
+                list.keep_pair(&emu.cs_pso, &emu.cs_root);
+                list.keep_pair(&p.pso, &p.root);
             }
             if total <= cap {
                 let slot = if use_jumbo {
@@ -7045,22 +7160,20 @@ impl State {
                 }
             }
             if batching {
-                crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+                self.counts.direct_batch += 1;
             } else {
-                crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+                self.counts.direct_imm += 1;
             }
-            crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
-            crate::mesh_emu::STAT_DIRECT_VERTS
-                .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts.direct_groups += u64::from(total);
+            self.counts.direct_verts += u64::from(total) * u64::from(emu.info.max_primitives) * 3;
+            self.counts.drawn += 1;
             return true;
         }
 
         // Immediate fallback (e.g. UAV-writing mesh/pixel shaders or batching disabled).
-        crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
-        crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
-        crate::mesh_emu::STAT_DIRECT_VERTS
-            .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+        self.counts.direct_imm += 1;
+        self.counts.direct_groups += u64::from(total);
+        self.counts.direct_verts += u64::from(total) * u64::from(emu.info.max_primitives) * 3;
         list.flush_mesh_emu();
         self.sync_mesh_emu_flush(list);
         let l = &list.list;
@@ -7133,7 +7246,7 @@ impl State {
             self.topology_set = false;
             self.set_topology(list, t);
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts.drawn += 1;
         true
     }
 
@@ -7224,15 +7337,15 @@ impl State {
             self.topology_set = false;
             self.set_topology(list, t);
         }
-        crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
-        crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
-        crate::benchmark::fast_draw();
-        crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
-        crate::mesh_emu::STAT_DIRECT_VERTS.fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+        self.counts.direct_imm += 1;
+        self.counts.fast_direct += 1;
+        self.counts.fast += 1;
+        self.counts.direct_groups += u64::from(total);
+        self.counts.direct_verts += u64::from(total) * u64::from(emu.info.max_primitives) * 3;
         if !fast.used.swap(true, Ordering::Relaxed) {
             tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast direct executed");
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts.drawn += 1;
         true
     }
 
@@ -7274,10 +7387,8 @@ impl State {
         if self.mesh_emu_kept != kept_key {
             self.mesh_emu_kept = kept_key;
             list.used_pipeline(&p.name);
-            list.keep(&fast.cs_pso);
-            list.keep(&fast.cs_root);
-            list.keep(&fast.gfx_pso);
-            list.keep(&fast.gfx_root);
+            list.keep_pair(&fast.cs_pso, &fast.cs_root);
+            list.keep_pair(&fast.gfx_pso, &fast.gfx_root);
         }
         let draw = crate::mesh_emu::FastDraw {
             cs_ib_param: fast.cs_ib_param,
@@ -7338,45 +7449,46 @@ impl State {
         if direct_groups == 0 {
             if use_arena {
                 list.mesh_emu_push(item(0, Some(0), 0, 0, cs_binding, gfx_bindings));
-                crate::mesh_emu::STAT_FAST_ARENA.fetch_add(1, Ordering::Relaxed);
+                self.counts.fast_arena += 1;
             } else {
                 let slot = next_slot(0);
                 list.mesh_emu_push(item(slot.index, None, 0, 0, cs_binding, gfx_bindings));
             }
-            crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
-            crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
+            self.counts.indirect_batch += 1;
+            self.counts.fast_indirect += 1;
             if fast.compacted {
-                crate::mesh_emu::STAT_FAST_COMPACTED.fetch_add(1, Ordering::Relaxed);
+                self.counts.fast_compacted += 1;
             }
         } else {
-            let mut base = 0u32;
-            while base < direct_groups {
-                let count = (direct_groups - base).min(cap);
+            // The last part, most often the only one, takes the bindings.
+            let mut bindings = Some((cs_binding, gfx_bindings));
+            for (base, count, last) in mesh_parts(direct_groups, cap) {
+                let Some((cs, gfx)) = (if last { bindings.take() } else { bindings.clone() }) else {
+                    break;
+                };
                 if use_arena {
-                    list.mesh_emu_push(item(0, Some(0), count, base, cs_binding.clone(), gfx_bindings.clone()));
+                    list.mesh_emu_push(item(0, Some(0), count, base, cs, gfx));
                 } else {
                     let slot = next_slot(count);
-                    list.mesh_emu_push(item(slot.index, None, count, base, cs_binding.clone(), gfx_bindings.clone()));
+                    list.mesh_emu_push(item(slot.index, None, count, base, cs, gfx));
                 }
-                base += count;
             }
             if use_arena {
-                crate::mesh_emu::STAT_FAST_ARENA.fetch_add(1, Ordering::Relaxed);
+                self.counts.fast_arena += 1;
             }
-            crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
-            crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
+            self.counts.direct_batch += 1;
+            self.counts.fast_direct += 1;
             if fast.compacted {
-                crate::mesh_emu::STAT_FAST_COMPACTED.fetch_add(1, Ordering::Relaxed);
+                self.counts.fast_compacted += 1;
             }
-            crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(direct_groups), Ordering::Relaxed);
-            crate::mesh_emu::STAT_DIRECT_VERTS
-                .fetch_add(u64::from(direct_groups) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+            self.counts.direct_groups += u64::from(direct_groups);
+            self.counts.direct_verts += u64::from(direct_groups) * u64::from(emu.info.max_primitives) * 3;
         }
-        crate::benchmark::fast_draw();
+        self.counts.fast += 1;
         if !fast.used.swap(true, Ordering::Relaxed) {
             tracing::info!(pipeline = %p.name, indexed = fast.indexed, direct = direct_groups != 0, "mesh fast batched executed");
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts.drawn += 1;
         true
     }
 
@@ -7536,13 +7648,13 @@ impl State {
             self.topology_set = false;
             self.set_topology(list, t);
         }
-        crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
-        crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
-        crate::benchmark::fast_draw();
+        self.counts.indirect_imm += 1;
+        self.counts.fast_indirect += 1;
+        self.counts.fast += 1;
         if !fast.used.swap(true, Ordering::Relaxed) {
             tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast indirect executed");
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts.drawn += 1;
         true
     }
 
@@ -7641,10 +7753,10 @@ impl State {
                         return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
                     }
                 }
-                crate::mesh_emu::STAT_FAST_IND_CAP_SKIP.fetch_add(1, Ordering::Relaxed);
+                self.counts.fast_ind_cap_skip += 1;
             }
         } else {
-            crate::mesh_emu::STAT_FAST_IND_NO_PIPE.fetch_add(1, Ordering::Relaxed);
+            self.counts.fast_ind_no_pipe += 1;
         }
         let use_jumbo = bufs.use_jumbo_slot(emu.info.group_bytes(), !single_fast);
         let cap = if use_jumbo {
@@ -7679,10 +7791,8 @@ impl State {
             if self.mesh_emu_kept != kept_key {
                 self.mesh_emu_kept = kept_key;
                 list.used_pipeline(&p.name);
-                list.keep(&emu.cs_pso);
-                list.keep(&emu.cs_root);
-                list.keep(&p.pso);
-                list.keep(&p.root);
+                list.keep_pair(&emu.cs_pso, &emu.cs_root);
+                list.keep_pair(&p.pso, &p.root);
             }
             let slot = if use_jumbo {
                 list.mesh_emu_next_jumbo_slot(bufs)
@@ -7719,16 +7829,16 @@ impl State {
                 multi,
             });
             if batching {
-                crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+                self.counts.indirect_batch += 1;
             } else {
-                crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+                self.counts.indirect_imm += 1;
             }
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts.drawn += 1;
             return true;
         }
 
         // Immediate fallback for multi-command / counted / UAV-writing indirect draws.
-        crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+        self.counts.indirect_imm += 1;
         list.flush_mesh_emu();
         self.sync_mesh_emu_flush(list);
 
@@ -7910,7 +8020,7 @@ impl State {
             self.topology_set = false;
             self.set_topology(list, t);
         }
-        DRAWN.fetch_add(1, Ordering::Relaxed);
+        self.counts.drawn += 1;
         true
     }
 
@@ -9401,7 +9511,7 @@ impl State {
             return;
         }
         if self.is_shadow_vs_pass() {
-            crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+            self.counts.shadow_skip += 1;
             return;
         }
         list.flush_mesh_emu();
@@ -9458,7 +9568,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts.drawn += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -9717,7 +9827,7 @@ impl State {
             return;
         }
         if self.is_shadow_vs_pass() {
-            crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+            self.counts.shadow_skip += 1;
             return;
         }
         list.flush_mesh_emu();
@@ -9766,7 +9876,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts.drawn += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -9781,6 +9891,11 @@ impl State {
 }
 
 impl State {
+    /// The list closes: what its commands counted goes to the totals.
+    pub(crate) fn flush_counts(&mut self) {
+        self.counts.flush();
+    }
+
     /// Indirect execution of a one-argument signature of `kind` (PC
     /// numbering: 0 draw, 1 indexed draw, 2 dispatch, 10 mesh dispatch) with
     /// records `stride` bytes apart at title address `arguments`, and the
@@ -9819,7 +9934,7 @@ impl State {
             return true;
         }
         if (kind == DRAW || kind == INDEXED) && self.is_shadow_vs_pass() {
-            crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+            self.counts.shadow_skip += 1;
             return true;
         }
         #[cfg(feature = "diagnostics")]
@@ -9915,7 +10030,7 @@ impl State {
             let p = self.quad_pipeline(p);
             if p.mesh_emu.is_some() {
                 if self.is_shadow_mesh_pass() {
-                    crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+                    self.counts.shadow_skip += 1;
                     return true;
                 }
                 return self.execute_indirect_mesh_emulated(
@@ -10038,7 +10153,7 @@ impl State {
             });
             #[cfg(feature = "diagnostics")]
             self.note_views(list, true, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.counts.dispatched += 1;
             self.host_roots[1] = 0;
             self.host_pipeline = 0;
             self.sent.begin(true);
@@ -10094,7 +10209,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.counts.dispatched += 1;
             if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
                 && crate::ambient::on(role)
                 && self.ambient(list, p, role)
@@ -10104,7 +10219,7 @@ impl State {
                 self.sent.begin(true);
             }
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.counts.drawn += 1;
         }
         true
     }

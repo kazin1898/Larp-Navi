@@ -32,7 +32,6 @@ pub(crate) static STAT_FAST_COMPACTED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_ARENA: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_IND_NO_PIPE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_IND_CAP_SKIP: AtomicU64 = AtomicU64::new(0);
-pub(crate) static STAT_MULTI_DRAW_MERGED: AtomicU64 = AtomicU64::new(0);
 
 /// Logs per-frame mesh emulation breakdown alongside `host.rs`'s 5s FPS summary.
 pub(crate) fn report(frames: f64) {
@@ -58,13 +57,12 @@ pub(crate) fn report(frames: f64) {
     let farena = STAT_FAST_ARENA.swap(0, Ordering::Relaxed);
     let fi_nopipe = STAT_FAST_IND_NO_PIPE.swap(0, Ordering::Relaxed);
     let fi_capskip = STAT_FAST_IND_CAP_SKIP.swap(0, Ordering::Relaxed);
-    let md_merged = STAT_MULTI_DRAW_MERGED.swap(0, Ordering::Relaxed);
     if db + di + ib + ii + sk + fl == 0 {
         return;
     }
     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
     tracing::info!(
-        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, ring_full={:.0} [arena {:.0}, jumbo {:.0}, reg {:.0}]), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (compacted {:.0}, arena {:.0}, multi_merged {:.0}, nopipe {:.0}, capskip {:.0})",
+        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, ring_full={:.0} [arena {:.0}, jumbo {:.0}, reg {:.0}]), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (compacted {:.0}, arena {:.0}, nopipe {:.0}, capskip {:.0})",
         (db + di) as f64 / frames,
         db as f64 / frames,
         di as f64 / frames,
@@ -84,7 +82,6 @@ pub(crate) fn report(frames: f64) {
         fi_fast as f64 / frames,
         fcomp as f64 / frames,
         farena as f64 / frames,
-        md_merged as f64 / frames,
         fi_nopipe as f64 / frames,
         fi_capskip as f64 / frames,
     );
@@ -586,10 +583,6 @@ pub(crate) struct Buffers {
     pub(crate) dispatch_sig: ID3D12CommandSignature,
     pub(crate) draw_sig: ID3D12CommandSignature,
     pub(crate) draw_indexed_sig: ID3D12CommandSignature,
-    /// `DRAW_INDEXED` command signature with `ByteStride = ARENA_HDR_STRIDE` (32)
-    /// for coalescing consecutive identical-state arena draws into a single
-    /// multi-draw `ExecuteIndirect` call.
-    pub(crate) draw_indexed_arena_sig: ID3D12CommandSignature,
 }
 
 // SAFETY: D3D12 resources, root signatures, PSOs and command signatures are
@@ -2124,10 +2117,7 @@ pub(crate) fn flush_batch(
         l.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         );
-        let mut idx = 0usize;
-        while idx < items.len() {
-            let item = &items[idx];
-            idx += 1;
+        for item in items {
             if has_jumbo_refill && item.jumbo_ord != u16::MAX {
                 let ord = usize::from(item.jumbo_ord);
                 let next_chunk = (jumbo_items.len() - jumbo_dispatched).min(half_jumbo);
@@ -2250,49 +2240,14 @@ pub(crate) fn flush_batch(
                     arena_ib_bound = true;
                 }
                 if let Some(hdrs) = bufs.fast_hdr.as_ref() {
-                    // Coalesce consecutive arena draws with identical pipeline, root
-                    // bindings, direct_base, no pre_om changes, and no refill in between
-                    // into a single multi-draw ExecuteIndirect (ByteStride = 32).
-                    let mut run_len = 1u32;
-                    while idx < items.len() {
-                        let next = &items[idx];
-                        let next_idx = draw_idx.wrapping_add(run_len as u16);
-                        if next.arena_draw == Some(next_idx)
-                            && next.pre_om.is_empty()
-                            && next.jumbo_ord == u16::MAX
-                            && windows::core::Interface::as_raw(&*next.gfx_root) as usize == root_raw
-                            && windows::core::Interface::as_raw(&*next.gfx_pso) as usize == pso_raw
-                            && next.gfx_srv_param == item.gfx_srv_param
-                            && next.direct_base == item.direct_base
-                            && same_gfx_bindings(&item.gfx_bindings, &next.gfx_bindings)
-                            && match (item.fast, next.fast) {
-                                (Some(fa), Some(fb)) => {
-                                    fa.gfx_base_param == fb.gfx_base_param && fa.gfx_map_param == fb.gfx_map_param
-                                }
-                                (None, None) => true,
-                                _ => false,
-                            }
-                        {
-                            run_len += 1;
-                            idx += 1;
-                        } else {
-                            break;
-                        }
-                    }
                     note_dred(list, || format!(
-                        "mesh fast arena draw={}..{} bank={} {}",
-                        draw_idx, draw_idx + run_len as u16, arena_bank,
+                        "mesh fast arena draw={} bank={} {}",
+                        draw_idx, arena_bank,
                         item.dred_label.as_deref().unwrap_or("")
                     ));
-                    let sig = if run_len > 1 {
-                        STAT_MULTI_DRAW_MERGED.fetch_add(u64::from(run_len - 1), Ordering::Relaxed);
-                        &bufs.draw_indexed_arena_sig
-                    } else {
-                        &bufs.draw_indexed_sig
-                    };
                     l.ExecuteIndirect(
-                        sig,
-                        run_len,
+                        &bufs.draw_indexed_sig,
+                        1,
                         &hdrs[arena_bank],
                         u64::from(draw_idx) * ARENA_HDR_STRIDE,
                         None,
@@ -3684,8 +3639,6 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let dispatch_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?;
     let draw_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?;
     let draw_indexed_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?;
-    let draw_indexed_arena_sig =
-        create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, ARENA_HDR_STRIDE as u32)?;
 
     let full_and_jumbo = regular_slots + jumbo_slots;
     let out_va_min = slots[..full_and_jumbo].iter().map(|s| s.output_va).min().unwrap_or(0);
@@ -3772,7 +3725,6 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         dispatch_sig,
         draw_sig,
         draw_indexed_sig,
-        draw_indexed_arena_sig,
     })
 }
 
