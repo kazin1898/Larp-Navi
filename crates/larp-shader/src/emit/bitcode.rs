@@ -313,6 +313,9 @@ pub(crate) struct Module {
     /// Allows contracting single-use same-block non-strict `fmul + fadd` into
     /// `dx.op.tertiary.f32(FMad)` during optimisation (enabled by `Shader::finish`).
     allow_fmad_contract: bool,
+    /// Allows RDNA finite/non-zero `v_mul_legacy_f32` guard simplification in
+    /// [`Module::optimise`] (when `LARP_RDNA_FLOAT` bit 1 is enabled).
+    rdna_legacy_mul: bool,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
 }
@@ -503,6 +506,12 @@ impl Module {
     /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
     pub fn set_allow_fmad_contract(&mut self, on: bool) {
         self.allow_fmad_contract = on;
+    }
+
+    /// Enables RDNA finite/non-zero `v_mul_legacy_f32` guard simplification in
+    /// [`Module::optimise`] (matching `LARP_RDNA_FLOAT` bit 1).
+    pub fn set_rdna_legacy_mul(&mut self, on: bool) {
+        self.rdna_legacy_mul = on;
     }
 
     /// Whether `v` may hold a non-finite float (`±Inf` or `NaN`) from a direct
@@ -1692,10 +1701,29 @@ impl Module {
             Op::Select(_, x, y) => {
                 self.is_provably_nonneg_f32(*x, next) && self.is_provably_nonneg_f32(*y, next)
             }
+            Op::Bin(Bin::Add | Bin::Mul, a, b)
+                if self.types[self.insts[idx as usize].ty.0 as usize] == TypeDef::Float =>
+            {
+                self.is_provably_nonneg_f32(*a, next) && self.is_provably_nonneg_f32(*b, next)
+            }
+            Op::Extract(agg, _) => self.is_sample_cmp_call(*agg),
             Op::Call(f, args) => {
-                self.funcs[*f as usize].name == "dx.op.unary.f32"
-                    && args.len() == 2
-                    && self.int_value(args[0]) == Some(6) // FAbs clears sign bit
+                let name = self.funcs[*f as usize].name.as_str();
+                if name == "dx.op.unary.f32" && args.len() == 2 {
+                    matches!(self.int_value(args[0]), Some(6 | 7 | 21 | 22))
+                } else if name == "dx.op.binary.f32"
+                    && args.len() == 3
+                    && self.int_value(args[0]) == Some(35)
+                {
+                    // FMax(x, >=+0.0): if either side is non-negative and > 0 (or both nonneg),
+                    // result is never -0.0; require strict > 0 constant on one side or both nonneg.
+                    self.float_k(args[1]).is_some_and(|k| k > 0.0)
+                        || self.float_k(args[2]).is_some_and(|k| k > 0.0)
+                        || (self.is_provably_nonneg_f32(args[1], next)
+                            && self.is_provably_nonneg_f32(args[2], next))
+                } else {
+                    false
+                }
             }
             _ => false,
         }

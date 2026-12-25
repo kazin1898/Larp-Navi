@@ -9518,16 +9518,32 @@ impl<'a> Lower<'a> {
         if nonzero_a && nonzero_b {
             return m;
         }
-        // RDNA exact finite check (`bounded()`): opt-in `LARP_RDNA_FLOAT` bit 1.
-        if rdna_float_bits() & 2 != 0
-            && self.s.m.bounded(a, 12).is_some()
-            && self.s.m.bounded(b, 12).is_some()
-        {
-            return m;
+        // RDNA exact finite / non-zero fast-paths (`LARP_RDNA_FLOAT` bit 1):
+        // - If either factor is provably non-zero finite, `0 * Inf` / `0 * NaN`
+        //   is impossible across all 2^32 bit patterns of the other factor (only
+        //   `-0.0` vs `+0.0` can differ, matching the existing finite contract).
+        // - If both factors are provably finite, plain `fmul` is NaN/Inf-free.
+        // - If one factor is provably finite (`a`), `b == 0` can never produce
+        //   NaN, so only `a == 0` needs a 1-compare guard (2 slots instead of 4).
+        if rdna_float_bits() & 2 != 0 {
+            if nonzero_a || nonzero_b {
+                return m;
+            }
+            let fin_a = self.s.m.is_provably_finite_f32(a, 12);
+            let fin_b = self.s.m.is_provably_finite_f32(b, 12);
+            if fin_a && fin_b {
+                return m;
+            }
+            if fin_a || fin_b {
+                let asked = if fin_a { a } else { b };
+                let zero = self.s.m.f32(0);
+                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
         }
-        // Host float fast-path (NVIDIA `LARP_HOST_FLOAT` or AMD RDNA `LARP_RDNA_FLOAT`):
+        // Host float fast-path (NVIDIA `LARP_HOST_FLOAT`):
         // with one never-zero factor, only the other one's compare is left.
-        if (host_float_bits() | rdna_float_bits()) & 2 != 0 {
+        if host_float_bits() & 2 != 0 {
             let asked = if nonzero_a {
                 Some(b)
             } else if nonzero_b {

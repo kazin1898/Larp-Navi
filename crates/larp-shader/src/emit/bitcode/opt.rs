@@ -801,6 +801,9 @@ impl Module {
                 self.fold_quad_derivatives();
             }
         }
+        if self.rdna_legacy_mul && passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
+            self.simplify_legacy_muls_rdna();
+        }
         if self.allow_fmad_contract && passes & (FOLD | DEAD) == (FOLD | DEAD) {
             self.contract_non_strict_fmad();
         }
@@ -7691,6 +7694,470 @@ impl Module {
     /// and `SV_Depth` invariance. Cross-block single-use `fmul`s are also
     /// contracted when the use is outside loops or one multiply factor is a
     /// constant (eliminating the producer without increasing loop VGPR pressure).
+    /// Post-`retype_float_joins`, pre-`contract_non_strict_fmad` forward O(N)
+    /// interval analysis for RDNA (`LARP_RDNA_FLOAT` bit 1): proves float values
+    /// finite or non-zero finite with zero depth cutoff across deep arithmetic
+    /// chains and converging loop Phis, collapsing `v_mul_legacy_f32` guards to
+    /// plain `fmul` (unlocking `v_fma_f32`) or 1-compare half-guards.
+    fn simplify_legacy_muls_rdna(&mut self) {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Fiv {
+            Bottom,
+            /// Provably never NaN, bounded in `[lo, hi]`.
+            Range(f64, f64),
+            Top,
+        }
+        const MAX_BOUND: f64 = 1e35;
+        const SLACK: f64 = 1e-5;
+        const MIN_NONZERO: f64 = 1e-30;
+
+        #[inline]
+        fn clamp_fin(lo: f64, hi: f64) -> Fiv {
+            if !lo.is_finite() || !hi.is_finite() || lo > hi || lo.abs().max(hi.abs()) > MAX_BOUND {
+                Fiv::Top
+            } else {
+                Fiv::Range(lo, hi)
+            }
+        }
+        #[inline]
+        fn pad(lo: f64, hi: f64) -> Fiv {
+            let lo = lo - lo.abs() * SLACK - 1e-37;
+            let hi = hi + hi.abs() * SLACK + 1e-37;
+            clamp_fin(lo, hi)
+        }
+        #[inline]
+        fn is_fin(iv: Fiv) -> bool {
+            matches!(iv, Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite())
+        }
+        #[inline]
+        fn is_nz_fin(iv: Fiv) -> bool {
+            matches!(iv, Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite() && (lo >= MIN_NONZERO || hi <= -MIN_NONZERO))
+        }
+        #[inline]
+        fn join(a: Fiv, b: Fiv) -> Fiv {
+            match (a, b) {
+                (Fiv::Bottom, x) | (x, Fiv::Bottom) => x,
+                (Fiv::Top, _) | (_, Fiv::Top) => Fiv::Top,
+                (Fiv::Range(l1, h1), Fiv::Range(l2, h2)) => Fiv::Range(l1.min(l2), h1.max(h2)),
+            }
+        }
+        #[inline]
+        fn contained(new: Fiv, old: Fiv) -> bool {
+            match (new, old) {
+                (_, Fiv::Top) | (Fiv::Bottom, _) => true,
+                (Fiv::Range(nl, nh), Fiv::Range(ol, oh)) => nl >= ol && nh <= oh,
+                _ => false,
+            }
+        }
+        #[inline]
+        fn mul_iv(a: Fiv, b: Fiv) -> Fiv {
+            match (a, b) {
+                (Fiv::Range(l1, h1), Fiv::Range(l2, h2)) if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() => {
+                    let p0 = l1 * l2;
+                    let p1 = l1 * h2;
+                    let p2 = h1 * l2;
+                    let p3 = h1 * h2;
+                    pad(p0.min(p1).min(p2.min(p3)), p0.max(p1).max(p2.max(p3)))
+                }
+                // `positive_finite * [-Inf, h2_finite]` (e.g. `p * log2(x)` for `x >= 0`)
+                // -> `[-Inf, max(l1 * h2, h1 * h2)]`, which `exp2` maps to a finite `[0, 2^hi]`.
+                (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
+                    if l1.is_finite() && h1.is_finite() && l1 > 0.0 && l2 == f64::NEG_INFINITY && h2.is_finite() =>
+                {
+                    let hi = (l1 * h2).max(h1 * h2);
+                    if hi.is_finite() && hi.abs() <= MAX_BOUND {
+                        Fiv::Range(f64::NEG_INFINITY, hi + hi.abs() * SLACK)
+                    } else {
+                        Fiv::Top
+                    }
+                }
+                (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
+                    if l2.is_finite() && h2.is_finite() && l2 > 0.0 && l1 == f64::NEG_INFINITY && h1.is_finite() =>
+                {
+                    let hi = (l2 * h1).max(h2 * h1);
+                    if hi.is_finite() && hi.abs() <= MAX_BOUND {
+                        Fiv::Range(f64::NEG_INFINITY, hi + hi.abs() * SLACK)
+                    } else {
+                        Fiv::Top
+                    }
+                }
+                _ => Fiv::Top,
+            }
+        }
+
+        let rpo = self.dominator_tree().order;
+        if rpo.is_empty() {
+            return;
+        }
+        let n_insts = self.insts.len();
+        let mut ivs = vec![Fiv::Bottom; n_insts];
+
+        let val_iv = |m: &Module, ivs: &[Fiv], v: V| -> Fiv {
+            match v {
+                V::Const(_) => match m.float_k(v) {
+                    Some(k) if k.is_finite() => {
+                        let k = f64::from(k);
+                        Fiv::Range(k, k)
+                    }
+                    _ => Fiv::Top,
+                },
+                V::Inst(id) => ivs[id as usize],
+                _ => Fiv::Top,
+            }
+        };
+
+        let eval_inst = |m: &Module, ivs: &[Fiv], id: u32| -> Fiv {
+            let inst = &m.insts[id as usize];
+            if m.types[inst.ty.0 as usize] != TypeDef::Float {
+                return Fiv::Top;
+            }
+            match &inst.op {
+                Op::Cast(Cast::UiToFp, _) => Fiv::Range(0.0, 4_294_967_296.0),
+                Op::Cast(Cast::SiToFp, _) => Fiv::Range(-2_147_483_648.0, 2_147_483_648.0),
+                Op::Cast(Cast::Bitcast, inner) => {
+                    let V::Inst(j) = *inner else { return Fiv::Top };
+                    match &m.insts[j as usize].op {
+                        Op::Cast(Cast::Bitcast, f) if m.types[m.type_of(*f).0 as usize] == TypeDef::Float => {
+                            val_iv(m, ivs, *f)
+                        }
+                        Op::Bin(Bin::And, a, b) => {
+                            if let Some((32, mask_u64)) = m.int_k(*a).or_else(|| m.int_k(*b)) {
+                                let mask = mask_u64 as u32;
+                                // If any exponent bit is forced to 0, bitcast cannot be Inf/NaN!
+                                if (mask & 0x7F80_0000) != 0x7F80_0000 {
+                                    let max_f = f64::from(f32::from_bits(mask & 0x7FFF_FFFF));
+                                    if max_f.is_finite() && max_f <= MAX_BOUND {
+                                        let lo = if (mask & 0x8000_0000) != 0 { -max_f } else { 0.0 };
+                                        return Fiv::Range(lo, max_f);
+                                    }
+                                }
+                                // `fabs` via `and(bitcast(f), 0x7FFF_FFFF)`.
+                                if mask == 0x7FFF_FFFF {
+                                    let other = if m.int_k(*a).is_some() { *b } else { *a };
+                                    if let V::Inst(k) = other
+                                        && let Op::Cast(Cast::Bitcast, f) = m.insts[k as usize].op
+                                        && m.types[m.type_of(f).0 as usize] == TypeDef::Float
+                                    {
+                                        return match val_iv(m, ivs, f) {
+                                            Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite() => {
+                                                if lo >= 0.0 {
+                                                    Fiv::Range(lo, hi)
+                                                } else if hi <= 0.0 {
+                                                    Fiv::Range(-hi, -lo)
+                                                } else {
+                                                    Fiv::Range(0.0, (-lo).max(hi))
+                                                }
+                                            }
+                                            _ => Fiv::Top,
+                                        };
+                                    }
+                                }
+                            }
+                            Fiv::Top
+                        }
+                        _ => Fiv::Top,
+                    }
+                }
+                Op::Bin(Bin::Add, a, b) => match (val_iv(m, ivs, *a), val_iv(m, ivs, *b)) {
+                    (Fiv::Range(l1, h1), Fiv::Range(l2, h2)) if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() => {
+                        pad(l1 + l2, h1 + h2)
+                    }
+                    _ => Fiv::Top,
+                },
+                Op::Bin(Bin::Sub, a, b) => match (val_iv(m, ivs, *a), val_iv(m, ivs, *b)) {
+                    (Fiv::Range(l1, h1), Fiv::Range(l2, h2)) if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() => {
+                        pad(l1 - h2, h1 - l2)
+                    }
+                    _ => Fiv::Top,
+                },
+                Op::Bin(Bin::Mul, a, b) => mul_iv(val_iv(m, ivs, *a), val_iv(m, ivs, *b)),
+                Op::Bin(Bin::SDiv, a, b) => match (val_iv(m, ivs, *a), val_iv(m, ivs, *b)) {
+                    (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
+                        if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() && (l2 >= MIN_NONZERO || h2 <= -MIN_NONZERO) =>
+                    {
+                        let q0 = l1 / l2;
+                        let q1 = l1 / h2;
+                        let q2 = h1 / l2;
+                        let q3 = h1 / h2;
+                        pad(q0.min(q1).min(q2.min(q3)), q0.max(q1).max(q2.max(q3)))
+                    }
+                    _ => Fiv::Top,
+                },
+                Op::Select(_, t, f) => {
+                    let a = val_iv(m, ivs, *t);
+                    let b = val_iv(m, ivs, *f);
+                    if matches!(a, Fiv::Bottom) || matches!(b, Fiv::Bottom) {
+                        Fiv::Top
+                    } else {
+                        join(a, b)
+                    }
+                }
+                Op::Extract(agg, _) => {
+                    if m.is_sample_cmp_call(*agg) {
+                        Fiv::Range(0.0, 1.0)
+                    } else {
+                        Fiv::Top
+                    }
+                }
+                Op::Call(func, args) => {
+                    let fname = m.funcs[*func as usize].name.as_str();
+                    let Some(op_code) = args.first().and_then(|&v| m.int_value(v)) else {
+                        return Fiv::Top;
+                    };
+                    match (fname, op_code, &args[1..]) {
+                        ("dx.op.unary.f32", 7, [_]) => Fiv::Range(0.0, 1.0), // Saturate
+                        ("dx.op.unary.f32", 6, [x]) => match val_iv(m, ivs, *x) {
+                            Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite() => {
+                                if lo >= 0.0 {
+                                    Fiv::Range(lo, hi)
+                                } else if hi <= 0.0 {
+                                    Fiv::Range(-hi, -lo)
+                                } else {
+                                    Fiv::Range(0.0, (-lo).max(hi))
+                                }
+                            }
+                            _ => Fiv::Top,
+                        },
+                        ("dx.op.unary.f32", 12 | 13, [x]) => {
+                            if is_fin(val_iv(m, ivs, *x)) { Fiv::Range(-1.0, 1.0) } else { Fiv::Top }
+                        }
+                        ("dx.op.unary.f32", 22, [x]) => {
+                            if is_fin(val_iv(m, ivs, *x)) { Fiv::Range(0.0, 1.0) } else { Fiv::Top }
+                        }
+                        ("dx.op.unary.f32", 26..=29, [x]) => match val_iv(m, ivs, *x) {
+                            Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite() => clamp_fin(lo - 1.0, hi + 1.0),
+                            _ => Fiv::Top,
+                        },
+                        ("dx.op.unary.f32", 24, [x]) => match val_iv(m, ivs, *x) {
+                            Fiv::Range(lo, hi) if lo >= 0.0 && hi.is_finite() => {
+                                pad(lo.sqrt(), hi.sqrt())
+                            }
+                            _ => Fiv::Top,
+                        },
+                        ("dx.op.unary.f32", 25, [x]) => match val_iv(m, ivs, *x) {
+                            Fiv::Range(lo, hi) if lo >= MIN_NONZERO && hi.is_finite() => {
+                                pad(1.0 / hi.sqrt(), 1.0 / lo.sqrt())
+                            }
+                            _ => Fiv::Top,
+                        },
+                        ("dx.op.unary.f32", 23, [x]) => match val_iv(m, ivs, *x) {
+                            Fiv::Range(lo, hi) if lo >= 0.0 && hi.is_finite() => {
+                                let hi_log = if hi > 0.0 {
+                                    if hi <= 1.0 { hi.log2().min(0.0) } else { hi.log2() + SLACK }
+                                } else {
+                                    f64::NEG_INFINITY
+                                };
+                                let lo_log = if lo >= MIN_NONZERO { lo.log2() - SLACK } else { f64::NEG_INFINITY };
+                                Fiv::Range(lo_log, hi_log)
+                            }
+                            _ => Fiv::Top,
+                        },
+                        ("dx.op.unary.f32", 21, [x]) => match val_iv(m, ivs, *x) {
+                            Fiv::Range(lo, hi) if hi <= 116.0 => {
+                                let lo_e = if lo.is_finite() { (lo - SLACK).exp2().max(0.0) } else { 0.0 };
+                                let hi_e = if hi.is_finite() { (hi + SLACK).exp2() } else { 0.0 };
+                                clamp_fin(lo_e, hi_e)
+                            }
+                            _ => Fiv::Top,
+                        },
+                        // DXIL FMax (35) = maxNum: even if one operand is NaN/Top, a known non-NaN
+                        // operand establishes a sound lower bound!
+                        ("dx.op.binary.f32", 35, [a, b]) => match (val_iv(m, ivs, *a), val_iv(m, ivs, *b)) {
+                            (Fiv::Range(l1, h1), Fiv::Range(l2, h2)) => Fiv::Range(l1.max(l2), h1.max(h2)),
+                            (Fiv::Range(l1, _), _) => Fiv::Range(l1, f64::INFINITY),
+                            (_, Fiv::Range(l2, _)) => Fiv::Range(l2, f64::INFINITY),
+                            _ => Fiv::Top,
+                        },
+                        // DXIL FMin (36) = minNum: a known non-NaN operand establishes a sound upper bound!
+                        ("dx.op.binary.f32", 36, [a, b]) => match (val_iv(m, ivs, *a), val_iv(m, ivs, *b)) {
+                            (Fiv::Range(l1, h1), Fiv::Range(l2, h2)) => Fiv::Range(l1.min(l2), h1.min(h2)),
+                            (Fiv::Range(_, h1), _) => Fiv::Range(f64::NEG_INFINITY, h1),
+                            (_, Fiv::Range(_, h2)) => Fiv::Range(f64::NEG_INFINITY, h2),
+                            _ => Fiv::Top,
+                        },
+                        ("dx.op.tertiary.f32", 46, [a, b, c]) => {
+                            let prod = mul_iv(val_iv(m, ivs, *a), val_iv(m, ivs, *b));
+                            match (prod, val_iv(m, ivs, *c)) {
+                                (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
+                                    if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() =>
+                                {
+                                    pad(l1 + l2, h1 + h2)
+                                }
+                                _ => Fiv::Top,
+                            }
+                        }
+                        ("dx.op.dot2.f32", 54, [a0, a1, b0, b1]) => {
+                            match (mul_iv(val_iv(m, ivs, *a0), val_iv(m, ivs, *b0)), mul_iv(val_iv(m, ivs, *a1), val_iv(m, ivs, *b1))) {
+                                (Fiv::Range(l0, h0), Fiv::Range(l1, h1)) if l0.is_finite() && h0.is_finite() && l1.is_finite() && h1.is_finite() => {
+                                    pad(l0 + l1, h0 + h1)
+                                }
+                                _ => Fiv::Top,
+                            }
+                        }
+                        ("dx.op.dot3.f32", 55, [a0, a1, a2, b0, b1, b2]) => {
+                            match (
+                                mul_iv(val_iv(m, ivs, *a0), val_iv(m, ivs, *b0)),
+                                mul_iv(val_iv(m, ivs, *a1), val_iv(m, ivs, *b1)),
+                                mul_iv(val_iv(m, ivs, *a2), val_iv(m, ivs, *b2)),
+                            ) {
+                                (Fiv::Range(l0, h0), Fiv::Range(l1, h1), Fiv::Range(l2, h2))
+                                    if l0.is_finite() && h0.is_finite() && l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() =>
+                                {
+                                    pad(l0 + l1 + l2, h0 + h1 + h2)
+                                }
+                                _ => Fiv::Top,
+                            }
+                        }
+                        ("dx.op.dot4.f32", 56, [a0, a1, a2, a3, b0, b1, b2, b3]) => {
+                            match (
+                                mul_iv(val_iv(m, ivs, *a0), val_iv(m, ivs, *b0)),
+                                mul_iv(val_iv(m, ivs, *a1), val_iv(m, ivs, *b1)),
+                                mul_iv(val_iv(m, ivs, *a2), val_iv(m, ivs, *b2)),
+                                mul_iv(val_iv(m, ivs, *a3), val_iv(m, ivs, *b3)),
+                            ) {
+                                (Fiv::Range(l0, h0), Fiv::Range(l1, h1), Fiv::Range(l2, h2), Fiv::Range(l3, h3))
+                                    if l0.is_finite() && h0.is_finite() && l1.is_finite() && h1.is_finite()
+                                        && l2.is_finite() && h2.is_finite() && l3.is_finite() && h3.is_finite() =>
+                                {
+                                    pad(l0 + l1 + l2 + l3, h0 + h1 + h2 + h3)
+                                }
+                                _ => Fiv::Top,
+                            }
+                        }
+                        _ => Fiv::Top,
+                    }
+                }
+                _ => Fiv::Top,
+            }
+        };
+
+        // 1. Forward abstract interpretation over RPO (2 warm passes + sound widening to fixpoint).
+        for pass in 0..6u32 {
+            let mut phi_grew = false;
+            for &b in &rpo {
+                let blk = &self.blocks[b];
+                for &p in &blk.phis {
+                    let old = ivs[p as usize];
+                    let next = if self.types[self.insts[p as usize].ty.0 as usize] != TypeDef::Float {
+                        Fiv::Top
+                    } else if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                        let mut acc = Fiv::Bottom;
+                        for &(v, _) in incoming {
+                            acc = join(acc, val_iv(self, &ivs, v));
+                        }
+                        if matches!(acc, Fiv::Bottom) { Fiv::Top } else { acc }
+                    } else {
+                        Fiv::Top
+                    };
+                    if pass >= 2 && !contained(next, old) {
+                        // Any Phi still growing on pass 2+ is widened to Top for soundness.
+                        ivs[p as usize] = Fiv::Top;
+                        phi_grew = true;
+                    } else if next != old {
+                        ivs[p as usize] = next;
+                        if pass >= 2 {
+                            phi_grew = true;
+                        }
+                    }
+                }
+                for &id in &blk.body {
+                    ivs[id as usize] = eval_inst(self, &ivs, id);
+                }
+            }
+            if pass >= 2 && !phi_grew {
+                break;
+            }
+        }
+        // Final soundness check: any remaining Phi still not at fixpoint becomes Top.
+        let mut forced_top = false;
+        for &b in &rpo {
+            for &p in &self.blocks[b].phis {
+                if let Op::Phi(incoming) = &self.insts[p as usize].op {
+                    let mut acc = Fiv::Bottom;
+                    for &(v, _) in incoming {
+                        acc = join(acc, val_iv(self, &ivs, v));
+                    }
+                    if !contained(acc, ivs[p as usize]) {
+                        ivs[p as usize] = Fiv::Top;
+                        forced_top = true;
+                    }
+                }
+            }
+        }
+        if forced_top {
+            for &b in &rpo {
+                for &id in &self.blocks[b].body {
+                    ivs[id as usize] = eval_inst(self, &ivs, id);
+                }
+            }
+        }
+
+        // 2. Rewrite provably safe `legacy_mul` selects to plain `fmul` or 1-compare half-guards.
+        let eq_zero_operand = |m: &Module, cond: V| -> Option<V> {
+            let V::Inst(ci) = cond else { return None };
+            let Op::Cmp(pred::OEQ, x, y) = m.insts[ci as usize].op else { return None };
+            if m.float_k(y).is_some_and(|k| k == 0.0) {
+                Some(x)
+            } else if m.float_k(x).is_some_and(|k| k == 0.0) {
+                Some(y)
+            } else {
+                None
+            }
+        };
+
+        let mut repl: Vec<Option<V>> = vec![None; n_insts];
+        let mut any_repl = false;
+        for &b in &rpo {
+            for &id in &self.blocks[b].body {
+                let Op::Select(cond, t, f) = self.insts[id as usize].op else {
+                    continue;
+                };
+                if !self.float_k(t).is_some_and(|k| k == 0.0) {
+                    continue;
+                }
+                let V::Inst(fi) = f else { continue };
+                let Op::Bin(Bin::Mul, ma, mb) = self.insts[fi as usize].op else {
+                    continue;
+                };
+                if self.types[self.insts[fi as usize].ty.0 as usize] != TypeDef::Float {
+                    continue;
+                }
+                let iva = val_iv(self, &ivs, ma);
+                let ivb = val_iv(self, &ivs, mb);
+                let eliminate = is_nz_fin(iva) || is_nz_fin(ivb) || (is_fin(iva) && is_fin(ivb));
+
+                if let Some(z_arg) = eq_zero_operand(self, cond)
+                    && (z_arg == ma || z_arg == mb)
+                {
+                    if eliminate {
+                        repl[id as usize] = Some(f);
+                        any_repl = true;
+                    }
+                } else if let V::Inst(oi) = cond
+                    && let Op::Bin(Bin::Or, c1, c2) = self.insts[oi as usize].op
+                    && let (Some(z1), Some(z2)) = (eq_zero_operand(self, c1), eq_zero_operand(self, c2))
+                    && ((z1 == ma && z2 == mb) || (z1 == mb && z2 == ma))
+                {
+                    if eliminate {
+                        repl[id as usize] = Some(f);
+                        any_repl = true;
+                    } else {
+                        let (c_ma, c_mb) = if z1 == ma { (c1, c2) } else { (c2, c1) };
+                        if is_fin(iva) {
+                            // `ma` is finite -> `mb == 0` can never produce NaN; only guard `ma == 0`.
+                            self.insts[id as usize].op = Op::Select(c_ma, t, f);
+                        } else if is_fin(ivb) {
+                            self.insts[id as usize].op = Op::Select(c_mb, t, f);
+                        }
+                    }
+                }
+            }
+        }
+        if any_repl {
+            self.rewrite_values(&repl);
+        }
+    }
+
     fn contract_non_strict_fmad(&mut self) {
         if self.blocks.is_empty() {
             return;
@@ -18097,5 +18564,72 @@ mod pr3145_tests {
             .collect();
         assert_eq!(stored_f[1], m_hi2, "v_med3_f32(x, 2.0, 5.0) must collapse to FMin(FMax(x, 2.0), 5.0)");
         let _bc = s.m.write();
+    }
+
+    #[test]
+    fn rdna_legacy_mul_interval_prover_handles_pow_nonzero_and_onesided_soundly() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let fty = s.t.f32;
+        let ptr = s.m.global("buf", fty, 3);
+        let unk1 = s.m.load(b, ptr);
+        let unk2 = s.m.load(b, ptr);
+        let f0 = s.m.f32(0.0f32.to_bits());
+        let f2 = s.m.f32(2.0f32.to_bits());
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, fty, 7, &[unk1]);
+        // pow(sat, 2.0) = exp2(2.0 * log2(sat)) -> finite [0, 1]
+        let lg = s.op(b, "unary.f32", Attr::ReadNone, fty, 23, &[sat]);
+        let scaled = s.m.bin(b, Bin::Mul, f2, lg);
+        let pw = s.op(b, "unary.f32", Attr::ReadNone, fty, 21, &[scaled]);
+
+        // Case 1: nonzero constant * unknown -> plain fmul (guard eliminated)
+        let m1 = s.m.bin(b, Bin::Mul, f2, unk2);
+        let c1a = s.m.cmp(b, pred::OEQ, f2, f0);
+        let c1b = s.m.cmp(b, pred::OEQ, unk2, f0);
+        let c1 = s.m.bin(b, Bin::Or, c1a, c1b);
+        let sel1 = s.m.select(b, c1, f0, m1);
+
+        // Case 2: pow(sat, 2.0) * sat -> both finite -> plain fmul
+        let m2 = s.m.bin(b, Bin::Mul, pw, sat);
+        let c2a = s.m.cmp(b, pred::OEQ, pw, f0);
+        let c2b = s.m.cmp(b, pred::OEQ, sat, f0);
+        let c2 = s.m.bin(b, Bin::Or, c2a, c2b);
+        let sel2 = s.m.select(b, c2, f0, m2);
+
+        // Case 3: sat (finite, may be 0) * unk2 (unknown) -> narrowed to 1-cmp `sat == 0`
+        let m3 = s.m.bin(b, Bin::Mul, sat, unk2);
+        let c3a = s.m.cmp(b, pred::OEQ, sat, f0);
+        let c3b = s.m.cmp(b, pred::OEQ, unk2, f0);
+        let c3 = s.m.bin(b, Bin::Or, c3a, c3b);
+        let sel3 = s.m.select(b, c3, f0, m3);
+
+        s.m.store(b, ptr, sel1);
+        s.m.store(b, ptr, sel2);
+        s.m.store(b, ptr, sel3);
+        s.m.terminate(b, Term::Ret);
+
+        s.m.set_rdna_legacy_mul(true);
+        s.m.optimise(FOLD | DEAD | REUSE);
+
+        let stored: Vec<V> = s.m.blocks[b]
+            .body
+            .iter()
+            .filter_map(|&id| match s.m.insts[id as usize].op {
+                Op::Store(p, v) if p == ptr => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stored[0], m1, "nonzero * unknown must collapse to plain fmul");
+        assert_eq!(stored[1], m2, "pow(sat, 2) * sat must collapse to plain fmul");
+        // Case 3 must stay a Select guarded ONLY by `sat == 0` (no Or!; CSE may alias c3a to c2b).
+        let V::Inst(s3_idx) = stored[2] else { panic!("case 3 must remain guarded Select") };
+        let Op::Select(V::Inst(c3_idx), _, f3) = s.m.insts[s3_idx as usize].op else { panic!("expected Select") };
+        assert_eq!(f3, m3);
+        assert!(
+            matches!(s.m.insts[c3_idx as usize].op, Op::Cmp(pred::OEQ, a, b) if (a == sat && b == f0) || (a == f0 && b == sat)),
+            "one-sided finite must narrow to 1-cmp `sat == 0.0`, got {:?}",
+            s.m.insts[c3_idx as usize].op
+        );
     }
 }

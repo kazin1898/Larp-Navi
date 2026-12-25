@@ -1082,6 +1082,8 @@ impl Shader {
         self.m.set_strict_outputs(strict_outputs);
         self.m
             .set_allow_fmad_contract(fast_fp || super::safe_fmad_enabled());
+        self.m
+            .set_rdna_legacy_mul(super::lower::rdna_float_bits() & 2 != 0);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
