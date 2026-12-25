@@ -980,6 +980,94 @@ mod tests {
     }
 
     #[test]
+    fn fast_mesh_compacted_multiwave_emits_workgroup_lds_compaction() {
+        use super::super::{emit, lower, validator::Validator};
+        use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
+        let mut words = Vec::new();
+        for (reg, value) in [0u32, 0, 0, 1.0f32.to_bits(), 0x0020_0400].into_iter().enumerate() {
+            words.extend([0x7e00_02ff | (reg as u32) << 17, value]);
+        }
+        words.extend([0xf800_00cf, 0x0302_0100, 0xf800_0941, 4, 0xbf81_0000]);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64: false,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads: 128,
+                max_vertices: 64,
+                max_primitives: 126,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
+        };
+        let sig = super::super::container::signature(
+            &[SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 15,
+                half: false,
+            }],
+            false,
+        );
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: vec![crate::dxbc::Part { fourcc: FourCC::OSG1, offset: 0, data: &sig }],
+            raw: &[],
+        };
+        let p = crate::ir::build(&native.code, native.wave64, native.vgprs).expect("ir");
+        let st = crate::structure::structure(&p).expect("structure");
+        let io = crate::io::raise(&p, &native).expect("io");
+        let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
+        let mut compacted = lower::with_mesh_fast_compact(|| {
+            lower::with_mesh_vertex_indexed(|| {
+                lower::with_mesh_index_only(|| emit(&c, &native, &p, &st, &io, &res))
+            })
+        })
+        .expect("multi-wave workgroup-compacted index compute");
+        let mut validator = Validator::load(Validator::default_path().as_deref())
+            .expect("dxil.dll validator available");
+        validator
+            .validate(&mut compacted.dxil)
+            .expect("dxil.dll validates multi-wave LDS compacted FastMesh CS");
+        if let Ok(dxc) = std::env::var("DXC") {
+            let tmp = std::env::temp_dir().join("larp_fast_mesh_lds_compacted_test.dxil");
+            std::fs::write(&tmp, &compacted.dxil).expect("write temp dxil");
+            let out = std::process::Command::new(&dxc)
+                .args(["-dumpbin", tmp.to_str().unwrap()])
+                .output()
+                .expect("dxc -dumpbin");
+            let _ = std::fs::remove_file(&tmp);
+            let asm = String::from_utf8_lossy(&out.stdout);
+            assert!(asm.contains("WavePrefixBitCount"), "missing WavePrefixBitCount:\n{asm}");
+            assert!(asm.contains("WaveAllBitCount"), "missing WaveAllBitCount:\n{asm}");
+            assert!(asm.contains("dx.op.barrier"), "missing dx.op.barrier:\n{asm}");
+            assert_eq!(
+                asm.matches("dx.op.atomicBinOp.i32").count(),
+                1,
+                "expected 1 workgroup atomicBinOp.i32:\n{asm}"
+            );
+            assert_eq!(
+                asm.matches("call void @dx.op.rawBufferStore.i32").count(),
+                1,
+                "expected 1 compacted rawBufferStore.i32:\n{asm}"
+            );
+        }
+    }
+
+    #[test]
     fn fast_mesh_refuses_shared_memory_and_restores_translation_scope() {
         use super::super::{emit, lower};
         let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).unwrap();

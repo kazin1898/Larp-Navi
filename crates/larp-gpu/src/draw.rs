@@ -6571,7 +6571,7 @@ impl State {
                 }
             }
         }
-        let use_jumbo = bufs.needs_jumbo_slot(emu.info.group_bytes());
+        let use_jumbo = total > cap && bufs.needs_jumbo_slot(emu.info.group_bytes());
         let cap = if use_jumbo {
             bufs.jumbo_group_cap(emu.info.group_bytes())
         } else {

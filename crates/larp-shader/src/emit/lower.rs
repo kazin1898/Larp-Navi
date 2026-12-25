@@ -847,6 +847,14 @@ struct Lower<'a> {
     /// used when `MESH_FAST_COMPACT` is active: `emit_indices_emu` stores the lane's final primitive
     /// word here and `LaneExit::End` compacts live triangles once per lane at wave reconvergence.
     mesh_compact_slot: Option<V>,
+    /// Multi-wave FastMesh workgroup-contiguous LDS compaction `(lds_base, wave_size, num_waves)`:
+    /// each workgroup reserves one contiguous slice in `fast_arena` via a single `InterlockedAdd`
+    /// instead of one per wave, preserving RDNA 1 NGG post-transform vertex cache locality across
+    /// waves of the same meshlet.
+    mesh_compact_lds: Option<(u32, u32, u32)>,
+    /// Shared epilogue block for `mesh_compact_lds` so every exit (including `abort_block`) hits
+    /// both workgroup barriers uniformly before returning.
+    mesh_compact_exit: Option<usize>,
     /// `v_mbcnt_lo_u32_b32(-1, 0)` result -> `every_lane`, so a chained
     /// `v_mbcnt_hi_u32_b32(-1, lo)` simplifies directly to `lane` when `lane < 64`.
     mbcnt_lo_all: HashMap<V, bool>,
@@ -6427,6 +6435,7 @@ impl<'a> Lower<'a> {
         let mut mesh_emu = None;
         let mut vs = None;
         let mut mesh_alloc = None;
+        let mut mesh_compact_lds = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             if super::mesh_emulation() || mesh_fast_translation() {
@@ -6568,6 +6577,32 @@ impl<'a> Lower<'a> {
             {
                 s.lds_dwords = slot + 2;
             }
+            // Workgroup-contiguous LDS compaction for multi-wave FastMesh CS: keeps all
+            // triangles of a meshlet contiguous in `fast_arena` (1 atomic per meshlet
+            // instead of 1 per wave), preserving RDNA 1 NGG vertex reuse across waves.
+            if MESH_FAST_COMPACT.get()
+                && vs.is_none()
+                && let Some(me) = mesh_emu.as_ref()
+                && let Some(w) = s.wave_size
+                && me.threads > w
+                && me.threads % w == 0
+            {
+                let num_waves = me.threads / w;
+                let has_body_barrier = p.blocks.iter().enumerate().any(|(b, blk)| {
+                    !no_barrier.contains(&b) && blk.insts.iter().any(|i| i.name() == "s_barrier")
+                });
+                const MAX_CS_LDS_DWORDS: u32 = 8192;
+                if !has_body_barrier
+                    && num_waves <= 16
+                    && s.lds_dwords
+                        .checked_add(num_waves)
+                        .is_some_and(|n| n <= MAX_CS_LDS_DWORDS)
+                {
+                    let base = s.lds_dwords;
+                    s.lds_dwords += num_waves;
+                    mesh_compact_lds = Some((base, w, num_waves));
+                }
+            }
         }
         let vs_all = if vs.is_some() { all_lane_blocks(x.st) } else { None };
         let own_bits: super::own_bits::OwnBits = match &exchange {
@@ -6678,6 +6713,8 @@ impl<'a> Lower<'a> {
             wave64_ballots: HashMap::new(),
             guard_depth: 0,
             mesh_compact_slot: None,
+            mesh_compact_lds,
+            mesh_compact_exit: None,
             halves,
             wave_base: None,
             flat: None,
@@ -7574,6 +7611,11 @@ impl<'a> Lower<'a> {
             }
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
+        }
+        if let Some(exit_bb) = self.mesh_compact_exit {
+            self.cur = exit_bb;
+            self.emit_mesh_compact_lds_epilogue();
+            self.s.m.terminate(self.cur, Term::Ret);
         }
         debug_assert!(self.mesh_alloc.is_none() || self.mesh_counts.is_some());
         if self.split_join_needed.get() {
@@ -10779,10 +10821,22 @@ impl<'a> Lower<'a> {
         let align4 = self.s.m.i32(4);
         let (local_group, prim, corner, culled, group_base) = if MESH_VS_INDEXED.get() {
             // indexed: the vertex itself; no primitive or corner (the plan has no output that
-            // needs them), and culled primitives are degenerate in the index buffer
-            let mv = self.s.m.i32(max_vertices);
-            let local_group = self.s.m.bin(e, Bin::UDiv, vid, mv);
-            let v = self.s.m.bin(e, Bin::URem, vid, mv);
+            // needs them), and culled primitives are degenerate in the index buffer.
+            // Indices are packed with power-of-two stride `max_vertices.next_power_of_two()`
+            // (<= 256, max ID <= 0x00FF_FFFF) so RDNA 1 decodes `(local_group, v)` in
+            // 1-cycle shift + mask instead of software UDiv/URem.
+            let stride = max_vertices.next_power_of_two();
+            let shift = stride.trailing_zeros();
+            let (local_group, v) = if shift == 0 {
+                (vid, k0)
+            } else {
+                let sh = self.s.m.i32(shift);
+                let mask = self.s.m.i32(stride - 1);
+                (
+                    self.s.m.bin(e, Bin::LShr, vid, sh),
+                    self.s.m.bin(e, Bin::And, vid, mask),
+                )
+            };
             self.flat = Some(v);
             let group_base = self.s.m.bin(e, Bin::Mul, local_group, gb);
             (local_group, k0, k0, self.s.m.bool(false), group_base)
@@ -10933,8 +10987,13 @@ impl<'a> Lower<'a> {
     fn mesh_ib_first_vertex(&mut self) -> V {
         let local_group = self.mesh_emu_vals().local_group;
         let mv = self.mesh_emu.as_ref().expect("mesh emu").max_vertices;
-        let mv = self.s.m.i32(mv);
-        self.s.m.bin(self.cur, Bin::Mul, local_group, mv)
+        let shift = mv.next_power_of_two().trailing_zeros();
+        if shift == 0 {
+            local_group
+        } else {
+            let sh = self.s.m.i32(shift);
+            self.s.m.bin(self.cur, Bin::Shl, local_group, sh)
+        }
     }
 
     /// The mesh vertex mode's index buffer (`u1` in `MESH_EMU_SPACE`): the triangle of primitive
@@ -20613,6 +20672,152 @@ impl<'a> Lower<'a> {
         self.end_guarded(live_at, &[]);
     }
 
+    fn mesh_compact_exit_block(&mut self) -> usize {
+        if let Some(bb) = self.mesh_compact_exit {
+            return bb;
+        }
+        let bb = self.s.m.new_block();
+        self.mesh_compact_exit = Some(bb);
+        bb
+    }
+
+    /// Workgroup-contiguous LDS compaction epilogue for multi-wave FastMesh compute shaders:
+    /// each wave stores its live triangle count (`WaveAllBitCount`) into LDS, thread 0 sums the
+    /// `W` waves and performs ONE single `InterlockedAdd` on `u1+0` for the entire meshlet, then
+    /// every live lane writes its triangle contiguously into `fast_arena` (`u0`).
+    fn emit_mesh_compact_lds_epilogue(&mut self) {
+        let Some(slot) = self.mesh_compact_slot else {
+            return;
+        };
+        let Some((lds_base, wave_size, num_waves)) = self.mesh_compact_lds else {
+            self.emit_mesh_compact_epilogue();
+            return;
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let void = self.s.t.void;
+        let zero = self.s.m.i32(0);
+        let three = self.s.m.i32(3);
+        let packed = self.s.m.load(c, slot);
+        let live = self.s.m.cmp(c, pred::SGE, packed, zero);
+
+        // Evaluated uniformly across all lanes in the wave (before live guard).
+        let lane_off = self.s.op(c, "wavePrefixOp", Attr::NoUnwind, i32t, 136, &[live]);
+        let wave_tris = self.s.op(c, "waveAllOp", Attr::NoUnwind, i32t, 135, &[live]);
+
+        let flat = self.mesh_thread();
+        let w_shift = self.s.m.i32(wave_size.trailing_zeros());
+        let w_mask = self.s.m.i32(wave_size - 1);
+        let wave_id = self.s.m.bin(c, Bin::LShr, flat, w_shift);
+        let lane_in_wave = self.s.m.bin(c, Bin::And, flat, w_mask);
+        let is_wave_lead = self.s.m.cmp(c, pred::EQ, lane_in_wave, zero);
+
+        let lds = self.s.lds();
+        let base_v = self.s.m.i32(lds_base);
+        let my_lds_idx = self.s.m.bin(c, Bin::Add, base_v, wave_id);
+
+        // Step A: each wave's lane 0 writes its live triangle count to LDS[base + wave_id].
+        let store_bb = self.s.m.new_block();
+        let sync1_bb = self.s.m.new_block();
+        self.s.m.terminate(c, Term::CondBr(is_wave_lead, store_bb, sync1_bb));
+        let my_store_ptr = self.s.m.element(store_bb, lds, my_lds_idx);
+        self.s.m.store(store_bb, my_store_ptr, wave_tris);
+        self.s.m.terminate(store_bb, Term::Br(sync1_bb));
+
+        // Barrier 1: wait for all waves in the meshlet to publish their triangle counts.
+        let mode = self.s.m.i32(MEETING_MODE);
+        self.s.op(sync1_bb, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+
+        // Step B: thread 0 computes prefix offsets over the W waves, executes ONE atomic add
+        // on `u1+0` for the whole meshlet, and writes each wave's starting index back to LDS.
+        let is_t0 = self.s.m.cmp(sync1_bb, pred::EQ, flat, zero);
+        let t0_bb = self.s.m.new_block();
+        let sync2_bb = self.s.m.new_block();
+        self.s.m.terminate(sync1_bb, Term::CondBr(is_t0, t0_bb, sync2_bb));
+
+        let mut prefixes = Vec::with_capacity(num_waves as usize);
+        let mut total_tris = zero;
+        for wi in 0..num_waves {
+            let idx_v = self.s.m.i32(lds_base + wi);
+            let p_w = self.s.m.element(t0_bb, lds, idx_v);
+            let cnt = self.s.m.load(t0_bb, p_w);
+            prefixes.push(total_tris);
+            total_tris = if wi == 0 {
+                cnt
+            } else {
+                self.s.m.bin(t0_bb, Bin::Add, total_tris, cnt)
+            };
+        }
+
+        let has_any = self.s.m.cmp(t0_bb, pred::IUGT, total_tris, zero);
+        let t0_atomic_bb = self.s.m.new_block();
+        self.s.m.terminate(t0_bb, Term::CondBr(has_any, t0_atomic_bb, sync2_bb));
+
+        let arena = self.s.emu_uav_handle();
+        let hdr = self.s.emu_uav1_handle();
+        let undef_i = self.s.m.undef(i32t);
+        let group_indices = self.s.m.bin(t0_atomic_bb, Bin::Mul, total_tris, three);
+        let old_idx = self.s.op(
+            t0_atomic_bb,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[hdr, zero, zero, undef_i, undef_i, group_indices],
+        );
+        let k8 = self.s.m.i32(8);
+        let start_ret = self.s.raw_buffer_load_i32(t0_atomic_bb, hdr, k8, 1, 4, true);
+        let start_idx = self.s.m.extract(t0_atomic_bb, start_ret, 0);
+        let group_base = self.s.m.bin(t0_atomic_bb, Bin::Add, start_idx, old_idx);
+        for (wi, &pref) in prefixes.iter().enumerate() {
+            let w_base = if wi == 0 {
+                group_base
+            } else {
+                let w_off = self.s.m.bin(t0_atomic_bb, Bin::Mul, pref, three);
+                self.s.m.bin(t0_atomic_bb, Bin::Add, group_base, w_off)
+            };
+            let idx_v = self.s.m.i32(lds_base + wi as u32);
+            let p_w = self.s.m.element(t0_atomic_bb, lds, idx_v);
+            self.s.m.store(t0_atomic_bb, p_w, w_base);
+        }
+        self.s.m.terminate(t0_atomic_bb, Term::Br(sync2_bb));
+
+        // Barrier 2: wait for thread 0 to publish per-wave base offsets.
+        self.s.op(sync2_bb, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+
+        // Step C: live lanes scatter triangles contiguously into `fast_arena` (`u0`).
+        self.cur = sync2_bb;
+        let live_at = self.begin_guarded(Some(live));
+        let first = self.mesh_ib_first_vertex();
+        let lc = self.cur;
+        let my_read_ptr = self.s.m.element(lc, lds, my_lds_idx);
+        let wave_base = self.s.m.load(lc, my_read_ptr);
+        let lane_idx = self.s.m.bin(lc, Bin::Mul, lane_off, three);
+        let dst_idx = self.s.m.bin(lc, Bin::Add, wave_base, lane_idx);
+        let k2 = self.s.m.i32(2);
+        let store_addr = self.s.m.bin(lc, Bin::Shl, dst_idx, k2);
+        let mask = self.s.m.i32(super::corner_index_mask());
+        let mut tri = [first; 3];
+        for (k, out) in tri.iter_mut().enumerate() {
+            let shift = self.s.m.i32(10 * k as u32);
+            let i = self.s.m.bin(lc, Bin::LShr, packed, shift);
+            let i = self.s.m.bin(lc, Bin::And, i, mask);
+            *out = self.s.m.bin(lc, Bin::Add, first, i);
+        }
+        let k4 = self.s.m.i32(4);
+        let mask3 = self.s.m.i8(0b111);
+        self.s.op(
+            lc,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[arena, store_addr, undef_i, tri[0], tri[1], tri[2], undef_i, mask3, k4],
+        );
+        self.s.flags |= flags::WAVE_OPS;
+        self.end_guarded(live_at, &[]);
+    }
+
     fn store_mesh_emu_outputs(
         &mut self,
         guard: Option<V>,
@@ -20941,10 +21146,14 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                if self.mesh_compact_slot.is_some() {
-                    self.emit_mesh_compact_epilogue();
+                if self.mesh_compact_lds.is_some() {
+                    Term::Br(self.mesh_compact_exit_block())
+                } else {
+                    if self.mesh_compact_slot.is_some() {
+                        self.emit_mesh_compact_epilogue();
+                    }
+                    Term::Ret
                 }
-                Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -21080,7 +21289,12 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        if self.mesh_compact_lds.is_some() {
+            let exit = self.mesh_compact_exit_block();
+            self.s.m.terminate(a, Term::Br(exit));
+        } else {
+            self.s.m.terminate(a, Term::Ret);
+        }
         self.abort = Some(a);
         a
     }
