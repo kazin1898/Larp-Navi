@@ -146,6 +146,11 @@ pub(crate) struct Shadow {
     /// objects (`uploaded`) and non-readback taken buffers (`taken`), when
     /// `LARP_OWNED_MAPPED` is active. Bypasses host staging + Copy Queue.
     direct_mapped: Option<DirectMapped>,
+    /// Per-4 KiB-page 128-bit content hashes of the bytes last queued to the
+    /// copy queue for `bufobj` (`uploaded.is_some()`), enabling zero-L3-thrash
+    /// sparse uploads (~60 KiB total metadata vs 44 MiB snapshots). Empty means
+    /// no valid baseline (next upload sends the whole buffer).
+    sent_sums: Mutex<Vec<u128>>,
 }
 
 /// CPU-visible VRAM write state for a `GPU_UPLOAD`-backed `bufobj` or
@@ -282,21 +287,116 @@ fn allocate_direct_mapped_buffer(size: u64) -> Option<(ID3D12Resource, usize)> {
     }
 }
 
-/// Logs `LARP_OWNED_MAPPED` direct-write & dirty-diff statistics when `LARP_CARD_TIMES=1`.
+/// Logs `LARP_OWNED_MAPPED` direct-write & copy-queue page-hash skip statistics
+/// when `LARP_CARD_TIMES=1`.
 pub(crate) fn report_direct_mapped(frames: f64) {
     let counts: [u64; 5] = std::array::from_fn(|i| DIRECT_STATS[i].swap(0, Ordering::Relaxed));
-    if !crate::cardzones::times() || frames <= 0.0 || counts[0] == 0 {
+    let ph: [u64; 4] = std::array::from_fn(|i| PAGE_HASH_STATS[i].swap(0, Ordering::Relaxed));
+    if !crate::cardzones::times() || frames <= 0.0 {
         return;
     }
-    let uploads = counts[0] as f64 / frames;
-    let diffed = counts[1] as f64 / frames;
-    let total_mb = counts[2] as f64 / (1024.0 * 1024.0) / frames;
-    let written_mb = counts[3] as f64 / (1024.0 * 1024.0) / frames;
-    let skipped_mb = counts[4] as f64 / (1024.0 * 1024.0) / frames;
-    let cache_mb = DIRECT_CACHE_BYTES.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
-    tracing::info!(
-        "direct GPU_UPLOAD/frame: {uploads:.1} writes ({diffed:.1} diffed), {total_mb:.2} MB src -> {written_mb:.2} MB BAR0 ({skipped_mb:.2} MB skipped); diff cache {cache_mb:.1} MiB"
-    );
+    if counts[0] > 0 {
+        let uploads = counts[0] as f64 / frames;
+        let diffed = counts[1] as f64 / frames;
+        let total_mb = counts[2] as f64 / (1024.0 * 1024.0) / frames;
+        let written_mb = counts[3] as f64 / (1024.0 * 1024.0) / frames;
+        let skipped_mb = counts[4] as f64 / (1024.0 * 1024.0) / frames;
+        let cache_mb = DIRECT_CACHE_BYTES.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            "direct GPU_UPLOAD/frame: {uploads:.1} writes ({diffed:.1} diffed), {total_mb:.2} MB src -> {written_mb:.2} MB BAR0 ({skipped_mb:.2} MB skipped); diff cache {cache_mb:.1} MiB"
+        );
+    }
+    if ph[0] > 0 {
+        let objs = ph[0] as f64 / frames;
+        let fully_skipped = ph[1] as f64 / frames;
+        let src_mb = ph[2] as f64 / (1024.0 * 1024.0) / frames;
+        let sent_mb = ph[3] as f64 / (1024.0 * 1024.0) / frames;
+        let skip_pct = if ph[2] > 0 {
+            100.0 * (ph[2].saturating_sub(ph[3])) as f64 / ph[2] as f64
+        } else {
+            0.0
+        };
+        tracing::info!(
+            "page_hash_copy/frame: {objs:.1} bufobj ({fully_skipped:.1} wholly skipped), {src_mb:.2} MB src -> {sent_mb:.2} MB staged ({skip_pct:.1}% skipped)"
+        );
+    }
+}
+
+/// `[0]`: bufobj uploads checked, `[1]`: bufobj uploads wholly skipped (0 dirty pages),
+/// `[2]`: total source bytes checked, `[3]`: total dirty bytes staged to Copy Queue.
+static PAGE_HASH_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+const PAGE_HASH_SIZE: usize = 4096;
+const PAGE_HASH_CHUNK: usize = 16 << 10;
+const MAX_OWNED_REGIONS: usize = 64;
+
+/// Fast 128-bit content hash for a single `<= 4 KiB` page. Uses hardware
+/// AES-NI 4-lane folding (~15 ns per 4 KiB page) when available, with `blake3`
+/// fallback on CPUs without AES-NI.
+#[inline]
+fn hash_page_128(page: &[u8]) -> u128 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("aes") {
+            // SAFETY: AES-NI presence verified above.
+            return unsafe { hash_page_128_aes(page) };
+        }
+    }
+    let h = blake3::hash(page);
+    let b = h.as_bytes();
+    u128::from_le_bytes([
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ])
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes")]
+unsafe fn hash_page_128_aes(page: &[u8]) -> u128 {
+    use std::arch::x86_64::*;
+    // SAFETY: caller verified AES-NI; every pointer load stays within `page[..page.len()]`.
+    unsafe {
+        let len_u64 = page.len() as u64;
+        let mut s0 = _mm_set_epi64x(0x9E37_79B9_7F4A_7C15u64 as i64, (0xBF58_476D_1CE4_E5B9u64 ^ len_u64) as i64);
+        let mut s1 = _mm_set_epi64x(0x94D0_49BB_1331_11EBu64 as i64, 0xD6E8_FEB8_6659_FD93u64 as i64);
+        let mut s2 = _mm_set_epi64x(0xA076_1D64_78BD_642Fu64 as i64, 0xE703_7ED1_A0B4_28DBu64 as i64);
+        let mut s3 = _mm_set_epi64x(0x8EBC_6AF0_9C88_C6E3u64 as i64, 0x5899_65CC_7537_4CC3u64 as i64);
+        let mut ptr = page.as_ptr();
+        let mut rem = page.len();
+        while rem >= 64 {
+            let v0 = _mm_loadu_si128(ptr as *const __m128i);
+            let v1 = _mm_loadu_si128(ptr.add(16) as *const __m128i);
+            let v2 = _mm_loadu_si128(ptr.add(32) as *const __m128i);
+            let v3 = _mm_loadu_si128(ptr.add(48) as *const __m128i);
+            s0 = _mm_aesenc_si128(s0, v0);
+            s1 = _mm_aesenc_si128(s1, v1);
+            s2 = _mm_aesenc_si128(s2, v2);
+            s3 = _mm_aesenc_si128(s3, v3);
+            ptr = ptr.add(64);
+            rem -= 64;
+        }
+        while rem >= 16 {
+            let v = _mm_loadu_si128(ptr as *const __m128i);
+            s0 = _mm_aesenc_si128(s0, v);
+            ptr = ptr.add(16);
+            rem -= 16;
+        }
+        if rem > 0 {
+            let mut tail = [0u8; 16];
+            std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), rem);
+            let v = _mm_loadu_si128(tail.as_ptr() as *const __m128i);
+            s1 = _mm_aesenc_si128(s1, v);
+        }
+        let m0 = _mm_aesenc_si128(s0, s2);
+        let m1 = _mm_aesenc_si128(s1, s3);
+        let mut out = _mm_aesenc_si128(m0, m1);
+        let k = _mm_set_epi64x(0x517C_C1B7_2722_0A95u64 as i64, (len_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15)) as i64);
+        out = _mm_aesenc_si128(out, k);
+        out = _mm_aesenc_si128(out, m0);
+        out = _mm_aesenc_si128(out, m1);
+        let mut bytes = [0u8; 16];
+        _mm_storeu_si128(bytes.as_mut_ptr() as *mut __m128i, out);
+        u128::from_le_bytes(bytes)
+    }
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2434,6 +2534,7 @@ impl Shadow {
             held: Default::default(),
             slab: None,
             direct_mapped: None,
+            sent_sums: Mutex::new(Vec::new()),
         }
     }
 
@@ -4383,15 +4484,26 @@ pub(crate) enum Upload {
     Readback,
 }
 
+/// One contiguous staging-to-copy byte range inside an [`OwnedSend`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct OwnedRegion {
+    /// Byte offset inside [`OwnedSend::upload`].
+    pub(crate) offset: u64,
+    /// Byte offset inside [`OwnedSend::copy`].
+    pub(crate) at: u64,
+    /// Number of bytes to copy.
+    pub(crate) len: u64,
+}
+
 /// An upload of title memory to a copy in the card's memory, waiting for
-/// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
+/// the next submission ([`owned_sends`]): the caller copies each region in
+/// `regions` from `offset` in `upload` to `at` in `copy` ahead of the
 /// submission's lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
-    pub(crate) offset: u64,
-    pub(crate) len: u64,
+    pub(crate) regions: Vec<OwnedRegion>,
+    pub(crate) total_len: u64,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -4503,9 +4615,11 @@ fn direct_write(shadow: &Shadow, why: Upload, open_lock: bool) {
         crate::host::read_title(src_addr as *const u8, dst_buf)
     };
 
-    // Promote repeatedly written buffers (or open-lock rings immediately) into
-    // bounded CPU-side diffing when size is within [4 KiB, 4 MiB].
-    if state.last.is_none()
+    // Promote repeatedly written buffer objects (`shadow.uploaded.is_some()` only!
+    // Never diff `taken` buffers because shaders rewrite them in place on the GPU)
+    // into bounded CPU-side diffing when size is within [4 KiB, 4 MiB].
+    if shadow.uploaded.is_some()
+        && state.last.is_none()
         && (open_lock || state.writes >= 3)
         && (DIRECT_DIFF_MIN_BYTES..=DIRECT_DIFF_MAX_BYTES).contains(&len)
         && try_reserve_direct_cache(len as u64)
@@ -4673,53 +4787,161 @@ fn owned_upload_held(
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
     // SAFETY: the upload memory's mapping, `len` bytes at least.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
-    match &shadow.uploaded {
-        Some(object) => {
-            let why = match why {
-                Upload::First => crate::bufobj::Sent::First,
-                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+    if let Some(object) = &shadow.uploaded {
+        let sent_why = match why {
+            Upload::First => crate::bufobj::Sent::First,
+            Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+        };
+        if len > 0 && len <= crate::staging::ARENA_PIECE_MOST && arena.is_some() {
+            let len_usize = len as usize;
+            let num_pages = len_usize.div_ceil(PAGE_HASH_SIZE);
+            let known_committed = crate::regions::in_committed_heap(shadow.start as usize, len_usize);
+            let read_chunk = |src_addr: usize, dst_buf: &mut [u8]| -> bool {
+                if known_committed && crate::safecopy::copy_known(src_addr as *const u8, dst_buf.as_mut_ptr(), dst_buf.len()) {
+                    return true;
+                }
+                crate::host::read_title(src_addr as *const u8, dst_buf)
             };
-            // Diagnostics builds' check hashes what goes up: read beside,
-            // not from the upload memory (write-combined).
+            let mut scratch = [0u8; PAGE_HASH_CHUNK];
             #[cfg(feature = "diagnostics")]
-            {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                into.copy_from_slice(&beside);
-                crate::bufobj::sent(object, why, &beside);
+            let mut diag_whole = vec![0u8; len_usize];
+            let mut sums = shadow.sent_sums.lock().unwrap_or_else(|e| e.into_inner());
+            let have_sums = sums.len() == num_pages;
+            if !have_sums {
+                sums.clear();
+                sums.resize(num_pages, 0);
             }
+            let mut regions: Vec<OwnedRegion> = Vec::new();
+            let mut staged_pos: usize = 0;
+            let mut read_failed = false;
+            let mut chunk_off: usize = 0;
+            while chunk_off < len_usize {
+                let chunk_n = (len_usize - chunk_off).min(PAGE_HASH_CHUNK);
+                let chunk = &mut scratch[..chunk_n];
+                if !read_chunk(shadow.start as usize + chunk_off, chunk) {
+                    read_failed = true;
+                    break;
+                }
+                #[cfg(feature = "diagnostics")]
+                diag_whole[chunk_off..chunk_off + chunk_n].copy_from_slice(chunk);
+                let mut in_chunk = 0usize;
+                while in_chunk < chunk_n {
+                    let p_off = chunk_off + in_chunk;
+                    let p_idx = p_off / PAGE_HASH_SIZE;
+                    let p_len = (chunk_n - in_chunk).min(PAGE_HASH_SIZE);
+                    let page = &chunk[in_chunk..in_chunk + p_len];
+                    let sum = hash_page_128(page);
+                    let changed = !have_sums || sums[p_idx] != sum || regions.len() >= MAX_OWNED_REGIONS;
+                    if changed {
+                        sums[p_idx] = sum;
+                        into[staged_pos..staged_pos + p_len].copy_from_slice(page);
+                        let reg_off = offset + staged_pos as u64;
+                        let reg_at = p_off as u64;
+                        let reg_len = p_len as u64;
+                        if let Some(last) = regions.last_mut()
+                            && last.at + last.len == reg_at
+                            && last.offset + last.len == reg_off
+                        {
+                            last.len += reg_len;
+                        } else {
+                            regions.push(OwnedRegion { offset: reg_off, at: reg_at, len: reg_len });
+                        }
+                        staged_pos += p_len;
+                    }
+                    in_chunk += p_len;
+                }
+                chunk_off += chunk_n;
+            }
+            if read_failed {
+                sums.clear();
+                drop(sums);
+                into.fill(0);
+                #[cfg(feature = "diagnostics")]
+                {
+                    diag_whole.fill(0);
+                    crate::bufobj::sent(object, sent_why, &diag_whole);
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                crate::bufobj::sent(object, sent_why, into);
+                sends.sends.push(OwnedSend {
+                    copy: shadow.clone(),
+                    upload,
+                    regions: vec![OwnedRegion { offset, at: 0, len }],
+                    total_len: len,
+                    arena,
+                });
+                OWNED_WAITING.store(true, Ordering::Release);
+                return;
+            }
+            drop(sums);
+            sends.staging.give_back(arena, offset, len, staged_pos as u64);
+            PAGE_HASH_STATS[0].fetch_add(1, Ordering::Relaxed);
+            if regions.is_empty() {
+                PAGE_HASH_STATS[1].fetch_add(1, Ordering::Relaxed);
+            }
+            PAGE_HASH_STATS[2].fetch_add(len, Ordering::Relaxed);
+            PAGE_HASH_STATS[3].fetch_add(staged_pos as u64, Ordering::Relaxed);
+            #[cfg(feature = "diagnostics")]
+            crate::bufobj::sent(object, sent_why, &diag_whole);
             #[cfg(not(feature = "diagnostics"))]
-            {
-                if !crate::host::read_title(shadow.start as *const u8, into) {
-                    into.fill(0);
-                }
-                crate::bufobj::sent(object, why, into);
+            crate::bufobj::sent(object, sent_why, &into[..staged_pos]);
+            if regions.is_empty() {
+                return;
             }
+            sends.sends.push(OwnedSend {
+                copy: shadow.clone(),
+                upload,
+                regions,
+                total_len: staged_pos as u64,
+                arena,
+            });
+            OWNED_WAITING.store(true, Ordering::Release);
+            return;
         }
-        None => {
-            // A readback object: what goes up is what the layer left on the
-            // card, hashed beside (the upload memory is write-combined).
-            if let Some(rb) = &shadow.readback {
-                let mut beside = vec![0u8; len as usize];
-                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
-                    beside.fill(0);
-                }
-                into.copy_from_slice(&beside);
-                crate::copyback::readbacks::sent_up(rb, &beside);
-            } else if !crate::host::read_title(shadow.start as *const u8, into) {
-                // A page not readable reads as zeros.
+        // Fallback for > 4 MiB own-buffer objects or 0-len objects.
+        #[cfg(feature = "diagnostics")]
+        {
+            let mut beside = vec![0u8; len as usize];
+            if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                beside.fill(0);
+            }
+            into.copy_from_slice(&beside);
+            crate::bufobj::sent(object, sent_why, &beside);
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            if !crate::host::read_title(shadow.start as *const u8, into) {
                 into.fill(0);
             }
-            if !matches!(why, Upload::Readback) {
-                let i = why as usize * 2;
-                OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
-                OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
+            crate::bufobj::sent(object, sent_why, into);
+        }
+    } else {
+        // A readback object or taken buffer: never page-hash skip because the GPU
+        // may write these buffers in place.
+        if let Some(rb) = &shadow.readback {
+            let mut beside = vec![0u8; len as usize];
+            if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                beside.fill(0);
             }
+            into.copy_from_slice(&beside);
+            crate::copyback::readbacks::sent_up(rb, &beside);
+        } else if !crate::host::read_title(shadow.start as *const u8, into) {
+            // A page not readable reads as zeros.
+            into.fill(0);
+        }
+        if !matches!(why, Upload::Readback) {
+            let i = why as usize * 2;
+            OWNED_UPLOADS[i].fetch_add(1, Ordering::Relaxed);
+            OWNED_UPLOADS[i + 1].fetch_add(len, Ordering::Relaxed);
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend {
+        copy: shadow.clone(),
+        upload,
+        regions: vec![OwnedRegion { offset, at: 0, len }],
+        total_len: len,
+        arena,
+    });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4742,6 +4964,30 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
         s.staging.taken(send.arena, number);
     }
     sends
+}
+
+/// Drains only non-readback uploads (`bufobj` and non-readback `taken`,
+/// which go to the copy queue) for early dispatch at the start of `submit`,
+/// leaving readback uploads queued for the graphics-queue pass.
+pub(crate) fn owned_sends_non_readback(number: u64) -> Vec<OwnedSend> {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.sends.is_empty() {
+        OWNED_WAITING.store(false, Ordering::Release);
+        return Vec::new();
+    }
+    let mut taken_out = Vec::new();
+    let mut remain = Vec::new();
+    for send in std::mem::take(&mut s.sends) {
+        if send.copy.readback().is_some() {
+            remain.push(send);
+        } else {
+            s.staging.taken(send.arena, number);
+            taken_out.push(send);
+        }
+    }
+    s.sends = remain;
+    OWNED_WAITING.store(!s.sends.is_empty(), Ordering::Release);
+    taken_out
 }
 
 fn insert_entry<S>(
@@ -6557,5 +6803,28 @@ mod retire_tests {
         // 3. Second call with same `src` is a complete no-op.
         let w2 = unsafe { diff_and_copy_chunk(&src, &mut last, dst.as_mut_ptr()) };
         assert_eq!(w2, 0);
+    }
+
+    #[test]
+    fn hash_page_128_detects_single_bit_and_length_changes() {
+        use super::hash_page_128;
+        let mut page = vec![0x3Cu8; 4096];
+        let h0 = hash_page_128(&page);
+        assert_eq!(h0, hash_page_128(&page));
+        // Single bit flip in every region (start, middle, end).
+        for &idx in &[0usize, 15, 16, 63, 64, 2048, 4095] {
+            page[idx] ^= 1;
+            let h1 = hash_page_128(&page);
+            assert_ne!(h0, h1, "bit flip at {idx} must change page hash");
+            page[idx] ^= 1;
+            assert_eq!(h0, hash_page_128(&page));
+        }
+        // Short tail pages of distinct lengths / contents must hash distinctly.
+        let s1 = [0x11u8; 77];
+        let mut s2 = [0x11u8; 77];
+        s2[76] ^= 0x80;
+        let s3 = [0x11u8; 78];
+        assert_ne!(hash_page_128(&s1), hash_page_128(&s2));
+        assert_ne!(hash_page_128(&s1), hash_page_128(&s3));
     }
 }

@@ -32,7 +32,7 @@ use crate::host::host;
 /// Bytes of an upload arena.
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
-const ARENA_PIECE_MOST: u64 = 4 << 20;
+pub(crate) const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
 /// Cap idle spare upload arenas so streaming bursts do not retain unbounded upload memory (64 MiB max).
 const MAX_IDLE_ARENAS: usize = 4;
@@ -199,6 +199,27 @@ impl Staging {
             let usage = &mut self.arenas[i].as_mut().unwrap().usage;
             usage.waiting = usage.waiting.saturating_sub(1);
             usage.sent_in = usage.sent_in.max(number);
+        }
+    }
+
+    /// Returns the unused tail of the most recently cut arena piece (called
+    /// under the same `Staging` lock before any subsequent cut). When
+    /// `used_len == 0`, also undoes the `waiting` count because no send will
+    /// be queued for this piece.
+    pub(crate) fn give_back(&mut self, arena: Option<usize>, piece_offset: u64, orig_len: u64, used_len: u64) {
+        let Some(i) = arena else {
+            return;
+        };
+        let Some(a) = self.arenas.get_mut(i).and_then(Option::as_mut) else {
+            return;
+        };
+        let orig_piece = orig_len.max(1).next_multiple_of(16);
+        let used_piece = if used_len == 0 { 0 } else { used_len.next_multiple_of(16) };
+        if self.current == Some(i) && a.used == piece_offset.saturating_add(orig_piece) && used_piece <= orig_piece {
+            a.used = piece_offset + used_piece;
+        }
+        if used_len == 0 {
+            a.usage.waiting = a.usage.waiting.saturating_sub(1);
         }
     }
 

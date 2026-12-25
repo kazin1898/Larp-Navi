@@ -8814,14 +8814,17 @@ impl Host {
                 if general_count > 0 {
                     let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(general_count);
                     for send in &up {
-                        copies.push(CopyRef {
-                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                            to: &send.copy.buffer,
-                            from: &send.upload,
-                            offset: send.offset,
-                            at: 0,
-                            len: send.len,
-                        });
+                        let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                        for r in &send.regions {
+                            copies.push(CopyRef {
+                                class,
+                                to: &send.copy.buffer,
+                                from: &send.upload,
+                                offset: r.offset,
+                                at: r.at,
+                                len: r.len,
+                            });
+                        }
                     }
                     if let Some((ref queued, ref buffer)) = heap {
                         for q in queued {
@@ -8873,14 +8876,17 @@ impl Host {
                     });
                 }
                 for send in &up {
-                    copies.push(CopyRef {
-                        class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                        to: &send.copy.buffer,
-                        from: &send.upload,
-                        offset: send.offset,
-                        at: 0,
-                        len: send.len,
-                    });
+                    let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                    for r in &send.regions {
+                        copies.push(CopyRef {
+                            class,
+                            to: &send.copy.buffer,
+                            from: &send.upload,
+                            offset: r.offset,
+                            at: r.at,
+                            len: r.len,
+                        });
+                    }
                 }
                 if let Some((ref queued, ref buffer)) = heap {
                     for q in queued {
@@ -8908,7 +8914,7 @@ impl Host {
                 Vec::with_capacity(up.len());
             for send in up {
                 if send.own_buffer() {
-                    retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                    retired_bytes = retired_bytes.saturating_add(send.total_len as usize);
                     retired_up.push(send.upload);
                 }
                 retired_shadows.push(send.copy);
@@ -8959,7 +8965,9 @@ impl Host {
                     list.ResourceBarrier(&legacy_barriers);
                 }
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    for r in &send.regions {
+                        list.CopyBufferRegion(&send.copy.buffer, r.at, &send.upload, r.offset, r.len);
+                    }
                 }
                 if let Some(list7) = &list7 {
                     let after = buffer_copy_barriers(
@@ -8991,7 +8999,7 @@ impl Host {
         let mut retired_bytes: usize = 0;
         for send in owned {
             if send.own_buffer() {
-                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_bytes = retired_bytes.saturating_add(send.total_len as usize);
                 retired_up.push(send.upload);
             }
             held.push(send.copy);
@@ -9010,17 +9018,20 @@ impl Host {
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
         if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                })
-                .collect();
+            let mut copies: Vec<CopyUp> = Vec::with_capacity(up.len());
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                for r in &send.regions {
+                    copies.push(CopyUp {
+                        class,
+                        to: send.copy.buffer.clone(),
+                        from: send.upload.clone(),
+                        offset: r.offset,
+                        at: r.at,
+                        len: r.len,
+                    });
+                }
+            }
             self.copy_send(number, &copies);
             // Until this submission has finished (it is counted started),
             // whose queue runs behind the copies: the copies they go into,
@@ -9065,7 +9076,9 @@ impl Host {
                 }
                 // In the order they were made: a later one holds later bytes.
                 for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
+                    for r in &send.regions {
+                        list.CopyBufferRegion(&send.copy.buffer, r.at, &send.upload, r.offset, r.len);
+                    }
                 }
                 if let Some(list7) = &list7 {
                     let after = buffer_copy_barriers(
@@ -9102,6 +9115,48 @@ impl Host {
             held.push(send.copy);
         }
         keep_small(number, (lease, list), held);
+    }
+
+    /// Dispatches non-readback `bufobj` and `taken` copy-queue uploads at the
+    /// start of `submit` and immediately signals `copy_fence`, hiding Copy Queue
+    /// DMA behind CPU submission preparation (`AskOnce`/`Steps`/`CardBefore`).
+    fn early_owned_copy_send(&self, number: u64) {
+        let up = crate::shadow::owned_sends_non_readback(number);
+        if up.is_empty() {
+            return;
+        }
+        let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len());
+        for send in &up {
+            let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+            for r in &send.regions {
+                copies.push(CopyRef {
+                    class,
+                    to: &send.copy.buffer,
+                    from: &send.upload,
+                    offset: r.offset,
+                    at: r.at,
+                    len: r.len,
+                });
+            }
+        }
+        if !copies.is_empty() {
+            self.copy_send_on(false, number, &copies);
+            self.signal_copies();
+        }
+        drop(copies);
+        let mut retired_bytes: usize = 0;
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
+        for send in up {
+            if send.own_buffer() {
+                retired_bytes = retired_bytes.saturating_add(send.total_len as usize);
+                retired_up.push(send.upload);
+            }
+            retired_shadows.push(send.copy);
+        }
+        if !retired_up.is_empty() || !retired_shadows.is_empty() {
+            retire_release(retired_bytes, (retired_up, retired_shadows));
+        }
     }
 
     /// A list of the copy queue's for [`Host::copy_send`], open on one of
@@ -12128,6 +12183,37 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        // Early open-lock buffer-object uploads + queued copy-queue sends:
+        // start Copy Queue DMA immediately so it runs concurrently with
+        // AskOnce / Steps / CardBefore CPU prep (`wait_copy_fence` skips the
+        // GPU queue wait once `copy_fence` has completed).
+        {
+            let mut open_objects: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
+            for l in runs.iter() {
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::submitted(l);
+                let used = l.take_open_uses();
+                for object in used.iter().filter(|o| o.in_class()) {
+                    if open_objects.iter().any(|seen| std::sync::Arc::ptr_eq(seen, object)) {
+                        continue;
+                    }
+                    crate::bufobj::lock_event(object);
+                    if matches!(crate::shadow::object_written_open(object), crate::bufobj::Closed::Sent) {
+                        crate::bufobj::sent_at_submission(object.len as u64);
+                    }
+                    open_objects.push(std::sync::Arc::clone(object));
+                }
+                #[cfg(feature = "diagnostics")]
+                if !used.is_empty() {
+                    crate::bufobj::submitting(used);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::bufobj::check::sweep();
+            if crate::shadow::owned_sends_waiting() {
+                self.early_owned_copy_send(this_submission);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -12392,41 +12478,7 @@ impl Host {
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
         self.texture_send(this_submission, Some(&mut pre));
-        // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
-        // one while a write lock on it was open, against the lock now; and
-        // the check's sweep, once a frame.
-        // An object a list used under an open write lock: the title wrote
-        // the bytes the list reads before it recorded the use, and the
-        // close that would send them up has not come or comes later. Its
-        // bytes as they are now go up ahead of this submission, as the
-        // console's GPU reads them when the list runs.
-        // Each object goes up once a submission however many of its lists used it: every
-        // upload lands ahead of all of them and reads the same title memory.
-        let mut open_objects: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
-        for l in runs.iter() {
-            // Diagnostics: the list's uses of textures against the title's
-            // barriers, in the order of submission.
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::submitted(l);
-            let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if open_objects.iter().any(|seen| std::sync::Arc::ptr_eq(seen, object)) {
-                    continue;
-                }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written_open(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
-                open_objects.push(std::sync::Arc::clone(object));
-            }
-            #[cfg(feature = "diagnostics")]
-            if !used.is_empty() {
-                crate::bufobj::submitting(used);
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        crate::bufobj::check::sweep();
-        // Taken buffers' and buffer objects' bytes
+        // Readbacks, pieces, fed heap, and any late-arriving owned sends
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
