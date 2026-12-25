@@ -6429,6 +6429,15 @@ impl<'a> Lower<'a> {
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
+            } else if host_is_amd() && !x.native.wave64 {
+                // On AMD RDNA (dual-wave 32/64), leaving wave_size unset lets
+                // amdxc64.dll compile high-VGPR console Wave32 compute shaders
+                // (e.g. Gather_Classified_19 at 144 VGPRs) in Wave64, halving
+                // SIMD32 occupancy (3 vs 7 waves/SIMD). Keeping `wave_size_hint`
+                // preserves the original [tx, ty, tz] group dimensions without
+                // introducing flattened-index UDiv/URem math.
+                s.wave_size = Some(32);
+                s.wave_size_hint = true;
             }
         }
         let mut no_barrier = HashSet::new();
@@ -16262,8 +16271,19 @@ impl<'a> Lower<'a> {
             "v_cvt_pkrtz_f16_f32" => {
                 let (a, bb) = (f(self, 0)?, f(self, 1)?);
                 // (toward zero whatever MODE says)
-                let lo = self.f16_bits(a, true);
-                let hi = self.f16_bits(bb, true);
+                let mut lo = self.f16_bits(a, true);
+                let mut hi = self.f16_bits(bb, true);
+                if native_f16_enabled() {
+                    // Preserve `ZExt(i16 -> i32)` form so `opt.rs` packed half-word
+                    // extract cancellations keep downstream `v_pk_*_f16` in pure
+                    // `i16`/`half` SSA (2x-rate packed FP16 on RDNA 1).
+                    let i16t = self.s.m.int(16);
+                    let i32t = self.s.t.i32;
+                    let lo16 = self.s.m.cast(c, Cast::Trunc, lo, i16t);
+                    lo = self.s.m.cast(c, Cast::ZExt, lo16, i32t);
+                    let hi16 = self.s.m.cast(c, Cast::Trunc, hi, i16t);
+                    hi = self.s.m.cast(c, Cast::ZExt, hi16, i32t);
+                }
                 let sh = self.s.m.i32(16);
                 let hi = self.s.m.bin(c, Bin::Shl, hi, sh);
                 let r = self.s.m.bin(c, Bin::Or, lo, hi);

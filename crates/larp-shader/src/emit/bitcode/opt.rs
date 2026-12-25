@@ -1731,7 +1731,7 @@ impl Module {
 
     /// Recognise the two-instruction forms of a narrow bitfield extract.
     /// Keep the operation in the same block and preserve its i32 result.
-    fn bitfield_extract(&mut self, i: u32) -> Option<(u32, u32, V, V)> {
+    fn bitfield_extract(&mut self, i: u32, mul_operand: &[bool]) -> Option<(u32, u32, V, V)> {
         if self.int_bits(self.insts[i as usize].ty) != Some(32) {
             return None;
         }
@@ -1764,6 +1764,12 @@ impl Module {
                 if l == 0 || r < l {
                     return None;
                 }
+                // Preserve `AShr(Shl(x, 8), 8)` when feeding `Bin::Mul` so AMDGPU
+                // lowers `v_mul_i32_i24`/`v_mad_i32_i24` at full rate (4x faster than
+                // quarter-rate `v_mul_lo_u32` on RDNA 1) instead of opaque `Ibfe`.
+                if right == Bin::AShr && l == 8 && r == 8 && mul_operand.get(i as usize).copied().unwrap_or(false) {
+                    return None;
+                }
                 let opcode = if right == Bin::AShr { 51 } else { 52 };
                 Some((opcode, 32 - r, self.i32(r - l), value))
             }
@@ -1771,8 +1777,8 @@ impl Module {
         }
     }
 
-    fn fold_idiom(&mut self, i: u32, uniform: &[bool], changed: &mut bool) -> Option<V> {
-        if let Some((opcode, width, offset, value)) = self.bitfield_extract(i) {
+    fn fold_idiom(&mut self, i: u32, uniform: &[bool], mul_operand: &[bool], changed: &mut bool) -> Option<V> {
+        if let Some((opcode, width, offset, value)) = self.bitfield_extract(i, mul_operand) {
             let ty = self.int(32);
             let sig = self.func_ty(ty, vec![ty; 4]);
             let V::Func(f) = self.function("dx.op.tertiary.i32", sig, Some(Attr::ReadNone), false)
@@ -2377,7 +2383,7 @@ impl Module {
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, mul_operand: &[bool], changed: &mut bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -2869,12 +2875,29 @@ impl Module {
                         && self.u32_upper_bound(x, 4) <= (u32::MAX >> (ka as u32))
                     {
                         if ka == kb {
-                            return Some(x);
+                            // Keep explicit `& 0x00ff_ffff` for `v_mul_u32_u24` operands
+                            // unless LLVM trivially sees the 24-bit known-zero bits, so
+                            // RDNA 1 emits full-rate `v_mul_u32_u24` instead of quarter-rate `v_mul_lo_u32`.
+                            let keep_u24_mask = ka == 8
+                                && mul_operand.get(i as usize).copied().unwrap_or(false)
+                                && !match self.op_of(x) {
+                                    Some(&Op::Bin(Bin::And, _, m)) | Some(&Op::Bin(Bin::And, m, _)) => {
+                                        self.int_k(m).is_some_and(|(_, k)| k <= 0x00FF_FFFF)
+                                    }
+                                    Some(&Op::Bin(Bin::LShr, _, s)) => {
+                                        self.int_k(s).is_some_and(|(_, k)| k >= 8)
+                                    }
+                                    _ => self.int_k(x).is_some_and(|(_, k)| k <= 0x00FF_FFFF),
+                                };
+                            if !keep_u24_mask {
+                                return Some(x);
+                            }
+                        } else {
+                            let diff = self.k(ty, 32, kb - ka);
+                            self.insts[i as usize].op = Op::Bin(Bin::LShr, x, diff);
+                            *changed = true;
+                            return None;
                         }
-                        let diff = self.k(ty, 32, kb - ka);
-                        self.insts[i as usize].op = Op::Bin(Bin::LShr, x, diff);
-                        *changed = true;
-                        return None;
                     }
                     if ka == kb {
                         let low = self.k(ty, bits, all >> kb);
@@ -3242,7 +3265,7 @@ impl Module {
                         let yes = self.bool(true);
                         self.insts[i as usize].op = Op::Bin(Bin::Xor, c, yes);
                         *changed = true;
-                        return self.simplify(i, changed);
+                        return self.simplify(i, mul_operand, changed);
                     }
                     if !self.is_undef(c) {
                         // `select(c, !c, f)` / `select(c, and(!c, x), f)` -> `and(!c, f)`
@@ -3267,7 +3290,7 @@ impl Module {
                         {
                             self.insts[i as usize].op = Op::Bin(Bin::And, not_c, f);
                             *changed = true;
-                            return self.simplify(i, changed);
+                            return self.simplify(i, mul_operand, changed);
                         }
                         // `select(c, t, !c)` / `select(c, t, or(!c, x))` -> `or(t, !c)`
                         // (zero-alloc: `!c` already exists).
@@ -3291,7 +3314,7 @@ impl Module {
                         {
                             self.insts[i as usize].op = Op::Bin(Bin::Or, t, not_c);
                             *changed = true;
-                            return self.simplify(i, changed);
+                            return self.simplify(i, mul_operand, changed);
                         }
                     }
                     if f_false && !self.is_undef(t) {
@@ -3300,7 +3323,7 @@ impl Module {
                         }
                         self.insts[i as usize].op = Op::Bin(Bin::And, c, t);
                         *changed = true;
-                        return self.simplify(i, changed);
+                        return self.simplify(i, mul_operand, changed);
                     }
                     if t_true && !self.is_undef(f) {
                         if f == c {
@@ -3308,7 +3331,7 @@ impl Module {
                         }
                         self.insts[i as usize].op = Op::Bin(Bin::Or, c, f);
                         *changed = true;
-                        return self.simplify(i, changed);
+                        return self.simplify(i, mul_operand, changed);
                     }
                 }
                 if self.types[ty.0 as usize] == TypeDef::Float
@@ -5416,6 +5439,17 @@ impl Module {
             Enter(usize),
             Leave(usize, usize, usize, usize, usize, usize),
         }
+        let mut mul_operand = vec![false; self.insts.len()];
+        for inst in &self.insts {
+            if let Op::Bin(Bin::Mul, a, b) = inst.op {
+                if let V::Inst(idx) = a {
+                    mul_operand[idx as usize] = true;
+                }
+                if let V::Inst(idx) = b {
+                    mul_operand[idx as usize] = true;
+                }
+            }
+        }
         let mut steps = vec![Step::Enter(0)];
         while let Some(step) = steps.pop() {
             let b = match step {
@@ -5531,7 +5565,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, &mul_operand, &mut changed)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -5552,7 +5586,7 @@ impl Module {
                     continue;
                 }
                 if let Some(uniform) = &mut uniform {
-                    if let Some(v) = self.fold_idiom(i, uniform, &mut changed) {
+                    if let Some(v) = self.fold_idiom(i, uniform, &mul_operand, &mut changed) {
                         repl[i as usize] = Some(v);
                         changed = true;
                         continue;

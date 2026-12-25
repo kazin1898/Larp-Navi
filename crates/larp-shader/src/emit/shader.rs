@@ -360,6 +360,10 @@ pub(crate) struct Shader {
     pub threads: Option<[u32; 3]>,
     /// The wave size a compute shader requires (`WaveSize`).
     pub wave_size: Option<u32>,
+    /// True when `wave_size` is only a performance hint (e.g. Wave32 on AMD RDNA
+    /// for `!console_lanes` compute shaders) and does not require flattening
+    /// non-multiple-of-wave thread-group dimensions ([`Shader::flat_group`]).
+    pub wave_size_hint: bool,
     /// Thread-group shared memory, in dwords.
     pub lds_dwords: u32,
     lds: Option<V>,
@@ -381,6 +385,9 @@ impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
     pub fn flat_group(&self) -> bool {
+        if self.wave_size_hint {
+            return false;
+        }
         match (self.threads, self.wave_size, self.mesh) {
             (Some(t), Some(wave), None) => {
                 wave != 0 && t[0] % wave != 0 && t.iter().product::<u32>() % wave == 0
@@ -460,6 +467,7 @@ impl Shader {
             coherent_views: false,
             threads: None,
             wave_size: None,
+            wave_size_hint: false,
             lds_dwords: 0,
             lds: None,
             main,
