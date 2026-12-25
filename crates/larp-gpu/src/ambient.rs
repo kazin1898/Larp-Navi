@@ -357,7 +357,7 @@ fn held_now() -> [f32; 2] {
 fn steady_now() -> [f32; 2] {
     static ON: OnceLock<bool> = OnceLock::new();
     let on = *ON.get_or_init(|| !std::env::var("LARP_AMBIENT_STEADY").is_ok_and(|v| matches!(v.trim(), "0" | "off")));
-    let (lamp, settle) = if on { (20.0, 0.15) } else { (0.0, 1.0) };
+    let (lamp, settle): (f32, f32) = if on { (20.0, 0.15) } else { (0.0, 1.0) };
     [lamp, settle.clamp(0.01, 1.0)]
 }
 
@@ -373,7 +373,7 @@ fn memory_on() -> bool {
 /// How fast a part in view is renewed, how many times the room's light a
 /// point's may be (either way), and how many times it a lamp counts for.
 fn memory_now() -> [f32; 3] {
-    let [memory, span, glare] = if memory_on() { [0.15, 1.6, 16.0] } else { [0.0; 3] };
+    let [memory, span, glare]: [f32; 3] = if memory_on() { [0.15, 1.6, 16.0] } else { [0.0; 3] };
     [
         memory.clamp(0.0, 1.0),
         span,
