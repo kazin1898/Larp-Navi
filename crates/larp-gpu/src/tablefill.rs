@@ -123,19 +123,50 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     if layout == 0 {
         return None;
     }
-    let byte = |at: u64| -> u32 {
-        // SAFETY: a layout the title's fill or table object names, title
-        // data that lives as long as the program or the object using it.
-        u32::from(unsafe { ((layout + at) as *const u8).read() })
-    };
-    // SAFETY: as above, its slot count.
-    let count = u32::from(unsafe { ((layout + 8) as *const u16).read_unaligned() });
+    // SAFETY: a layout the title's fill or table object names, title data that
+    // lives as long as the program or the object using it. Bytes +8..+16 hold
+    // `count` (+8..+10) and all run counts (+10, +11, +12, +13, +15).
+    let header = unsafe { ((layout + 8) as *const u64).read_unaligned() };
+
+    const LAYOUT_CACHE_SLOTS: usize = 64;
+    struct CachedLayout {
+        layout: u64,
+        persistent: bool,
+        header: u64,
+        count: u32,
+        entries: Box<[u32]>,
+    }
+    thread_local! {
+        static LAYOUT_CACHE: std::cell::RefCell<Box<[Option<CachedLayout>]>> =
+            std::cell::RefCell::new((0..LAYOUT_CACHE_SLOTS).map(|_| None).collect::<Vec<_>>().into_boxed_slice());
+    }
+
+    let slot_idx = ((layout as usize) >> 5) & (LAYOUT_CACHE_SLOTS - 1);
+    let cached = LAYOUT_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        if let Some(entry) = &cache[slot_idx]
+            && entry.layout == layout
+            && entry.persistent == persistent
+            && entry.header == header
+        {
+            out.extend_from_slice(&entry.entries);
+            return Some(entry.count);
+        }
+        None
+    });
+    if let Some(count) = cached {
+        return Some(count);
+    }
+
+    let count = (header & 0xFFFF) as u32;
+    let byte = |at: u32| -> u32 { ((header >> ((at - 8) * 8)) & 0xFF) as u32 };
     // The runs as the title's code that fills such a table reads them.
     let runs = if persistent {
         [(SRV, byte(10) + byte(11)), (UAV, byte(12) + byte(13)), (CBV, byte(15))]
     } else {
         [(SRV, byte(11)), (UAV, byte(13)), (CBV, byte(15))]
     };
+    let start = out.len();
     let mut at = layout + 24;
     out.reserve(runs.iter().map(|r| r.1 as usize).sum());
     for (class, n) in runs {
@@ -159,6 +190,16 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             out.push(k | class << CLASS_SHIFT);
         }
     }
+    let slice = out[start..].to_vec().into_boxed_slice();
+    LAYOUT_CACHE.with(|cache| {
+        cache.borrow_mut()[slot_idx] = Some(CachedLayout {
+            layout,
+            persistent,
+            header,
+            count,
+            entries: slice,
+        });
+    });
     Some(count)
 }
 

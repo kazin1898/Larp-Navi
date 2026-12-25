@@ -177,12 +177,12 @@ impl Drop for DirectState {
     }
 }
 
-/// Global cap (32 MiB) on CPU-side diff snapshots for hot `GPU_UPLOAD` buffers
+/// Global cap (96 MiB) on CPU-side diff snapshots for hot `GPU_UPLOAD` buffers
 /// and open-lock rings so RAM stays bounded while eliminating unchanged BAR0 writes.
-const DIRECT_CACHE_LIMIT: u64 = 32 << 20;
+const DIRECT_CACHE_LIMIT: u64 = 96 << 20;
 const DIRECT_DIFF_MIN_BYTES: usize = 4 << 10;
 const DIRECT_DIFF_MAX_BYTES: usize = 4 << 20;
-const DIRECT_DIFF_CHUNK: usize = 64 << 10;
+const DIRECT_DIFF_CHUNK: usize = 128 << 10;
 const DIRECT_DIFF_STRIPE: usize = 256;
 
 static DIRECT_CACHE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -733,17 +733,24 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     })
 }
 
-/// Ranges in order, those that overlap or touch as one.
+/// Ranges in order, those that overlap or touch as one (coalesced in-place).
 pub(crate) fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (from, to) = ranges[read];
+        if from <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(to);
+        } else {
+            write += 1;
+            ranges[write] = (from, to);
         }
     }
-    out
+    ranges.truncate(write + 1);
+    ranges
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -4486,6 +4493,13 @@ fn direct_write(shadow: &Shadow, why: Upload, open_lock: bool) {
     state.writes = state.writes.saturating_add(1);
     let mut diffed = false;
     let written_bytes: usize;
+    let known_committed = crate::regions::in_committed_heap(shadow.start as usize, len);
+    let read_chunk = |src_addr: usize, dst_buf: &mut [u8]| -> bool {
+        if known_committed && crate::safecopy::copy_known(src_addr as *const u8, dst_buf.as_mut_ptr(), dst_buf.len()) {
+            return true;
+        }
+        crate::host::read_title(src_addr as *const u8, dst_buf)
+    };
 
     // Promote repeatedly written buffers (or open-lock rings immediately) into
     // bounded CPU-side diffing when size is within [4 KiB, 4 MiB].
@@ -4495,7 +4509,7 @@ fn direct_write(shadow: &Shadow, why: Upload, open_lock: bool) {
         && try_reserve_direct_cache(len as u64)
     {
         let mut snap = vec![0u8; len];
-        if !crate::host::read_title(shadow.start as *const u8, &mut snap) {
+        if !read_chunk(shadow.start as usize, &mut snap) {
             snap.fill(0);
         }
         // SAFETY: `dst` maps `len` writable WC bytes in `GPU_UPLOAD` VRAM.
@@ -4526,7 +4540,7 @@ fn direct_write(shadow: &Shadow, why: Upload, open_lock: bool) {
             while off < len {
                 let n = (len - off).min(DIRECT_DIFF_CHUNK);
                 let chunk = &mut scratch[..n];
-                if !crate::host::read_title((shadow.start as usize + off) as *const u8, chunk) {
+                if !read_chunk(shadow.start as usize + off, chunk) {
                     chunk.fill(0);
                 }
                 // SAFETY: `dst.add(off)` is valid for `n` writable WC bytes, `last[off..off + n]` matches `n`.
@@ -4550,7 +4564,7 @@ fn direct_write(shadow: &Shadow, why: Upload, open_lock: bool) {
         #[cfg(feature = "diagnostics")]
         {
             let mut beside = vec![0u8; len];
-            if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+            if !read_chunk(shadow.start as usize, &mut beside) {
                 beside.fill(0);
             }
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, len) };
@@ -4567,7 +4581,7 @@ fn direct_write(shadow: &Shadow, why: Upload, open_lock: bool) {
         {
             // SAFETY: `dst` maps `len` writable WC bytes in `GPU_UPLOAD` VRAM.
             let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
-            if !crate::host::read_title(shadow.start as *const u8, into) {
+            if !read_chunk(shadow.start as usize, into) {
                 into.fill(0);
             }
             wc_store_fence();

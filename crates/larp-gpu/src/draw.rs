@@ -568,6 +568,12 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Memoized per-list single dynamic slots created by [`State::view_entry`]
+    /// keyed by `(heap_key, view_i, view_generation, kind)`: stores
+    /// `(packed_word, needs_readable)` so repeated binds of the same view
+    /// within one command list reuse the dynamic slot without calling
+    /// `CreateShaderResourceView` again.
+    byte_views: crate::host::FastMap<(usize, u32, u32, u8), (u32, bool)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -950,6 +956,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.byte_views.clear();
         self.tables_gone = true;
     }
 }
@@ -2988,6 +2995,7 @@ impl State {
             lent,
             singles,
             list_views,
+            byte_views,
             tables_gone,
             upload_blocks,
             part,
@@ -3072,6 +3080,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        byte_views.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -4733,12 +4742,11 @@ impl State {
             Some((index, shadow)) => (*index, address.zip(shadow.clone())),
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
+                let Some(index) = self.single(key.0, host) else {
                     return false;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -9026,6 +9034,21 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
+        let kind_tag: u8 = match kind {
+            ResourceType::Srv => 0,
+            ResourceType::Uav => 1,
+            ResourceType::Cbv => 2,
+            _ => 3,
+        };
+        let cache_key = crate::descriptor::view_identity(handle).map(|(i, generation)| (heap_key, i, generation, kind_tag));
+        if let Some(key) = cache_key
+            && let Some(&(word, needs_readable)) = self.byte_views.get(&key)
+        {
+            if needs_readable && let Some(view) = crate::descriptor::view(handle) {
+                readable(list, kind, &view, None);
+            }
+            return Some(word);
+        }
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
@@ -9033,9 +9056,14 @@ impl State {
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
-        readable(list, kind, &view, None);
+        let steady = readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(pack_table_word(index, host))
+        let word = pack_table_word(index, host);
+        if let Some(key) = cache_key {
+            let needs_readable = !matches!(steady, Some(Steady::Any | Steady::Read | Steady::Held { .. }));
+            self.byte_views.insert(key, (word, needs_readable));
+        }
+        Some(word)
     }
 
     /// A list's entry for `view`, at a place the shader moves halves

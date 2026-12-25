@@ -1616,6 +1616,20 @@ pub(crate) fn view(handle: u64) -> Option<View> {
     view_at(i, generation)
 }
 
+/// Stable per-list identity `(i, generation)` for the view record at `handle`
+/// when it is safe to cache within a single command list (excludes `MIP`
+/// handles whose backing texture may upgrade between draws).
+pub(crate) fn view_identity(handle: u64) -> Option<(u32, u32)> {
+    if handle == 0 {
+        return None;
+    }
+    let [tag, i, generation] = read_record::<3>(handle);
+    if tag != VIEW_TAG || generation >> KIND_SHIFT == MIP {
+        return None;
+    }
+    Some((i, generation))
+}
+
 /// The address in the record words `i` and `generation`, if they name a
 /// view of placed memory whole ([`placed_words`]).
 pub(crate) fn placed_address(i: u32, generation: u32) -> Option<u64> {

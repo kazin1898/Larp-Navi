@@ -12186,13 +12186,21 @@ impl Host {
                     }
                 });
                 ranges.extend(spans.values().copied());
-                crate::watch::ask_once(ranges);
+                if ranges.is_empty() {
+                    crate::watch::ask_once_end();
+                } else {
+                    crate::watch::ask_once(ranges);
+                }
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
                 // submission now, the wait it would have had before its steps
                 // (only for the flights that write what it reads), and the
                 // asking again (the landing wrote title memory).
-                if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
+                if late
+                    && PLANNED.with(|p| !p.borrow().is_empty())
+                    && recheck_plan()
+                    && late_blocked(runs) == Some(WHY_READ)
+                {
                     let settling = std::time::Instant::now();
                     {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
@@ -12201,7 +12209,9 @@ impl Host {
                     let waited = settling.elapsed();
                     CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
                     settled += waited;
-                    crate::watch::ask_once(ranges);
+                    if !ranges.is_empty() {
+                        crate::watch::ask_once(ranges);
+                    }
                 }
                 // Behind flights: the title wrote memory that a flight's shaders
                 // may write too, and this submission refreshes it. The flights
@@ -12211,7 +12221,9 @@ impl Host {
                     let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_STALE);
                     settled += settling.elapsed();
-                    crate::watch::ask_once(ranges);
+                    if !ranges.is_empty() {
+                        crate::watch::ask_once(ranges);
+                    }
                 }
             });
         }
@@ -12381,7 +12393,8 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
-        let mut sent_objects = std::collections::HashSet::new();
+        let mut open_objects: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
+        let mut open_bytes: usize = 0;
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -12389,17 +12402,35 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                if open_objects.iter().any(|seen| std::sync::Arc::ptr_eq(seen, object)) {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written_open(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
+                open_bytes = open_bytes.saturating_add(object.len);
+                open_objects.push(std::sync::Arc::clone(object));
             }
             #[cfg(feature = "diagnostics")]
             if !used.is_empty() {
                 crate::bufobj::submitting(used);
+            }
+        }
+        if open_objects.len() >= 2 && open_bytes >= 256 * 1024 {
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = open_objects
+                .into_iter()
+                .map(|object| -> Box<dyn FnOnce() + Send> {
+                    Box::new(move || {
+                        if matches!(crate::shadow::object_written_open(&object), crate::bufobj::Closed::Sent) {
+                            crate::bufobj::sent_at_submission(object.len as u64);
+                        }
+                    })
+                })
+                .collect();
+            crate::shadow::wide_run(jobs);
+        } else {
+            for object in &open_objects {
+                if matches!(crate::shadow::object_written_open(object), crate::bufobj::Closed::Sent) {
+                    crate::bufobj::sent_at_submission(object.len as u64);
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
