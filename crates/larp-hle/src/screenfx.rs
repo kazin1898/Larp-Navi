@@ -224,6 +224,42 @@ unsafe extern "C" fn built(_rax: u64, back_to: *mut u64) {
     });
 }
 
+/// The title's update of the light its camera carries for the player:
+/// `if camera_light_enable > 0 && !lit { light it } else if lit { put it out }`.
+const CAMERA_LIGHT: usize = 0x0034_2020;
+/// `vmovss xmm0, [camera_light_enable]` and, from +0x12, `vucomiss xmm0, xmm1;
+/// jbe +9; test al, 1; jne +0xd`.
+const CAMERA_LIGHT_CODE: [u8; 8] = [0xc5, 0xfa, 0x10, 0x05, 0x10, 0x73, 0x80, 0x0a];
+const CAMERA_LIGHT_TEST: [u8; 10] = [0xc5, 0xf8, 0x2e, 0xc1, 0x76, 0x09, 0xa8, 0x01, 0x75, 0x0d];
+
+/// `LARP_CAMERA_LIGHT=0`: the light the camera carries is never lit. It lights
+/// the player as strongly as the hour's sun and sky do, wherever they are, and
+/// is meant to go under the traced light around them; without ray tracing a
+/// shaded porch or wall is far darker than that and the player glows white in
+/// front of it, more so while the exposure is still that of the sunlit street.
+/// Lamps, the sun and the light of the surroundings are untouched.
+///
+/// # Safety
+/// As [`install`], with the build checked.
+unsafe fn camera_light(base: usize) {
+    let off = std::env::var("LARP_CAMERA_LIGHT").is_ok_and(|v| matches!(v.trim(), "0" | "off"));
+    if !off {
+        return;
+    }
+    // SAFETY: the caller's promise; the bytes are checked before one is changed.
+    let done = unsafe {
+        callhook::patch_bytes(base + CAMERA_LIGHT, &CAMERA_LIGHT_CODE, &CAMERA_LIGHT_CODE).and_then(|()| {
+            let mut always = CAMERA_LIGHT_TEST;
+            always[4] = 0xeb;
+            callhook::patch_bytes(base + CAMERA_LIGHT + 0x12, &CAMERA_LIGHT_TEST, &always)
+        })
+    };
+    match done {
+        Ok(()) => tracing::info!("the camera's light on the player is left out (LARP_CAMERA_LIGHT=0)"),
+        Err(e) => tracing::warn!(error = %e, "the camera's light on the player stays: not the code expected"),
+    }
+}
+
 /// Redirects the call that builds the post-processing settings, if the image
 /// is build 1.0.2.1 (`blake3_hex`).
 ///
@@ -234,6 +270,8 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
         tracing::warn!("screen effects: not for this build, the vignette, film grain and lens flares options do nothing");
         return;
     }
+    // SAFETY: the caller's promise.
+    unsafe { camera_light(base) };
     let stub = match callhook::after_stub(built) {
         Ok(stub) => stub,
         Err(e) => {

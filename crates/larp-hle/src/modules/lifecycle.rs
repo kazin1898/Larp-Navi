@@ -240,11 +240,24 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
     )
 }
 
+/// Messages of the layer's own window, where the picture is shown when the
+/// title has none: closing it (close button, Alt+F4, taskbar, a close asked by
+/// another program) ends the title as closing the title's own does; it did
+/// nothing. The rest is the mouse's.
+#[cfg(windows)]
+pub(crate) fn presenter_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == wm::WM_CLOSE || message == wm::WM_SYSCOMMAND && wparam & 0xFFF0 == wm::SC_CLOSE as usize {
+        end_title("window closed", Box::new(|| {}));
+        return true;
+    }
+    super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam)
+}
+
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     #[cfg(windows)]
     {
-        larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
+        larp_gpu::on_presenter_message(Some(presenter_message));
     }
     if hwnd.is_null() {
         return;

@@ -3747,6 +3747,12 @@ impl State {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
+        // A pipeline that emulates mesh shaders has none for the host to run
+        // ([`Self::dispatch_mesh_emulated`]).
+        if mesh && p.mesh_emu.is_some() {
+            once!("draw: an emulated mesh pipeline asked for the host's own mesh dispatch is dropped");
+            return false;
+        }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
@@ -6133,10 +6139,23 @@ impl State {
         } else {
             x
         };
+        // Asked for once: a pipeline still being made here may be there a
+        // moment later, and one that emulates mesh shaders, found by
+        // `prepare_for` only, was bound and run by the host's own
+        // `DispatchMesh`. On a card without mesh shaders the list then does
+        // not close (E_FAIL), and sent all the same it takes the device with
+        // it (DXGI_ERROR_INVALID_CALL).
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            list.flush_mesh_emu();
+            self.queried(list, false);
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
+            return;
+        };
         // Emulated mesh path (direct DispatchMesh / DispatchMeshX).
-        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-            && p.mesh_emu.is_some()
-        {
+        if p.mesh_emu.is_some() {
             let p = self.quad_pipeline(p);
             if p.mesh_emu.is_some() {
                 if self.is_shadow_mesh_pass() {

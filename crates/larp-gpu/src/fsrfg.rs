@@ -314,7 +314,9 @@ impl Context {
         let api = ffx::api(library).ok_or("no FidelityFX runtime")?;
         // One creation, with the chain made anew for it: the version of the headers, the
         // pinned version if any (`LARP_FSR_FG_VERSION`), the backend.
-        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context), String> {
+        // AMD's passes with ours in place of some ([`crate::fgcar`]).
+        let fixes = if matches!(library, ffx::Library::Amd) { crate::fgcar::wanted() } else { Default::default() };
+        let create = |pin: Option<u64>| -> Result<(u32, ffx::Context, crate::fgcar::swap::Passes), String> {
             let mut backend = ffx::backend().ok_or("no host device")?;
             let mut over = OverrideVersion { header: Header { kind: ffx::OVERRIDE_VERSION, next: &mut backend.header }, id: pin.unwrap_or(0) };
             let after: *mut Header = if pin.is_some() { &mut over.header } else { &mut backend.header };
@@ -327,21 +329,31 @@ impl Context {
                 format: ffx::surface_format(format),
             };
             let mut handle: ffx::Context = std::ptr::null_mut();
-            // SAFETY: a chain of descriptions that live until the call returns;
-            // no allocation callbacks.
-            let result = unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) };
-            Ok((result, handle))
+            let device = &crate::host::host().ok_or("no host device")?.device;
+            let (result, patched) = crate::fgcar::swap::creating(device, flags & DEPTH_INVERTED != 0, fixes, || {
+                // SAFETY: a chain of descriptions that live until the call returns;
+                // no allocation callbacks.
+                unsafe { (api.create)(&mut handle, &mut desc.header, std::ptr::null()) }
+            });
+            Ok((result, handle, patched))
         };
         // AMD's runtime only: DittoSR's answers no version query.
         let pinned = if matches!(library, ffx::Library::Amd) { pinned_version(library) } else { None };
-        let (mut result, mut handle) = create(pinned.as_ref().map(|(id, _)| *id))?;
+        let (mut result, mut handle, mut patched) = create(pinned.as_ref().map(|(id, _)| *id))?;
         if pinned.is_some() && (result != OK || handle.is_null()) {
             // The pin refused: the runtime's own pick, as without the switch.
             tracing::warn!(result, "FSR frame generation: the pinned version was refused; made with the newest instead");
-            (result, handle) = create(None)?;
+            (result, handle, patched) = create(None)?;
         }
         if result != OK || handle.is_null() {
             return Err(format!("the context could not be made (FidelityFX {result})"));
+        }
+        if fixes.any() {
+            tracing::info!(
+                disocclusion = patched.disocclusion,
+                interpolation = patched.interpolation,
+                "FSR frame generation fixes: AMD's passes swapped for ours"
+            );
         }
         // (DittoSR's own context answers no version query.)
         let provider = ffx::provider(library, &mut handle).unwrap_or_else(|| match library {
@@ -352,7 +364,7 @@ impl Context {
         let mut query = MemoryQuery { header: Header::new(ffx::QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE), usage: &mut usage };
         // SAFETY: a context the runtime made; it writes the usage.
         let memory = if unsafe { (api.query)(&mut handle, &mut query.header) } == OK { usage.total } else { 0 };
-        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched: Default::default() })
+        Ok(Context { library, handle, next: AtomicU64::new(0), provider, memory, patched })
     }
 
     /// Records the generation of the frame before `f`'s picture on `list`;

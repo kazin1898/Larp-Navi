@@ -879,9 +879,7 @@ pub fn load(path: PathBuf) {
     sweep_watch();
     #[cfg(windows)]
     {
-        larp_gpu::on_presenter_message(Some(
-            crate::modules::gameinput::mouse::handle_window_message,
-        ));
+        larp_gpu::on_presenter_message(Some(crate::modules::lifecycle::presenter_message));
     }
 }
 
