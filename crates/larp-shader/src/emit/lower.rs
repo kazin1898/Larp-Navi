@@ -5449,6 +5449,31 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
     TEST_HOST_FLOAT_BITS.replace(bits)
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_RDNA_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this thread translates for a Radeon ([`as_test_radeon`]).
+#[cfg(test)]
+pub(crate) fn test_radeon() -> bool {
+    TEST_RDNA_FLOAT_BITS.get().is_some()
+}
+
+/// Runs `f` with the clean-up passes a Radeon gets and `bits` for
+/// [`rdna_float_bits`], on this thread.
+#[cfg(test)]
+pub(crate) fn as_test_radeon<R>(bits: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_RDNA_FLOAT_BITS.set(self.0);
+        }
+    }
+    let _reset = Reset(TEST_RDNA_FLOAT_BITS.replace(Some(bits)));
+    f()
+}
+
 pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
@@ -5485,6 +5510,10 @@ pub fn host_float_bits() -> u32 {
 /// - bit 3 (`8`): `v_fract_f32` (RDNA hardware `Frc` natively stays `< 1.0`)
 /// Defaults to `0b1111` on AMD hosts (`LARP_RDNA_FLOAT=0` disables).
 pub fn rdna_float_bits() -> u32 {
+    #[cfg(test)]
+    if let Some(bits) = TEST_RDNA_FLOAT_BITS.get() {
+        return bits;
+    }
     static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| {
         std::env::var("LARP_RDNA_FLOAT").ok().and_then(|v| {

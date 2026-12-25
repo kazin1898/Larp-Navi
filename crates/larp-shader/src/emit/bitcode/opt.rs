@@ -708,6 +708,42 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// A guarded `v_mul_legacy_f32` ([`Module::guarded_legacy_mul`]).
+#[derive(Clone, Copy)]
+struct LegacyMul {
+    /// The select.
+    id: u32,
+    /// The plain product it guards.
+    product: u32,
+    cond: V,
+    a: V,
+    b: V,
+    /// The one factor compared with zero; `None` for both.
+    only: Option<V>,
+}
+
+/// Guarded products of one block and what is computed from them, in order.
+#[derive(Default)]
+struct LegacyRun {
+    products: Vec<LegacyMul>,
+    cone: Vec<u32>,
+    members: HashSet<u32>,
+}
+
+impl LegacyRun {
+    /// Fewer products than this do not pay for the branch.
+    const LEAST: usize = 4;
+    /// More gain nothing, and keep what the run reads in registers for longer.
+    const MOST: usize = 24;
+    /// Instructions computed twice.
+    const MOST_CODE: usize = 128;
+
+    fn add(&mut self, i: u32) {
+        self.cone.push(i);
+        self.members.insert(i);
+    }
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
@@ -835,6 +871,11 @@ impl Module {
             && self.coalesce_raw_loads()
         {
             self.narrow_raw_loads();
+        }
+        // Last, so no later pass moves or merges code across the new blocks,
+        // and both sides hold the same `FMad`s.
+        if self.rdna_legacy_mul && passes & (FOLD | DEAD) == (FOLD | DEAD) && !self.blocks.is_empty() {
+            self.split_legacy_muls_on_nan();
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -7767,6 +7808,11 @@ impl Module {
         fn is_nz_fin(iv: Fiv) -> bool {
             matches!(iv, Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite() && (lo >= MIN_NONZERO || hi <= -MIN_NONZERO))
         }
+        /// Never zero and never NaN, though it may be infinite.
+        #[inline]
+        fn is_nz(iv: Fiv) -> bool {
+            matches!(iv, Fiv::Range(lo, hi) if lo >= MIN_NONZERO || hi <= -MIN_NONZERO)
+        }
         #[inline]
         fn join(a: Fiv, b: Fiv) -> Fiv {
             match (a, b) {
@@ -8265,7 +8311,13 @@ impl Module {
                         any_repl = true;
                     } else {
                         let (c_ma, c_mb) = if z1 == ma { (c1, c2) } else { (c2, c1) };
-                        if is_fin(iva) {
+                        if is_nz(iva) {
+                            // `ma == 0` never holds: only `mb == 0` is left to ask
+                            // (`Inf * 0`).
+                            self.insts[id as usize].op = Op::Select(c_mb, t, f);
+                        } else if is_nz(ivb) {
+                            self.insts[id as usize].op = Op::Select(c_ma, t, f);
+                        } else if is_fin(iva) {
                             // `ma` is finite -> `mb == 0` can never produce NaN; only guard `ma == 0`.
                             self.insts[id as usize].op = Op::Select(c_ma, t, f);
                         } else if is_fin(ivb) {
@@ -8277,6 +8329,323 @@ impl Module {
         }
         if any_repl {
             self.rewrite_values(&repl);
+        }
+    }
+
+    /// `i` as a `v_mul_legacy_f32` still guarded by compares with zero:
+    /// `select(a == 0 || b == 0, 0, a * b)`, or with one of the two compares.
+    fn guarded_legacy_mul(&self, i: u32) -> Option<LegacyMul> {
+        let Op::Select(cond, zero, V::Inst(product)) = self.insts[i as usize].op else {
+            return None;
+        };
+        let Op::Bin(Bin::Mul, a, b) = self.insts[product as usize].op else {
+            return None;
+        };
+        if self.types[self.insts[i as usize].ty.0 as usize] != TypeDef::Float
+            || self.f32_value(zero).map(f32::to_bits) != Some(0)
+        {
+            return None;
+        }
+        let zero_test = |c: V| match self.op_of(c) {
+            Some(&Op::Cmp(pred::OEQ, x, k)) if self.float_k(k) == Some(0.0) => Some(x),
+            Some(&Op::Cmp(pred::OEQ, k, x)) if self.float_k(k) == Some(0.0) => Some(x),
+            _ => None,
+        };
+        let mul = |only| LegacyMul { id: i, product, cond, a, b, only };
+        if let Some(x) = zero_test(cond) {
+            return (x == a || x == b).then(|| mul(Some(x)));
+        }
+        let Some(&Op::Bin(Bin::Or, c1, c2)) = self.op_of(cond) else {
+            return None;
+        };
+        let asked = (zero_test(c1)?, zero_test(c2)?);
+        (asked == (a, b) || asked == (b, a)).then(|| mul(None))
+    }
+
+    /// The `f32` operands of `op` whose NaN makes its result NaN, whatever the
+    /// others are.
+    fn nan_operands<'a>(&self, op: &'a Op) -> &'a [V] {
+        match op {
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.tertiary.f32"
+                    && args.first().and_then(|&k| self.int_value(k)) == Some(46) =>
+            {
+                &args[1..]
+            }
+            _ => &[],
+        }
+    }
+
+    /// The next run of guarded products in `body[from..]` of block `b`, and where
+    /// it ends: before the first instruction that reads the run and cannot be
+    /// computed twice (a store, a sample, a derivative).
+    fn next_legacy_run(&self, b: usize, from: usize, strict: &[bool]) -> Option<(usize, LegacyRun)> {
+        let body = &self.blocks[b].body;
+        let mut run = LegacyRun::default();
+        for (pos, &i) in body.iter().enumerate().skip(from) {
+            if let Some(m) = self.guarded_legacy_mul(i)
+                && !strict[i as usize]
+                && !strict[m.product as usize]
+            {
+                if run.products.len() == LegacyRun::MOST {
+                    return Some((pos, run));
+                }
+                run.products.push(m);
+                run.add(i);
+                continue;
+            }
+            let op = &self.insts[i as usize].op;
+            let mut reads = false;
+            for_each_operand(op, |v| reads |= matches!(v, V::Inst(x) if run.members.contains(&x)));
+            if !reads {
+                continue;
+            }
+            let repeatable = matches!(op, Op::Select(..)) || self.propagates_demand(op);
+            if repeatable && run.cone.len() < LegacyRun::MOST_CODE {
+                run.add(i);
+                continue;
+            }
+            if run.products.len() >= LegacyRun::LEAST {
+                return Some((pos, run));
+            }
+            run = LegacyRun::default();
+        }
+        (run.products.len() >= LegacyRun::LEAST).then_some((body.len(), run))
+    }
+
+    /// The values of `run` to ask about: a NaN in any of its products makes one of
+    /// them NaN. `None` when the asking costs more than the guards.
+    fn nan_checks(&self, run: &LegacyRun) -> Option<Vec<u32>> {
+        let products: HashSet<u32> = run.products.iter().map(|m| m.id).collect();
+        let factors: FxHashMap<u32, [V; 2]> = run.products.iter().map(|m| (m.id, [m.a, m.b])).collect();
+        let mut may: HashSet<u32> = HashSet::new();
+        let mut seen_later: HashSet<u32> = HashSet::new();
+        for &i in &run.cone {
+            let inst = &self.insts[i as usize];
+            let pair;
+            let through: &[V] = if let Some(f) = factors.get(&i) {
+                f
+            } else if let Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, x, y) = inst.op
+                && self.types[inst.ty.0 as usize] == TypeDef::Float
+            {
+                pair = [x, y];
+                &pair
+            } else {
+                self.nan_operands(&inst.op)
+            };
+            let mut reached = products.contains(&i);
+            for &v in through {
+                if let V::Inst(x) = v
+                    && may.contains(&x)
+                {
+                    seen_later.insert(x);
+                    reached = true;
+                }
+            }
+            if reached {
+                may.insert(i);
+            }
+        }
+        let checks: Vec<u32> = run
+            .cone
+            .iter()
+            .copied()
+            .filter(|i| may.contains(i) && !seen_later.contains(i))
+            .collect();
+        // In instructions: a compare takes two values and joins the others; the
+        // branch is about four.
+        let saved: usize = run.products.iter().map(|m| if m.only.is_some() { 2 } else { 3 }).sum();
+        let cost = 2 * checks.len().div_ceil(2) + 4;
+        (2 * saved >= 3 * cost).then_some(checks)
+    }
+
+    /// `dx.op.tertiary.f32` and its opcode for `FMad`.
+    fn fmad_f32(&mut self) -> (u32, V) {
+        let (f32t, i32t) = (self.float(), self.int(32));
+        let sig = self.func_ty(f32t, vec![i32t, f32t, f32t, f32t]);
+        let V::Func(f) = self.function("dx.op.tertiary.f32", sig, Some(Attr::ReadNone), false) else {
+            unreachable!()
+        };
+        (f, self.i32(46))
+    }
+
+    /// RDNA: runs of guarded `v_mul_legacy_f32` as single multiplies, with the
+    /// guarded code kept behind one branch for the lanes that need it.
+    ///
+    /// The guards only matter where `0 * Inf` or `0 * NaN` would be NaN, so a run
+    /// is computed as `FMad(a, b, +0.0)` (the `+0.0` turns the `-0.0` of `-3 * 0`
+    /// into the `+0.0` the console gives), and a lane in which any product came out
+    /// NaN computes the run again as it was. A NaN is looked for before anything
+    /// can swallow it (`FMax`, `Saturate`, a compare, a select): what is asked about
+    /// is every value a NaN product reaches through sums and products alone.
+    ///
+    /// The bits are those of the guarded code but for one case: a product of two
+    /// non-zero factors that underflows from below is `+0.0`, not `-0.0`.
+    ///
+    /// On an RX 5500 XT a 4x4 matrix times a vector takes 59% of the time, a run of
+    /// 4 products 45%; a run that does come out NaN 120-140%. A check per product is
+    /// flattened by the driver and slower, hence the least run. Factors straight
+    /// from `rcp`, `log` or `rsqrt` keep their guards ([`Module::strict_fp_insts`]):
+    /// `0 * rsqrt(0)` is where the NaNs are.
+    fn split_legacy_muls_on_nan(&mut self) {
+        // `nnan` would make the question meaningless.
+        if self.fast_fp {
+            return;
+        }
+        let order = self.dominator_tree().order;
+        let guarded = order
+            .iter()
+            .flat_map(|&b| &self.blocks[b].body)
+            .filter(|&&i| self.guarded_legacy_mul(i).is_some())
+            .take(LegacyRun::LEAST)
+            .count();
+        if guarded < LegacyRun::LEAST {
+            return;
+        }
+        let strict = self.strict_fp_insts();
+        let mut uses = vec![0u32; self.insts.len()];
+        for blk in &self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(x) = v {
+                        uses[x as usize] += 1;
+                    }
+                });
+            }
+            if let Some(Term::CondBr(V::Inst(x), ..)) = blk.term {
+                uses[x as usize] += 1;
+            }
+        }
+        // What later code reads in place of a value of a run: the join after it.
+        let mut joined: Vec<Option<V>> = vec![None; self.insts.len()];
+        // Instructions whose operands are final: both sides of the runs so far.
+        let mut settled = vec![false; self.insts.len()];
+        for mut cur in order {
+            let mut from = 0;
+            while let Some((end, mut run)) = self.next_legacy_run(cur, from, &strict) {
+                // The guards nothing but this run reads go with it.
+                let mut gone: Vec<u32> = Vec::new();
+                let mut left: FxHashMap<u32, u32> = FxHashMap::default();
+                let mut drop_use = |v: V, gone: &mut Vec<u32>| {
+                    let V::Inst(x) = v else { return };
+                    let n = left.entry(x).or_insert(uses[x as usize]);
+                    *n -= 1;
+                    if *n == 0 {
+                        gone.push(x);
+                    }
+                };
+                for m in &run.products {
+                    drop_use(V::Inst(m.product), &mut gone);
+                    drop_use(m.cond, &mut gone);
+                }
+                let mut k = 0;
+                while k < gone.len() {
+                    if let Op::Bin(Bin::Or, x, y) = self.insts[gone[k] as usize].op {
+                        drop_use(x, &mut gone);
+                        drop_use(y, &mut gone);
+                    }
+                    k += 1;
+                }
+                run.cone.retain(|i| !gone.contains(i));
+                let Some(checks) = self.nan_checks(&run) else {
+                    from = end;
+                    continue;
+                };
+                for (x, n) in left {
+                    uses[x as usize] = n;
+                }
+
+                let (slow, cont) = (self.new_block(), self.new_block());
+                self.blocks[cont].body = self.blocks[cur].body.split_off(end);
+                self.blocks[cont].term = self.blocks[cur].term.take();
+                if self.whole_quad.contains(&cur) {
+                    self.whole_quad.insert(cont);
+                }
+                for &s in successors(self.blocks[cont].term).iter() {
+                    for &p in &self.blocks[s].phis {
+                        if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                            incoming.iter_mut().filter(|x| x.1 == cur).for_each(|x| x.1 = cont);
+                        }
+                    }
+                }
+                // Values of earlier runs are read through their joins.
+                for &i in &self.blocks[cur].body {
+                    if !std::mem::replace(&mut settled[i as usize], true) {
+                        map_operands(&mut self.insts[i as usize].op, |v| resolve(&joined, v));
+                    }
+                }
+                for m in &mut run.products {
+                    m.a = resolve(&joined, m.a);
+                    m.b = resolve(&joined, m.b);
+                    m.only = m.only.map(|x| resolve(&joined, x));
+                }
+
+                // The guarded side: the run again, reading its own values.
+                let zero = self.f32(0);
+                let mut copies: FxHashMap<u32, V> = FxHashMap::default();
+                let mut asked: FxHashMap<V, V> = FxHashMap::default();
+                let mut products = run.products.iter().peekable();
+                for &i in &run.cone {
+                    let copy = |v: V| match v {
+                        V::Inst(x) => copies.get(&x).copied().unwrap_or(v),
+                        _ => v,
+                    };
+                    let v = if let Some(m) = products.next_if(|m| m.id == i) {
+                        let (a, b, only) = (copy(m.a), copy(m.b), m.only.map(copy));
+                        let product = self.bin(slow, Bin::Mul, a, b);
+                        let mut is_zero = |m: &mut Self, x: V| {
+                            *asked.entry(x).or_insert_with(|| m.cmp(slow, pred::OEQ, x, zero))
+                        };
+                        let c = if let Some(x) = only {
+                            is_zero(self, x)
+                        } else {
+                            let (za, zb) = (is_zero(self, a), is_zero(self, b));
+                            self.bin(slow, Bin::Or, za, zb)
+                        };
+                        self.select(slow, c, zero, product)
+                    } else {
+                        let Inst { ty, mut op } = self.insts[i as usize].clone();
+                        map_operands(&mut op, copy);
+                        self.push(slow, ty, op)
+                    };
+                    copies.insert(i, v);
+                }
+                self.blocks[slow].term = Some(Term::Br(cont));
+
+                // The fast side, in place.
+                let (fmad, k46) = self.fmad_f32();
+                for m in &run.products {
+                    self.insts[m.id as usize].op = Op::Call(fmad, vec![k46, m.a, m.b, zero]);
+                    self.mark_precise(V::Inst(m.id));
+                }
+                let mut nan = None;
+                for pair in checks.chunks(2) {
+                    let c = self.cmp(cur, pred::UNO, V::Inst(pair[0]), V::Inst(pair[pair.len() - 1]));
+                    nan = Some(nan.map_or(c, |n| self.bin(cur, Bin::Or, n, c)));
+                }
+                self.blocks[cur].term = Some(Term::CondBr(nan.expect("a run has products"), slow, cont));
+
+                // A join for each value; the final clean-up drops those nothing reads.
+                for &i in &run.cone {
+                    let p = self.phi(cont, self.insts[i as usize].ty);
+                    self.set_phi(p, vec![(V::Inst(i), cur), (copies[&i], slow)]);
+                    joined[i as usize] = Some(p);
+                }
+                joined.resize(self.insts.len(), None);
+                settled.resize(self.insts.len(), true);
+                cur = cont;
+                from = 0;
+            }
+        }
+        for blk in &mut self.blocks {
+            for &i in blk.phis.iter().chain(&blk.body) {
+                if !settled[i as usize] {
+                    map_operands(&mut self.insts[i as usize].op, |v| resolve(&joined, v));
+                }
+            }
+            if let Some(Term::CondBr(c, ..)) = &mut blk.term {
+                *c = resolve(&joined, *c);
+            }
         }
     }
 
@@ -19043,5 +19412,206 @@ mod pr3145_tests {
             "one-sided finite must narrow to 1-cmp `sat == 0.0`, got {:?}",
             s.m.insts[c3_idx as usize].op
         );
+    }
+
+    /// `select(a == 0 || b == 0, 0, a * b)`.
+    fn guarded_mul(s: &mut crate::emit::shader::Shader, b: usize, x: V, y: V) -> V {
+        let zero = s.m.f32(0);
+        let product = s.m.bin(b, Bin::Mul, x, y);
+        let (zx, zy) = (s.m.cmp(b, pred::OEQ, x, zero), s.m.cmp(b, pred::OEQ, y, zero));
+        let c = s.m.bin(b, Bin::Or, zx, zy);
+        s.m.select(b, c, zero, product)
+    }
+
+    fn count_ops(m: &Module, b: usize, f: impl Fn(&Op) -> bool) -> usize {
+        m.blocks[b].body.iter().filter(|&&i| f(&m.insts[i as usize].op)).count()
+    }
+
+    /// A shader with `n` unknown floats loaded in its entry block.
+    fn with_unknowns(n: usize) -> (crate::emit::shader::Shader, usize, V, Vec<V>) {
+        let mut s = crate::emit::shader::Shader::new(false);
+        let (b, f32t) = (s.entry, s.t.f32);
+        let ptr = s.m.global("out", f32t, 3);
+        let xs = (0..n)
+            .map(|k| {
+                // One each: reads of one place are one value.
+                let from = s.m.global(&format!("in{k}"), f32t, 3);
+                s.m.load(b, from)
+            })
+            .collect();
+        (s, b, ptr, xs)
+    }
+
+    #[test]
+    fn a_run_of_legacy_muls_keeps_its_guards_behind_one_nan_branch() {
+        let (mut s, b, ptr, x) = with_unknowns(8);
+        let mut sum = guarded_mul(&mut s, b, x[0], x[1]);
+        for k in 1..4 {
+            let p = guarded_mul(&mut s, b, x[2 * k], x[2 * k + 1]);
+            sum = s.m.bin(b, Bin::Add, sum, p);
+        }
+        s.m.store(b, ptr, sum);
+        s.m.terminate(b, Term::Ret);
+        s.m.set_rdna_legacy_mul(true);
+        s.m.set_allow_fmad_contract(true);
+        s.m.optimise(ALL);
+
+        let Some(Term::CondBr(V::Inst(c), slow, cont)) = s.m.blocks[b].term else {
+            panic!("no branch: {:?}", s.m.blocks[b].term)
+        };
+        // Every product reaches the sum, so the sum is all there is to ask about.
+        assert!(matches!(s.m.insts[c as usize].op, Op::Cmp(pred::UNO, a, z) if a == sum && z == sum));
+        let is_select = |op: &Op| matches!(op, Op::Select(..));
+        let is_eq = |op: &Op| matches!(op, Op::Cmp(pred::OEQ, ..));
+        assert_eq!(count_ops(&s.m, b, is_select), 0);
+        assert_eq!(count_ops(&s.m, b, is_eq), 0, "the guards must leave the fast side");
+        assert_eq!(count_ops(&s.m, slow, is_select), 4);
+        assert_eq!(count_ops(&s.m, slow, is_eq), 8);
+        assert_eq!(s.m.precise.as_ref().unwrap().1.len(), 4);
+        // Only the sum is read after the run.
+        let [join] = s.m.blocks[cont].phis[..] else { panic!("one join") };
+        assert!(matches!(&s.m.insts[join as usize].op, Op::Phi(v) if v[0] == (sum, b) && v[1].1 == slow));
+        assert!(s.m.blocks[cont].body.iter().any(
+            |&i| matches!(s.m.insts[i as usize].op, Op::Store(_, v) if v == V::Inst(join))
+        ));
+        let _ = s.m.write();
+    }
+
+    #[test]
+    fn a_nan_is_asked_about_before_max_saturate_select_or_compare_swallow_it() {
+        let (mut s, b, ptr, x) = with_unknowns(8);
+        let f32t = s.t.f32;
+        let p: Vec<V> = (0..4).map(|k| guarded_mul(&mut s, b, x[2 * k], x[2 * k + 1])).collect();
+        let zero = s.m.f32(0);
+        let max = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[p[0], zero]);
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[p[1]]);
+        let less = s.m.cmp(b, pred::OLT, p[2], x[0]);
+        let sel = s.m.select(b, less, x[1], x[2]);
+        let mut sum = s.m.bin(b, Bin::Add, max, sat);
+        sum = s.m.bin(b, Bin::Add, sum, sel);
+        let last = s.m.bin(b, Bin::Add, sum, p[3]);
+        s.m.store(b, ptr, last);
+        s.m.terminate(b, Term::Ret);
+        s.m.set_rdna_legacy_mul(true);
+        s.m.optimise(ALL);
+
+        assert!(matches!(s.m.blocks[b].term, Some(Term::CondBr(..))));
+        let mut asked: HashSet<V> = HashSet::new();
+        for &i in &s.m.blocks[b].body {
+            if let Op::Cmp(pred::UNO, a, z) = s.m.insts[i as usize].op {
+                asked.extend([a, z]);
+            }
+        }
+        // The first three are swallowed; the fourth reaches the last sum.
+        assert_eq!(asked, HashSet::from([p[0], p[1], p[2], last]));
+        let _ = s.m.write();
+    }
+
+    #[test]
+    fn legacy_muls_stay_guarded_where_a_split_is_unsound_or_does_not_pay() {
+        let is_split = |s: &crate::emit::shader::Shader| {
+            s.m.precise.is_some() || s.m.blocks.iter().any(|b| matches!(b.term, Some(Term::CondBr(..))))
+        };
+        // (products, a store that reads each at once, pass on, fast math, straight from rsqrt)
+        for (n, stored, on, fast, rsqrt, want) in [
+            (4, false, true, false, false, true),
+            (3, false, true, false, false, false),
+            (4, true, true, false, false, false),
+            (4, false, false, false, false, false),
+            (4, false, true, true, false, false),
+            (4, false, true, false, true, false),
+        ] {
+            let (mut s, b, ptr, x) = with_unknowns(2 * n);
+            let f32t = s.t.f32;
+            let mut sum = s.m.f32(0x3F80_0000);
+            for k in 0..n {
+                let f = if rsqrt {
+                    s.op(b, "unary.f32", Attr::ReadNone, f32t, 25, &[x[2 * k]])
+                } else {
+                    x[2 * k]
+                };
+                let p = guarded_mul(&mut s, b, f, x[2 * k + 1]);
+                if stored {
+                    s.m.store(b, ptr, p);
+                } else {
+                    sum = s.m.bin(b, Bin::Add, sum, p);
+                }
+            }
+            s.m.store(b, ptr, sum);
+            s.m.terminate(b, Term::Ret);
+            s.m.set_rdna_legacy_mul(on);
+            s.m.set_fast_fp(fast);
+            s.m.optimise(ALL);
+            assert_eq!(is_split(&s), want, "{n} products, stored {stored}, on {on}, fast {fast}, rsqrt {rsqrt}");
+            let _ = s.m.write();
+        }
+    }
+
+    /// Two runs in a loop's one block: the second reads the first's join, the
+    /// back edge and its phis come from the last block of the chain.
+    #[test]
+    fn runs_in_a_loop_read_each_other_through_their_joins() {
+        let (mut s, b, ptr, x) = with_unknowns(4);
+        let f32t = s.t.f32;
+        let (body, exit) = (s.m.new_block(), s.m.new_block());
+        s.m.terminate(b, Term::Br(body));
+        let acc = s.m.phi(body, f32t);
+        let mut v = acc;
+        for k in 0..4 {
+            v = guarded_mul(&mut s, body, v, x[k]);
+        }
+        let first = v;
+        // Ends the run: a store cannot be computed twice.
+        s.m.store(body, ptr, first);
+        for k in 0..4 {
+            v = guarded_mul(&mut s, body, v, x[k]);
+        }
+        let limit = s.m.f32(0x4120_0000);
+        let again = s.m.cmp(body, pred::OLT, v, limit);
+        s.m.terminate(body, Term::CondBr(again, body, exit));
+        s.m.set_phi(acc, vec![(x[0], b), (v, body)]);
+        s.m.terminate(exit, Term::Ret);
+        s.m.set_rdna_legacy_mul(true);
+        s.m.optimise(ALL);
+
+        assert_eq!(s.m.precise.as_ref().unwrap().1.len(), 8);
+        let Some(Term::CondBr(_, slow1, mid)) = s.m.blocks[body].term else { panic!() };
+        let Some(Term::CondBr(_, slow2, last)) = s.m.blocks[mid].term else { panic!() };
+        assert!(matches!(s.m.blocks[last].term, Some(Term::CondBr(_, to, _)) if to == body));
+        let [join1] = s.m.blocks[mid].phis[..] else { panic!("one join") };
+        // Neither side of the second run reads a side of the first.
+        let firsts: HashSet<u32> = s.m.blocks[body].body.iter().chain(&s.m.blocks[slow1].body).copied().collect();
+        for side in [mid, slow2, last] {
+            for &i in &s.m.blocks[side].body {
+                for_each_operand(&s.m.insts[i as usize].op, |v| {
+                    assert!(!matches!(v, V::Inst(x) if firsts.contains(&x)), "{i} reads {v:?}");
+                });
+            }
+        }
+        assert!(s.m.blocks[mid].body.iter().any(
+            |&i| matches!(s.m.insts[i as usize].op, Op::Store(_, v) if v == V::Inst(join1))
+        ));
+        let V::Inst(acc) = acc else { panic!() };
+        let Op::Phi(incoming) = &s.m.insts[acc as usize].op else { panic!() };
+        assert!(incoming.iter().any(|&(v, from)| from == last
+            && matches!(v, V::Inst(p) if s.m.blocks[last].phis.contains(&p))));
+        let _ = s.m.write();
+    }
+
+    /// `|x| + 1`, never zero but maybe infinite: only the other factor's compare stays.
+    #[test]
+    fn a_nonzero_maybe_infinite_factor_asks_only_about_the_other() {
+        let (mut s, b, ptr, x) = with_unknowns(2);
+        let f32t = s.t.f32;
+        let one = s.m.f32(0x3F80_0000);
+        let big = s.op(b, "binary.f32", Attr::ReadNone, f32t, 35, &[x[0], one]);
+        let p = guarded_mul(&mut s, b, big, x[1]);
+        s.m.store(b, ptr, p);
+        s.m.terminate(b, Term::Ret);
+        s.m.set_rdna_legacy_mul(true);
+        s.m.optimise(ALL);
+        let V::Inst(i) = p else { panic!() };
+        let m = s.m.guarded_legacy_mul(i).expect("`Inf * 0` still needs its guard");
+        assert_eq!(m.only, Some(x[1]));
     }
 }

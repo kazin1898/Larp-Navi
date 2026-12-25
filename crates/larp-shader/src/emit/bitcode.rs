@@ -316,6 +316,10 @@ pub(crate) struct Module {
     /// Allows RDNA finite/non-zero `v_mul_legacy_f32` guard simplification in
     /// [`Module::optimise`] (when `LARP_RDNA_FLOAT` bit 1 is enabled).
     rdna_legacy_mul: bool,
+    /// Calls written with `!dx.precise`, and the node `!{i32 1}` they name.
+    /// Without it the AMD driver folds `FMad(a, b, +0.0)` back into `a * b`,
+    /// whose zero can be negative.
+    precise: Option<(Md, HashSet<u32>)>,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
 }
@@ -2029,6 +2033,19 @@ impl Module {
         self.mds.push(MdDef::Node(ops));
         Md(self.mds.len() as u32 - 1)
     }
+    /// Keeps the driver from simplifying the call `v` algebraically.
+    fn mark_precise(&mut self, v: V) {
+        let V::Inst(i) = v else { return };
+        if self.precise.is_none() {
+            let one = self.i32(1);
+            let one = self.md_value(one);
+            let node = self.md_node(vec![Some(one)]);
+            self.precise = Some((node, HashSet::default()));
+        }
+        if let Some((_, on)) = &mut self.precise {
+            on.insert(i);
+        }
+    }
     pub fn named_md(&mut self, name: &str, nodes: Vec<Md>) {
         self.named.push((name.into(), nodes));
     }
@@ -2745,6 +2762,8 @@ impl Module {
             "dereferenceable_or_null",
         ]
         .into_iter()
+        // Declared only where used: every other module keeps its bytes.
+        .chain(self.precise.is_some().then_some("dx.precise"))
         .enumerate()
         {
             w.record_bytes(6, &[id as u64], kind.as_bytes());
@@ -2767,6 +2786,9 @@ impl Module {
         w.enter(FUNCTION_BLOCK, 4);
         w.record(1, &[layout.len() as u64]);
         let mut inst_id = base;
+        // Attachments count every instruction, void ones and terminators too.
+        let mut inst_no = 0u64;
+        let mut precise_nos = Vec::new();
         for b in layout.iter().map(|&b| &self.blocks[b]) {
             for &i in b.phis.iter().filter(|&&i| live[i as usize]).chain(&b.body) {
                 let inst = &self.insts[i as usize];
@@ -2829,7 +2851,12 @@ impl Module {
                 if !self.is_void(inst.ty) {
                     inst_id += 1;
                 }
+                if self.precise.as_ref().is_some_and(|(_, on)| on.contains(&i)) {
+                    precise_nos.push(inst_no);
+                }
+                inst_no += 1;
             }
+            inst_no += 1;
             match b.term.expect("unterminated block") {
                 Term::Ret => w.record(10, &[]),
                 Term::Br(t) => w.record(11, &[target(t)]),
@@ -2839,6 +2866,13 @@ impl Module {
                     w.record(11, &[target(t), target(f), u64::from(inst_id - a)]);
                 }
             }
+        }
+        if let Some((node, _)) = &self.precise {
+            w.enter(METADATA_ATTACHMENT_BLOCK, 3);
+            for no in precise_nos {
+                w.record(11, &[no, DX_PRECISE_KIND, u64::from(node.0)]);
+            }
+            w.exit();
         }
         w.exit();
         w.exit();
@@ -2853,6 +2887,9 @@ const CONSTANTS_BLOCK: u64 = 11;
 const FUNCTION_BLOCK: u64 = 12;
 const VALUE_SYMTAB_BLOCK: u64 = 14;
 const METADATA_BLOCK: u64 = 15;
+const METADATA_ATTACHMENT_BLOCK: u64 = 16;
+/// `dx.precise` follows the 14 kinds every LLVM 3.7 module declares.
+const DX_PRECISE_KIND: u64 = 14;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.

@@ -590,8 +590,10 @@ impl Shader {
         // is bounded as before.
         // Only raw buffer opcodes (139/140, cap 0x7fff_ffc0) may omit the
         // clamp when statically proven in bounds; typed ops (68/69, cap
-        // 0x07ff_ffff) and atomics (78/79) always stay clamped.
-        let clamp = clamp || !matches!(opcode, 139 | 140);
+        // 0x07ff_ffff) are hardware element-bounded on native Windows AMD D3D12
+        // (<= 2^27 elements), while NVIDIA/Wine/vkd3d and atomics (78/79) stay clamped.
+        let typed_bounded = matches!(opcode, 68 | 69) && super::lower::host_is_amd() && !super::on_wine();
+        let clamp = !typed_bounded && (clamp || !matches!(opcode, 139 | 140));
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {

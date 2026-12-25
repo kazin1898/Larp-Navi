@@ -3295,6 +3295,71 @@ mod gpu {
         }
     }
 
+    /// Runs of `v_mul_legacy_f32` as `FMad(a, b, +0.0)` with the guards behind a NaN
+    /// branch (`split_legacy_muls_on_nan`) give the guarded bits, on the card too:
+    /// `0 * Inf`, `0 * NaN`, zeros of either sign, and NaNs that `v_max_f32`, a clamp or
+    /// a sum would hide.
+    #[test]
+    fn nan_checked_legacy_mul_runs_match_the_guarded_bits_on_gpu() {
+        use host_float_tests::vop2;
+        let products = [
+            vop2(0x07, 5, 2, vgpr(1)), // v5 = v1 * v2
+            vop2(0x07, 6, 3, vgpr(2)), // v6 = v2 * v3
+            vop2(0x07, 7, 1, vgpr(3)), // v7 = v3 * v1
+            vop2(0x07, 8, 5, vgpr(3)), // v8 = v3 * v5
+        ];
+        // What reads them, to v0.
+        let sum = [vop2(0x03, 0, 5, vgpr(6)), vop2(0x03, 0, 0, vgpr(7)), vop2(0x03, 0, 0, vgpr(8))];
+        let xor = [vop2(0x1D, 0, 5, vgpr(6)), vop2(0x1D, 0, 0, vgpr(7)), vop2(0x1D, 0, 0, vgpr(8))];
+        let max = [vop2(0x10, 0, 5, vgpr(6)), vop2(0x10, 0, 0, vgpr(7)), vop2(0x10, 0, 0, vgpr(8))];
+        // max(v5, 0.5) + min(v6, 2.0) + v7 * v8: two hidden, two reaching the end.
+        let mixed = [
+            vop2(0x10, 9, 5, 240),
+            vop2(0x0F, 10, 6, 244),
+            vop2(0x07, 11, 7, vgpr(8)),
+            vop2(0x03, 0, 9, vgpr(10)),
+            vop2(0x03, 0, 0, vgpr(11)),
+        ];
+        let edges = [
+            0u32,
+            0x8000_0000,
+            1.0f32.to_bits(),
+            (-3.0f32).to_bits(),
+            0.5f32.to_bits(),
+            f32::MAX.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            0x7FC0_0000,
+        ];
+        let mut cases = Vec::new();
+        for a in edges {
+            for b in edges {
+                cases.extend(edges.map(|c| [a, b, c, 0]));
+            }
+        }
+        for (what, tail) in [("sum", &sum[..]), ("xor", &xor[..]), ("max", &max[..]), ("mixed", &mixed[..])] {
+            let body: Vec<u32> = products.iter().chain(tail).copied().collect();
+            let build = |bits| {
+                lower::as_test_radeon(bits, || {
+                    host_float_tests::with_float_bits(0, || build_valu_cs(&body))
+                })
+            };
+            let (guarded, split) = (build(0), build(2));
+            assert!(!guarded.dxil.windows(10).any(|w| w == b"dx.precise"), "{what}: off must stay as it was");
+            assert!(split.dxil.len() != guarded.dxil.len(), "{what}: the run was not split");
+            validate_dxil(&split.dxil, what);
+            let mut want: Vec<(String, u32)> = Vec::new();
+            run_cases(&guarded, &cases, |label, _, got| want.push((label.to_owned(), got)));
+            let mut want = want.into_iter();
+            run_cases(&split, &cases, |label, case, got| {
+                let (l, w) = want.next().unwrap();
+                assert_eq!(l, label);
+                let nans = f32::from_bits(got).is_nan() && f32::from_bits(w).is_nan();
+                assert!(got == w || nans, "{label} {what} {case:x?}: got {got:#010x}, want {w:#010x}");
+            });
+        }
+    }
+
     #[test]
     fn s5_raw_buffer_load_i32_and_finite_legacy_mul() {
         // 1. legacy_mul of `v_cvt_f32_i32 v3, v1` (provably finite) and `v2` (unproven

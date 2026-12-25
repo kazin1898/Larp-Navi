@@ -334,6 +334,10 @@ pub fn shader_opt() -> u32 {
         let fast = std::env::var("LARP_AMD_FAST_FP").ok();
         ShaderPasses::new(mask.as_deref(), fast.as_deref())
     });
+    #[cfg(test)]
+    if lower::test_radeon() {
+        return passes.radeon;
+    }
     if !lower::host_is_amd() {
         passes.other
     } else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {
