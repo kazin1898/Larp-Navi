@@ -5463,6 +5463,9 @@ struct Deferred {
     mesh_emu_arena_disp: u8,
     mesh_emu_arena_count: u16,
     mesh_emu_arena_direct_indices: u32,
+    mesh_emu_jumbo_count: u16,
+    mesh_emu_extra_ind: u8,
+    mesh_emu_jumbo_refill_blocked: bool,
     mesh_emu_title_args_clean: bool,
     mesh_emu_map_srv: u128,
     mesh_emu_compact_read: u128,
@@ -5528,6 +5531,9 @@ impl Deferred {
             mesh_emu_arena_disp,
             mesh_emu_arena_count,
             mesh_emu_arena_direct_indices,
+            mesh_emu_jumbo_count,
+            mesh_emu_extra_ind,
+            mesh_emu_jumbo_refill_blocked,
             mesh_emu_title_args_clean,
             mesh_emu_map_srv,
             mesh_emu_compact_read,
@@ -5577,6 +5583,9 @@ impl Deferred {
         *mesh_emu_arena_disp = 0;
         *mesh_emu_arena_count = 0;
         *mesh_emu_arena_direct_indices = 0;
+        *mesh_emu_jumbo_count = 0;
+        *mesh_emu_extra_ind = 0;
+        *mesh_emu_jumbo_refill_blocked = false;
         *mesh_emu_title_args_clean = false;
         *mesh_emu_map_srv = 0;
         *mesh_emu_compact_read = 0;
@@ -13380,32 +13389,56 @@ impl HostList {
         } else {
             0
         };
+        let bufs_opt = crate::mesh_emu::buffers();
         let max_direct = if direct_need > 0 {
-            crate::mesh_emu::buffers().map_or(0, |b| b.fast_arena_max_indices() / 2)
+            bufs_opt.map_or(0, |b| b.fast_arena_max_indices() / 2)
         } else {
             0
         };
+        let (is_jumbo_slot, jumbo_slots, extra_ind_start) = match bufs_opt {
+            Some(b) => {
+                let reg = b.regular_slot_count();
+                let j = b.jumbo_slot_count();
+                (
+                    !is_arena && j > 0 && item.slot_index >= reg && item.slot_index < reg + j,
+                    j,
+                    b.slot_count().min(crate::mesh_emu::RING) as u8,
+                )
+            }
+            None => (false, 0, crate::mesh_emu::RING as u8),
+        };
+        let jumbo_refill_capable = is_jumbo_slot
+            && jumbo_slots >= 4
+            && item.fast.is_none()
+            && item.multi.is_none()
+            && !crate::mesh_emu::compact_enabled()
+            && (item.direct_groups != 0 || (item.cap <= 0xFFFF && item.max_primitives <= 0x1FF));
         let bit = if is_arena { 0 } else { 1u128 << item.slot_index };
         let mut d = self.deferred();
+        let can_refill_jumbo = jumbo_refill_capable
+            && !d.mesh_emu_jumbo_refill_blocked
+            && usize::from(d.mesh_emu_jumbo_count) >= jumbo_slots
+            && (item.direct_groups != 0 || usize::from(d.mesh_emu_extra_ind.max(extra_ind_start)) < crate::mesh_emu::RING);
         let need_flush = if is_arena {
             usize::from(d.mesh_emu_arena_count) >= crate::mesh_emu::arena_batch_limit()
                 || (direct_need > 0
                     && d.mesh_emu_arena_direct_indices > 0
                     && d.mesh_emu_arena_direct_indices.saturating_add(direct_need) > max_direct)
                 || d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
+        } else if can_refill_jumbo {
+            d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
         } else {
             (d.mesh_emu_batch_mask & bit) != 0
                 || d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
-                || (d.mesh_emu_arena_count == 0 && d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit())
+                || (d.mesh_emu_arena_count == 0
+                    && !jumbo_refill_capable
+                    && d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit())
         };
         if need_flush {
             crate::mesh_emu::STAT_FLUSH_COLLISION.fetch_add(1, Ordering::Relaxed);
             if is_arena {
                 crate::mesh_emu::STAT_FLUSH_COLLISION_ARENA.fetch_add(1, Ordering::Relaxed);
-            } else if crate::mesh_emu::buffers().is_some_and(|b| {
-                let reg = b.regular_slot_count();
-                item.slot_index >= reg && item.slot_index < reg + b.jumbo_slot_count()
-            }) {
+            } else if is_jumbo_slot {
                 crate::mesh_emu::STAT_FLUSH_COLLISION_JUMBO.fetch_add(1, Ordering::Relaxed);
             } else {
                 crate::mesh_emu::STAT_FLUSH_COLLISION_REG.fetch_add(1, Ordering::Relaxed);
@@ -13415,6 +13448,9 @@ impl HostList {
             d.mesh_emu_batch_mask = 0;
             d.mesh_emu_arena_count = 0;
             d.mesh_emu_arena_direct_indices = 0;
+            d.mesh_emu_jumbo_count = 0;
+            d.mesh_emu_extra_ind = 0;
+            d.mesh_emu_jumbo_refill_blocked = false;
             drop(d);
             if !items.is_empty() || !tail.is_empty() {
                 crate::mesh_emu::flush_batch(self, &items, &tail);
@@ -13441,6 +13477,28 @@ impl HostList {
                 d.mesh_emu_arena_direct_indices = d.mesh_emu_arena_direct_indices.saturating_add(direct_need);
             }
         } else {
+            if is_jumbo_slot {
+                if jumbo_refill_capable && !d.mesh_emu_jumbo_refill_blocked {
+                    let ord = d.mesh_emu_jumbo_count;
+                    item.jumbo_ord = ord;
+                    if usize::from(ord) >= jumbo_slots {
+                        if item.direct_groups == 0 {
+                            if d.mesh_emu_extra_ind == 0 {
+                                d.mesh_emu_extra_ind = extra_ind_start;
+                            }
+                            item.ind_index = d.mesh_emu_extra_ind;
+                            d.mesh_emu_extra_ind = d.mesh_emu_extra_ind.saturating_add(1);
+                        } else {
+                            item.ind_index = u8::MAX;
+                        }
+                    } else {
+                        item.ind_index = item.slot_index.min(u8::MAX as usize) as u8;
+                    }
+                    d.mesh_emu_jumbo_count = ord.saturating_add(1);
+                } else {
+                    d.mesh_emu_jumbo_refill_blocked = true;
+                }
+            }
             d.mesh_emu_batch_mask |= bit;
         }
         d.mesh_emu_batch.push(item);
@@ -13468,6 +13526,9 @@ impl HostList {
             d.mesh_emu_batch_mask = 0;
             d.mesh_emu_arena_count = 0;
             d.mesh_emu_arena_direct_indices = 0;
+            d.mesh_emu_jumbo_count = 0;
+            d.mesh_emu_extra_ind = 0;
+            d.mesh_emu_jumbo_refill_blocked = false;
             (
                 std::mem::take(&mut d.mesh_emu_batch),
                 std::mem::take(&mut d.mesh_emu_om_tail),
@@ -13693,6 +13754,9 @@ impl HostList {
             d.mesh_emu_arena_disp = 0;
             d.mesh_emu_arena_count = 0;
             d.mesh_emu_arena_direct_indices = 0;
+            d.mesh_emu_jumbo_count = 0;
+            d.mesh_emu_extra_ind = 0;
+            d.mesh_emu_jumbo_refill_blocked = false;
             d.mesh_emu_title_args_clean = false;
             d.mesh_emu_map_srv = 0;
             d.mesh_emu_compact_read = 0;

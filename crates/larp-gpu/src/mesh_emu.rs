@@ -896,6 +896,14 @@ fn apply_om(list: &crate::host::HostList, changes: &[OmChange]) {
 
 pub(crate) struct PendingMeshDraw {
     pub(crate) slot_index: usize,
+    /// Index into `bufs.indirect_batch` (`0..RING`): equals `slot_index` for
+    /// non-refill draws and allocates from `slot_count()..RING` for half-ring
+    /// jumbo refills (`jumbo_ord >= jumbo_slots`) so up to 121+ jumbos share
+    /// the 19 physical jumbo slots without flushing.
+    pub(crate) ind_index: u8,
+    /// Zero-based ordinal among refillable jumbo draws in this batch
+    /// (`u16::MAX` for non-jumbo or non-refillable draws).
+    pub(crate) jumbo_ord: u16,
     /// When `Some(draw_idx)` (`0..ARENA_MAX_DRAWS`), this compacted `indices_only`
     /// fast draw uses the double-buffered GPU-allocated linear index arena instead
     /// of a fixed 4 MiB slot in `fast_ib_pool`.
@@ -1081,11 +1089,18 @@ pub(crate) fn indirect_args_root(args_gpu: u64) -> (u64, u32) {
 }
 
 /// `LARP_MESH_PREP_GROUP=1`: indirect mesh draws address their arguments from the
-/// arguments buffer's base and `PREP_FAST_BATCH` sorts them by it (the v16 grouping,
-/// up to 26 draws per dispatch); by default each reads from its 16-byte record in title order.
+/// arguments buffer's base and `PREP_FAST_BATCH` / `PREP_ARENA_BATCH` sorts them by it
+/// (up to 26 draws per dispatch). Defaults to ON on AMD RDNA hosts (`LARP_MESH_PREP_GROUP=0`
+/// disables; the v16.2 root-constant indexing bug was fixed in `42d0fca2`).
 pub(crate) fn prep_group_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_MESH_PREP_GROUP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("LARP_MESH_PREP_GROUP") {
+        Ok(v) => {
+            let s = v.trim();
+            s != "0" && !s.eq_ignore_ascii_case("false") && !s.eq_ignore_ascii_case("off")
+        }
+        Err(_) => crate::host::host().is_some_and(|h| h.is_amd()),
+    })
 }
 
 pub(crate) fn indirect_fast_cap(baseline: u32, fast: u32) -> Option<u32> {
@@ -1272,7 +1287,7 @@ pub(crate) fn flush_batch(
                 && item.multi.is_none()
                 && item.cap <= 0xFFFF
                 && item.max_primitives <= 0x1FF
-                && item.slot_index < RING
+                && usize::from(item.ind_index) < RING
         };
         if has_arena {
             if let Some(hdrs) = bufs.fast_hdr.as_ref() {
@@ -1545,7 +1560,7 @@ pub(crate) fn flush_batch(
                         count = 0;
                     }
                     cur_base = item.args_base;
-                    let packed = (item.slot_index as u32 & 0x7F)
+                    let packed = (u32::from(item.ind_index) & 0x7F)
                         | ((item.max_primitives & 0x1FF) << 7)
                         | ((item.cap & 0xFFFF) << 16);
                     consts[4 + count * 2] = packed;
@@ -1691,9 +1706,20 @@ pub(crate) fn flush_batch(
         }
     }
 
+    let jumbo_slots = bufs.jumbo_slot_count();
+    let mut jumbo_items: Vec<usize> = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        if item.jumbo_ord != u16::MAX {
+            jumbo_items.push(i);
+        }
+    }
+    let has_jumbo_refill = jumbo_slots >= 4 && jumbo_items.len() > jumbo_slots;
+
     // Queue all batch slots' `output` (-> UAV) and emit ONE combined barrier before Phase 2.
     // `indices_only` fast draws never touch `slot.output` in CS or VS, so skip its barrier!
     // Contiguous `fast_ib_pool` slots share ONE barrier instead of up to 116 per-slot barriers.
+    // For half-ring jumbo refill, skip `jumbo_ord >= jumbo_slots` since jumbos `0..jumbo_slots`
+    // already transition all physical jumbo slots once.
     if has_fast_pool_items && !has_fast_compacted && let Some(pool) = bufs.fast_ib_pool.as_ref() {
         let pool_before = list.mesh_emu_take_fast_pool(false);
         if pool_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < pre_cs_buf.len() {
@@ -1703,6 +1729,9 @@ pub(crate) fn flush_batch(
     }
     for item in items {
         if item.arena_draw.is_some() {
+            continue;
+        }
+        if has_jumbo_refill && item.jumbo_ord != u16::MAX && usize::from(item.jumbo_ord) >= jumbo_slots {
             continue;
         }
         let slot = bufs.slot(item.slot_index);
@@ -1730,15 +1759,192 @@ pub(crate) fn flush_batch(
     // multi-indirect slot maps are present in `pre_cs_buf`.
     sync_point(list, &pre_cs_buf[..n_pre_cs], Wait::None, !use_compact && !has_multi);
 
+    // Phase 2 helper: dispatches a segment of mesh compute items sorted by `(cs_root, cs_pso)`.
+    let dispatch_cs_segment = |cs_indices: &[usize]| {
+        let mut cur_cs_root = 0usize;
+        let mut cur_cs_pso = 0usize;
+        let mut prev_cs: Option<&PendingMeshDraw> = None;
+        let mut prev_cs_output = None;
+        let mut prev_cs_address = None;
+        unsafe {
+            for &idx in cs_indices {
+                let item = &items[idx];
+                let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
+                let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
+                let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
+                if cur_cs_root != root_raw {
+                    l.SetComputeRootSignature(&item.cs_root);
+                    cur_cs_root = root_raw;
+                }
+                if cur_cs_pso != pso_raw {
+                    l.SetPipelineState(&item.cs_pso);
+                    cur_cs_pso = pso_raw;
+                }
+                let same = same_pipeline && prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding));
+                let previous = prev_cs.filter(|_| same_pipeline && (delta || same)).map(|p| &p.cs_binding);
+                if !same && let Some((param, vals)) = &item.cs_binding.user_data
+                    && !previous.is_some_and(|p| same_user_data(p, &item.cs_binding))
+                {
+                    let s = vals.as_slice();
+                    l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
+                }
+                let previous_views = previous.map(|p| p.views.as_slice());
+                for (i, view @ &(param, kind, va)) in item.cs_binding.views.as_slice().iter().enumerate().filter(|_| !same) {
+                    if !changed_view(previous_views, i, view) {
+                        continue;
+                    }
+                    match kind {
+                        0 => l.SetComputeRootConstantBufferView(param, va),
+                        2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
+                        _ => l.SetComputeRootShaderResourceView(param, va),
+                    }
+                }
+                if let Some(draw_idx) = item.arena_draw {
+                    let out_uav_va = bufs.fast_arena_va[arena_bank];
+                    let output = (item.cs_uav_param, out_uav_va);
+                    if update_mesh_root(&mut prev_cs_output, output, delta && same_pipeline) {
+                        l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
+                    }
+                    if let Some(fast) = item.fast {
+                        let hdr_va = bufs.fast_hdr_va[arena_bank] + u64::from(draw_idx) * ARENA_HDR_STRIDE;
+                        l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, hdr_va);
+                    }
+                    let address = (item.cs_base_param, item.direct_base, item.cs_map_param, bufs.dummy_srv_va);
+                    if update_mesh_root(&mut prev_cs_address, address, delta && same_pipeline) {
+                        if let Some(base_param) = item.cs_base_param {
+                            l.SetComputeRoot32BitConstant(base_param, item.direct_base, 0);
+                        }
+                        if let Some(map_param) = item.cs_map_param {
+                            l.SetComputeRootShaderResourceView(map_param, bufs.dummy_srv_va);
+                        }
+                    }
+                    prev_cs = Some(item);
+                    if item.direct_groups != 0 {
+                        note_dred(list, || {
+                            format!(
+                                "mesh_emu cs arena direct draw={} bank={} g={} {}",
+                                draw_idx,
+                                arena_bank,
+                                item.direct_groups,
+                                item.dred_label.as_deref().unwrap_or("")
+                            )
+                        });
+                        l.Dispatch(item.direct_groups, 1, 1);
+                    } else if let Some(disps) = bufs.arena_dispatch.as_ref() {
+                        note_dred(list, || {
+                            format!(
+                                "mesh_emu cs arena indirect draw={} bank={} {}",
+                                draw_idx,
+                                arena_bank,
+                                item.dred_label.as_deref().unwrap_or("")
+                            )
+                        });
+                        l.ExecuteIndirect(
+                            &bufs.dispatch_sig,
+                            1,
+                            &disps[arena_bank],
+                            u64::from(draw_idx) * ARENA_DISPATCH_STRIDE,
+                            None,
+                            0,
+                        );
+                    }
+                    continue;
+                }
+                let slot = bufs.slot(item.slot_index);
+                let out_uav_va = if item.compacted() {
+                    slot.compact_va + COMPACT_IB_OFFSET
+                } else if item.indices_only() {
+                    slot.compact_va
+                } else {
+                    slot.output_va
+                };
+                let output = (item.cs_uav_param, out_uav_va);
+                if update_mesh_root(&mut prev_cs_output, output, delta && same_pipeline) {
+                    l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
+                }
+                if let Some(fast) = item.fast {
+                    let ib_uav_va = if item.indices_only() && !item.compacted() {
+                        bufs.dummy_uav_va
+                    } else {
+                        slot.compact_va
+                    };
+                    l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, ib_uav_va);
+                }
+                let (cs_base, cs_map) = if item.multi.is_some() {
+                    (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
+                } else {
+                    (item.direct_base, bufs.dummy_srv_va)
+                };
+                let address = (item.cs_base_param, cs_base, item.cs_map_param, cs_map);
+                if update_mesh_root(&mut prev_cs_address, address, delta && same_pipeline) {
+                    if let Some(base_param) = item.cs_base_param {
+                        l.SetComputeRoot32BitConstant(base_param, cs_base, 0);
+                    }
+                    if let Some(map_param) = item.cs_map_param {
+                        l.SetComputeRootShaderResourceView(map_param, cs_map);
+                    }
+                }
+                prev_cs = Some(item);
+                if item.direct_groups != 0 {
+                    note_dred(list, || {
+                        format!(
+                            "mesh_emu cs direct slot={} out={:#x} g={} {}",
+                            item.slot_index,
+                            out_uav_va,
+                            item.direct_groups,
+                            item.dred_label.as_deref().unwrap_or("")
+                        )
+                    });
+                    l.Dispatch(item.direct_groups, 1, 1);
+                } else {
+                    note_dred(list, || {
+                        format!(
+                            "mesh_emu cs indirect slot={} out={:#x} ind={:#x} {}",
+                            item.slot_index,
+                            out_uav_va,
+                            slot.indirect_va,
+                            item.dred_label.as_deref().unwrap_or("")
+                        )
+                    });
+                    let use_batch_ind = !use_compact
+                        && item.multi.is_none()
+                        && item.cap <= 0xFFFF
+                        && item.max_primitives <= 0x1FF
+                        && usize::from(item.ind_index) < RING;
+                    let (ind_res, ind_off) = if use_batch_ind {
+                        (&bufs.indirect_batch[batch_ind_bank], u64::from(item.ind_index) * 64 + INDIRECT_DISPATCH_OFFSET)
+                    } else {
+                        (&slot.indirect, INDIRECT_DISPATCH_OFFSET)
+                    };
+                    l.ExecuteIndirect(
+                        &bufs.dispatch_sig,
+                        1,
+                        ind_res,
+                        ind_off,
+                        None,
+                        0,
+                    );
+                }
+            }
+        }
+    };
+
     // Phase 2: All emulated mesh compute dispatches back-to-back, grouped by
     // `(cs_root, cs_pso)` to slash Compute PSO switches and root rebinds (all
     // dispatches in the batch are read-only on title memory and write disjoint
     // scratch slots; Phase 3 raster remains in exact title draw order).
+    // When half-ring jumbo refill is active, only jumbos `0..jumbo_slots` run
+    // here; jumbos `jumbo_slots..` are refilled in overlapping half-ring chunks
+    // during Phase 3 rasterization.
     crate::cardzones::own(list, "mesh emulation compute");
     let mut cs_order = [0usize; MAX_BATCH_ITEMS];
-    let n_cs_items = items.len().min(MAX_BATCH_ITEMS);
-    for i in 0..n_cs_items {
-        cs_order[i] = i;
+    let mut n_cs_items = 0usize;
+    for (i, item) in items.iter().enumerate().take(MAX_BATCH_ITEMS) {
+        if has_jumbo_refill && item.jumbo_ord != u16::MAX && usize::from(item.jumbo_ord) >= jumbo_slots {
+            continue;
+        }
+        cs_order[n_cs_items] = i;
+        n_cs_items += 1;
     }
     cs_order[..n_cs_items].sort_by_key(|&i| {
         (
@@ -1746,172 +1952,7 @@ pub(crate) fn flush_batch(
             windows::core::Interface::as_raw(&items[i].cs_pso) as usize,
         )
     });
-    let mut cur_cs_root = 0usize;
-    let mut cur_cs_pso = 0usize;
-    let mut prev_cs: Option<&PendingMeshDraw> = None;
-    let mut prev_cs_output = None;
-    let mut prev_cs_address = None;
-    unsafe {
-        for &idx in &cs_order[..n_cs_items] {
-            let item = &items[idx];
-            let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
-            let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
-            let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
-            if cur_cs_root != root_raw {
-                l.SetComputeRootSignature(&item.cs_root);
-                cur_cs_root = root_raw;
-            }
-            if cur_cs_pso != pso_raw {
-                l.SetPipelineState(&item.cs_pso);
-                cur_cs_pso = pso_raw;
-            }
-            let same = same_pipeline && prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding));
-            let previous = prev_cs.filter(|_| same_pipeline && (delta || same)).map(|p| &p.cs_binding);
-            if !same && let Some((param, vals)) = &item.cs_binding.user_data
-                && !previous.is_some_and(|p| same_user_data(p, &item.cs_binding))
-            {
-                let s = vals.as_slice();
-                l.SetComputeRoot32BitConstants(*param, s.len() as u32, s.as_ptr().cast(), 0);
-            }
-            let previous_views = previous.map(|p| p.views.as_slice());
-            for (i, view @ &(param, kind, va)) in item.cs_binding.views.as_slice().iter().enumerate().filter(|_| !same) {
-                if !changed_view(previous_views, i, view) {
-                    continue;
-                }
-                match kind {
-                    0 => l.SetComputeRootConstantBufferView(param, va),
-                    2 => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: va }),
-                    _ => l.SetComputeRootShaderResourceView(param, va),
-                }
-            }
-            if let Some(draw_idx) = item.arena_draw {
-                let out_uav_va = bufs.fast_arena_va[arena_bank];
-                let output = (item.cs_uav_param, out_uav_va);
-                if update_mesh_root(&mut prev_cs_output, output, delta && same_pipeline) {
-                    l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
-                }
-                if let Some(fast) = item.fast {
-                    let hdr_va = bufs.fast_hdr_va[arena_bank] + u64::from(draw_idx) * ARENA_HDR_STRIDE;
-                    l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, hdr_va);
-                }
-                let address = (item.cs_base_param, item.direct_base, item.cs_map_param, bufs.dummy_srv_va);
-                if update_mesh_root(&mut prev_cs_address, address, delta && same_pipeline) {
-                    if let Some(base_param) = item.cs_base_param {
-                        l.SetComputeRoot32BitConstant(base_param, item.direct_base, 0);
-                    }
-                    if let Some(map_param) = item.cs_map_param {
-                        l.SetComputeRootShaderResourceView(map_param, bufs.dummy_srv_va);
-                    }
-                }
-                prev_cs = Some(item);
-                if item.direct_groups != 0 {
-                    note_dred(list, || {
-                        format!(
-                            "mesh_emu cs arena direct draw={} bank={} g={} {}",
-                            draw_idx,
-                            arena_bank,
-                            item.direct_groups,
-                            item.dred_label.as_deref().unwrap_or("")
-                        )
-                    });
-                    l.Dispatch(item.direct_groups, 1, 1);
-                } else if let Some(disps) = bufs.arena_dispatch.as_ref() {
-                    note_dred(list, || {
-                        format!(
-                            "mesh_emu cs arena indirect draw={} bank={} {}",
-                            draw_idx,
-                            arena_bank,
-                            item.dred_label.as_deref().unwrap_or("")
-                        )
-                    });
-                    l.ExecuteIndirect(
-                        &bufs.dispatch_sig,
-                        1,
-                        &disps[arena_bank],
-                        u64::from(draw_idx) * ARENA_DISPATCH_STRIDE,
-                        None,
-                        0,
-                    );
-                }
-                continue;
-            }
-            let slot = bufs.slot(item.slot_index);
-            let out_uav_va = if item.compacted() {
-                slot.compact_va + COMPACT_IB_OFFSET
-            } else if item.indices_only() {
-                slot.compact_va
-            } else {
-                slot.output_va
-            };
-            let output = (item.cs_uav_param, out_uav_va);
-            if update_mesh_root(&mut prev_cs_output, output, delta && same_pipeline) {
-                l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
-            }
-            if let Some(fast) = item.fast {
-                let ib_uav_va = if item.indices_only() && !item.compacted() {
-                    bufs.dummy_uav_va
-                } else {
-                    slot.compact_va
-                };
-                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, ib_uav_va);
-            }
-            let (cs_base, cs_map) = if item.multi.is_some() {
-                (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
-            } else {
-                (item.direct_base, bufs.dummy_srv_va)
-            };
-            let address = (item.cs_base_param, cs_base, item.cs_map_param, cs_map);
-            if update_mesh_root(&mut prev_cs_address, address, delta && same_pipeline) {
-                if let Some(base_param) = item.cs_base_param {
-                    l.SetComputeRoot32BitConstant(base_param, cs_base, 0);
-                }
-                if let Some(map_param) = item.cs_map_param {
-                    l.SetComputeRootShaderResourceView(map_param, cs_map);
-                }
-            }
-            prev_cs = Some(item);
-            if item.direct_groups != 0 {
-                note_dred(list, || {
-                    format!(
-                        "mesh_emu cs direct slot={} out={:#x} g={} {}",
-                        item.slot_index,
-                        out_uav_va,
-                        item.direct_groups,
-                        item.dred_label.as_deref().unwrap_or("")
-                    )
-                });
-                l.Dispatch(item.direct_groups, 1, 1);
-            } else {
-                note_dred(list, || {
-                    format!(
-                        "mesh_emu cs indirect slot={} out={:#x} ind={:#x} {}",
-                        item.slot_index,
-                        out_uav_va,
-                        slot.indirect_va,
-                        item.dred_label.as_deref().unwrap_or("")
-                    )
-                });
-                let use_batch_ind = !use_compact
-                    && item.multi.is_none()
-                    && item.cap <= 0xFFFF
-                    && item.max_primitives <= 0x1FF
-                    && item.slot_index < RING;
-                let (ind_res, ind_off) = if use_batch_ind {
-                    (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DISPATCH_OFFSET)
-                } else {
-                    (&slot.indirect, INDIRECT_DISPATCH_OFFSET)
-                };
-                l.ExecuteIndirect(
-                    &bufs.dispatch_sig,
-                    1,
-                    ind_res,
-                    ind_off,
-                    None,
-                    0,
-                );
-            }
-        }
-    }
+    dispatch_cs_segment(&cs_order[..n_cs_items]);
 
     // Transition touched `output` slots from UAV -> NON_PIXEL_SHADER_RESOURCE,
     // double-buffered arena from UAV -> INDEX_BUFFER + header UAV -> INDIRECT_ARGUMENT,
@@ -1948,6 +1989,9 @@ pub(crate) fn flush_batch(
     }
     for item in items {
         if item.arena_draw.is_some() {
+            continue;
+        }
+        if has_jumbo_refill && item.jumbo_ord != u16::MAX && usize::from(item.jumbo_ord) >= jumbo_slots {
             continue;
         }
         let slot = bufs.slot(item.slot_index);
@@ -2040,11 +2084,74 @@ pub(crate) fn flush_batch(
     let mut prev_gfx_address = None;
     let mut arena_ib_bound = false;
     let ib_bytes = (bufs.compact_bytes - COMPACT_IB_OFFSET) as u32;
+    let half_jumbo = jumbo_slots / 2;
+    let mut jumbo_in_srv = jumbo_slots;
+    let mut jumbo_dispatched = jumbo_slots;
+    let mut jumbo_drawn = 0usize;
     unsafe {
         l.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         );
         for item in items {
+            if has_jumbo_refill && item.jumbo_ord != u16::MAX {
+                let ord = usize::from(item.jumbo_ord);
+                let next_chunk = (jumbo_items.len() - jumbo_dispatched).min(half_jumbo);
+                let can_dispatch_next = next_chunk > 0
+                    && jumbo_drawn + jumbo_slots >= jumbo_dispatched + next_chunk;
+                let must_make_srv = ord >= jumbo_in_srv;
+                if can_dispatch_next || must_make_srv {
+                    let mut refill_barriers: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING] =
+                        [None; RING];
+                    let mut n_refill = 0usize;
+                    if jumbo_in_srv < jumbo_dispatched {
+                        for &ji in &jumbo_items[jumbo_in_srv..jumbo_dispatched] {
+                            let s = bufs.slot(items[ji].slot_index);
+                            if n_refill < refill_barriers.len() {
+                                refill_barriers[n_refill] = Some((
+                                    &s.output,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                ));
+                                n_refill += 1;
+                            }
+                        }
+                        jumbo_in_srv = jumbo_dispatched;
+                    }
+                    if can_dispatch_next {
+                        for &ji in &jumbo_items[jumbo_dispatched..jumbo_dispatched + next_chunk] {
+                            let s = bufs.slot(items[ji].slot_index);
+                            if n_refill < refill_barriers.len() {
+                                refill_barriers[n_refill] = Some((
+                                    &s.output,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                ));
+                                n_refill += 1;
+                            }
+                        }
+                    }
+                    if n_refill > 0 {
+                        sync_point(list, &refill_barriers[..n_refill], Wait::None, !use_compact);
+                    }
+                    if can_dispatch_next {
+                        let mut seg = [0usize; RING];
+                        let seg_slice = &mut seg[..next_chunk];
+                        seg_slice.copy_from_slice(&jumbo_items[jumbo_dispatched..jumbo_dispatched + next_chunk]);
+                        seg_slice.sort_by_key(|&i| {
+                            (
+                                windows::core::Interface::as_raw(&items[i].cs_root) as usize,
+                                windows::core::Interface::as_raw(&items[i].cs_pso) as usize,
+                            )
+                        });
+                        dispatch_cs_segment(seg_slice);
+                        jumbo_dispatched += next_chunk;
+                        cur_gfx_pso = 0;
+                        prev_gfx = None;
+                        prev_gfx_output = None;
+                        prev_gfx_address = None;
+                    }
+                }
+            }
             if !item.pre_om.is_empty() {
                 apply_om(list, &item.pre_om);
             }
@@ -2145,6 +2252,9 @@ pub(crate) fn flush_batch(
                 prev_gfx_address = None;
             }
             prev_gfx = Some(item);
+            if has_jumbo_refill && item.jumbo_ord != u16::MAX {
+                jumbo_drawn += 1;
+            }
             if skip_draw() {
                 continue;
             }
@@ -2189,9 +2299,9 @@ pub(crate) fn flush_batch(
                         && item.multi.is_none()
                         && item.cap <= 0xFFFF
                         && item.max_primitives <= 0x1FF
-                        && item.slot_index < RING;
+                        && usize::from(item.ind_index) < RING;
                     let (ind_res, ind_draw_off) = if use_batch_ind {
-                        (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
+                        (&bufs.indirect_batch[batch_ind_bank], u64::from(item.ind_index) * 64 + INDIRECT_DRAW_OFFSET)
                     } else {
                         (&slot.indirect, INDIRECT_DRAW_OFFSET)
                     };
@@ -2256,9 +2366,9 @@ pub(crate) fn flush_batch(
                     && item.multi.is_none()
                     && item.cap <= 0xFFFF
                     && item.max_primitives <= 0x1FF
-                    && item.slot_index < RING;
+                    && usize::from(item.ind_index) < RING;
                 let (ind_res, ind_draw_off) = if use_batch_ind {
-                    (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
+                    (&bufs.indirect_batch[batch_ind_bank], u64::from(item.ind_index) * 64 + INDIRECT_DRAW_OFFSET)
                 } else {
                     (&slot.indirect, INDIRECT_DRAW_OFFSET)
                 };

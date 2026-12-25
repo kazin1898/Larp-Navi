@@ -6972,6 +6972,8 @@ impl State {
                 };
                 list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                     slot_index: slot.index,
+                    ind_index: slot.index.min(u8::MAX as usize) as u8,
+                    jumbo_ord: u16::MAX,
                     arena_draw: None,
                     arena_direct_start: 0,
                     direct_groups: total,
@@ -7007,6 +7009,8 @@ impl State {
                     };
                     list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                         slot_index: slot.index,
+                        ind_index: slot.index.min(u8::MAX as usize) as u8,
+                        jumbo_ord: u16::MAX,
                         arena_draw: None,
                         arena_direct_start: 0,
                         direct_groups: count,
@@ -7276,6 +7280,8 @@ impl State {
         let item = |slot_index: usize, arena_draw: Option<u16>, groups: u32, base: u32, cs_binding: crate::mesh_emu::ResolvedStage, gfx_bindings: crate::mesh_emu::GfxBindings| {
             crate::mesh_emu::PendingMeshDraw {
                 slot_index,
+                ind_index: slot_index.min(u8::MAX as usize) as u8,
+                jumbo_ord: u16::MAX,
                 arena_draw,
                 arena_direct_start: 0,
                 direct_groups: groups,
@@ -7670,6 +7676,8 @@ impl State {
             };
             list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                 slot_index: slot.index,
+                ind_index: slot.index.min(u8::MAX as usize) as u8,
+                jumbo_ord: u16::MAX,
                 arena_draw: None,
                 arena_direct_start: 0,
                 direct_groups: 0,
