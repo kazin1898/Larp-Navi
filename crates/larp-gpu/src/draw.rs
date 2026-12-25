@@ -4515,9 +4515,11 @@ impl State {
                             self.host_word(compute_title, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
-                    let listed = made
-                        .iter()
-                        .find(|m| m.0 == u.slot && u.root == RootType::Table);
+                    let listed = if u.root == RootType::Table {
+                        made.iter().find(|m| m.0 == u.slot)
+                    } else {
+                        None
+                    };
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute_title, u.slot, u.root, u.dword),
@@ -6796,7 +6798,11 @@ impl State {
                         self.host_word(false, kind, u.slot, u.dword, memory.as_ref());
                     continue;
                 }
-                let listed = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
+                let listed = if u.root == RootType::Table {
+                    made.iter().find(|m| m.0 == u.slot)
+                } else {
+                    None
+                };
                 slice[u.index as usize] = match listed {
                     Some(&(_, offset)) => offset,
                     None => self.user_value(false, u.slot, u.root, u.dword),
@@ -8401,34 +8407,49 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            built.owing.clear();
+            built.owing.resize(built.words.len().div_ceil(64), 0);
+            built.owed = 0;
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let slot = k as TableSlot;
-                // SAFETY: an entry of the table in the view heap, 32 bytes.
-                let record = title(k).map(|_| unsafe { (handle(k) as *const [u64; 4]).read_unaligned() });
-                // The entry of the list before, if its word was found from
-                // this very record; and whether its word names bytes by
-                // their place (the slots of those are in the entries' order).
-                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                let title_slot = title(k);
+                let h = handle(k);
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
-                // Carried: a staged view's slot or the null slot, bytes'
-                // place, the place of constants the card reads in place.
                 let carries = |old: u32| match Own::of(old) {
                     Own::None => true,
                     Own::Place => was_bytes || built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
                     Own::View | Own::Refused => false,
                 };
+                // Fast zero-seqlock carry path when comparing against the previous table fill.
+                let mut decoded_once: Option<Option<crate::descriptor::DecodedRecord>> = None;
+                let record = if from_before {
+                    // SAFETY: an entry of the table in the view heap, 32 bytes.
+                    title_slot.map(|_| unsafe { (h as *const [u64; 4]).read_unaligned() })
+                } else {
+                    title_slot.map(|_| {
+                        let (raw, dec) = crate::descriptor::read_entry_record(h);
+                        decoded_once = Some(dec);
+                        raw
+                    })
+                };
+                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
                 let kept = match before {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
-                        self.carry_checked(list, title(k), host, heap_key, staged_here, handle(k), old, built.words[k as usize], was_bytes);
-                        built.entries[i] = match Lasts::of(old) {
+                        self.carry_checked(list, title_slot, host, heap_key, staged_here, h, old, built.words[k as usize], was_bytes);
+                        let carried_e = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
+                        built.entries[i] = carried_e;
+                        if carried_e & OWED != 0 {
+                            built.owing[k as usize / 64] |= 1 << (k % 64);
+                            built.owed += 1;
+                        }
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -8446,22 +8467,46 @@ impl State {
                 if from_before {
                     built.found[k as usize / 64] |= 1 << (k % 64);
                 }
-                let entry = match title(k).and_then(|_| bytes_word(list, host, handle(k))) {
-                    Some(word) => {
+                let (record, decoded) = match decoded_once {
+                    Some(dec) => (record, dec),
+                    None => match title_slot {
+                        Some(_) => {
+                            let (raw, dec) = crate::descriptor::read_entry_record(h);
+                            (Some(raw), dec)
+                        }
+                        None => (None, None),
+                    },
+                };
+                let entry = match decoded {
+                    Some(crate::descriptor::DecodedRecord::Staged(ref r))
+                        if let Some(word) = bytes_word_of(list, host, r) =>
+                    {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
                     }
-                    None => {
-                        self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(e), reads.has(k), kept)?
-                    }
+                    _ => self.list_entry_decoded(
+                        list,
+                        title_slot,
+                        host,
+                        heap_key,
+                        staged_here,
+                        decoded,
+                        entry_kind(e),
+                        reads.has(k),
+                        kept,
+                    )?,
                 };
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
-                built.entries[i] = walked(e, &entry);
+                let new_e = walked(e, &entry);
+                built.entries[i] = new_e;
+                if new_e & OWED != 0 {
+                    built.owing[k as usize / 64] |= 1 << (k % 64);
+                    built.owed += 1;
+                }
             }
-            built.owe();
             if changed {
                 (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
             }
@@ -8669,35 +8714,58 @@ impl State {
         } else {
             None
         };
+        let (_, decoded) = crate::descriptor::read_entry_record(handle);
         if let Some(slot) = slot
-            && let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
-            && q.index == slot
+            && let Some(crate::descriptor::DecodedRecord::Staged(ref r)) = decoded
             && let Some(n) = stage::numbered(slot)
         {
-            if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
-            {
-                #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
-                count_view(Sight::Repeat);
-                return Some(lasts);
-            }
-            if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == slot
-            {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
-                    Some(steady) if self.seen.named.test(n) => {
-                        self.seen.made_ready(list, n, steady);
-                        Some(steady.lasts())
+            let mut ready_lasts = None;
+            let seen_named = self.seen.named.test(n);
+            match stage::quick_or_find(r, &self.live, |q| {
+                if q.index == slot && seen_named {
+                    ready_lasts = self.seen.ready(list, n, kind, q.texture);
+                    return ready_lasts.is_some();
+                }
+                false
+            }) {
+                Some(stage::QuickOrTaken::Quick(_q)) => {
+                    #[cfg(feature = "diagnostics")]
+                    self.repeat_checked(list, r, !_q.texture);
+                    count_view(Sight::Repeat);
+                    return ready_lasts;
+                }
+                Some(stage::QuickOrTaken::Taken(taken)) if taken.index() == slot => {
+                    return match readable(list, kind, taken.view(), Some(&taken)) {
+                        Some(steady) if seen_named => {
+                            self.seen.made_ready(list, n, steady);
+                            Some(steady.lasts())
+                        }
+                        _ => None,
+                    };
+                }
+                _ => {
+                    if let Some(taken) = stage::find(r, &self.live)
+                        && taken.index() == slot
+                    {
+                        return match readable(list, kind, taken.view(), Some(&taken)) {
+                            Some(steady) if seen_named => {
+                                self.seen.made_ready(list, n, steady);
+                                Some(steady.lasts())
+                            }
+                            _ => None,
+                        };
                     }
-                    _ => None,
-                };
+                }
             }
         }
-        match crate::descriptor::view(handle) {
-            Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+        match decoded {
+            Some(crate::descriptor::DecodedRecord::Constant(..)) | None => Some(Lasts::List),
+            Some(crate::descriptor::DecodedRecord::Staged(r)) => {
+                match crate::descriptor::view_from_words(r.i, r.generation) {
+                    Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+                    None => Some(Lasts::List),
+                }
+            }
         }
     }
 
@@ -8807,6 +8875,23 @@ impl State {
         read: bool,
         kept: Option<(Own, u32)>,
     ) -> Option<Entry> {
+        let decoded = title.and_then(|_| crate::descriptor::read_entry_record(handle).1);
+        self.list_entry_decoded(list, title, host, heap_key, staged_here, decoded, kind, read, kept)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_entry_decoded(
+        &mut self,
+        list: &HostList,
+        title: Option<u32>,
+        host: &crate::descriptor::host::HostHeap,
+        heap_key: usize,
+        staged_here: bool,
+        decoded: Option<crate::descriptor::DecodedRecord>,
+        kind: ResourceType,
+        read: bool,
+        kept: Option<(Own, u32)>,
+    ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got};
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -8834,25 +8919,50 @@ impl State {
             count(null_kind);
             return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
         }
-        let record = crate::descriptor::staged_record(handle);
+        let record = match decoded {
+            Some(crate::descriptor::DecodedRecord::Staged(r)) => Some(r),
+            _ => None,
+        };
         // Named by the list already, with nothing left to make readable (or
-        // nothing to make readable now: the stage does not read it).
+        // nothing to make readable now: the stage does not read it); or
+        // resolved directly to `Taken` without hashing/loading twice.
+        let mut fast_taken: Option<stage::Taken> = None;
         if staged_here
             && let Some(r) = &record
-            && let Some(q) = stage::quick(r)
-            && let Some(n) = stage::numbered(q.index)
-            && self.seen.named.test(n)
         {
-            let ready = self.seen.ready(list, n, kind, q.texture);
-            if ready.is_some() || !read {
-                #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, r, read && !q.texture);
-                count_view(if q.carried { Sight::Carried } else { Sight::Table });
-                count_view(Sight::Repeat);
-                count(staged_kind);
-                as_constants();
-                let lasts = ready.unwrap_or(Lasts::Counts);
-                return Some(Entry { word: pack_table_word(q.index, host), owed: ready.is_none(), lasts, own: Own::None });
+            let mut ready_out = None;
+            let seen_ref = &mut self.seen;
+            match stage::quick_or_find(r, &self.live, |q| {
+                if let Some(n) = stage::numbered(q.index)
+                    && seen_ref.named.test(n)
+                {
+                    let ready = seen_ref.ready(list, n, kind, q.texture);
+                    if ready.is_some() || !read {
+                        ready_out = ready;
+                        return true;
+                    }
+                }
+                false
+            }) {
+                Some(stage::QuickOrTaken::Quick(q)) => {
+                    #[cfg(feature = "diagnostics")]
+                    self.repeat_checked(list, r, read && !q.texture);
+                    count_view(if q.carried { Sight::Carried } else { Sight::Table });
+                    count_view(Sight::Repeat);
+                    count(staged_kind);
+                    as_constants();
+                    let lasts = ready_out.unwrap_or(Lasts::Counts);
+                    let word = if q.texture {
+                        q.index & PACKED_SLOT_MASK
+                    } else {
+                        pack_table_word(q.index, host)
+                    };
+                    return Some(Entry { word, owed: ready_out.is_none(), lasts, own: Own::None });
+                }
+                Some(stage::QuickOrTaken::Taken(taken)) => {
+                    fast_taken = Some(taken);
+                }
+                None => {}
             }
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -8870,78 +8980,90 @@ impl State {
                 crate::nullviews::note(crate::nullviews::buffer_why(crate::nullviews::last()), 0, 0, _view);
             }
         };
-        let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
-                Got::Staged(taken) => {
-                    // What its making noted (a structured view read raw).
-                    #[cfg(feature = "diagnostics")]
-                    let why = taken.why();
-                    #[cfg(not(feature = "diagnostics"))]
-                    let why = 0;
-                    #[cfg(feature = "diagnostics")]
-                    if read {
-                        crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
-                    }
-                    let index = taken.index();
-                    let n = stage::numbered(index);
-                    count_view(match (taken.made, taken.found) {
-                        (true, _) => Sight::Made,
-                        (false, Found::Table) => Sight::Table,
-                        (false, Found::Carried) => Sight::Carried,
-                        (false, Found::Fallback) => Sight::Fallback,
-                    });
-                    match n {
-                        Some(n) if self.seen.named.test(n) => count_view(Sight::Repeat),
-                        _ => {
-                            count_view(Sight::First);
-                            if let Some(n) = n {
-                                self.seen.named.set(n);
-                            }
+        let staged_got = match (fast_taken, record) {
+            (Some(taken), _) => Some(Got::Staged(taken)),
+            (None, Some(r)) if staged_here => Some(stage::take(&r, &self.live)),
+            _ => None,
+        };
+        let view = match staged_got {
+            Some(Got::Staged(taken)) => {
+                // What its making noted (a structured view read raw).
+                #[cfg(feature = "diagnostics")]
+                let why = taken.why();
+                #[cfg(not(feature = "diagnostics"))]
+                let why = 0;
+                #[cfg(feature = "diagnostics")]
+                if read {
+                    crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
+                }
+                let index = taken.index();
+                let n = stage::numbered(index);
+                count_view(match (taken.made, taken.found) {
+                    (true, _) => Sight::Made,
+                    (false, Found::Table) => Sight::Table,
+                    (false, Found::Carried) => Sight::Carried,
+                    (false, Found::Fallback) => Sight::Fallback,
+                });
+                match n {
+                    Some(n) if self.seen.named.test(n) => count_view(Sight::Repeat),
+                    _ => {
+                        count_view(Sight::First);
+                        if let Some(n) = n {
+                            self.seen.named.set(n);
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
-                    // (A view whose making noted something is made
-                    // readable at every use: the note is counted so.)
-                    if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
-                        && let Some(steady) = after(taken.view(), Some(&taken))
-                        && let Some(n) = n
-                        && why == 0
-                    {
-                        self.seen.made_ready(list, n, steady);
-                    }
-                    // Owed at its next read unless the list's bits say the
-                    // slot is ready for the kind.
-                    let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
-                    count(staged_kind);
-                    as_constants();
-                    let lasts = ready.unwrap_or(Lasts::Counts);
-                    return Some(Entry { word: pack_table_word(index, host), owed: ready.is_none(), lasts, own: Own::None });
                 }
-                Got::Direct(view) | Got::Other(view) => Some(view),
-                Got::Refused(view) => {
-                    null_read(&view);
-                    let index = match kept_as(Own::Refused) {
-                        Some(index) => index,
-                        None => {
-                            let index = self.single(heap_key, host)?;
-                            host.make_null_for(index, &view);
-                            index
-                        }
-                    };
-                    let steady = after(&view, None);
-                    count(single_kind);
-                    as_constants();
-                    return Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
+                let texture = crate::descriptor::host::is_texture_view(taken.view());
+                // (A view whose making noted something is made
+                // readable at every use: the note is counted so.)
+                if !n.is_some_and(|n| self.seen.ready(list, n, kind, texture).is_some())
+                    && let Some(steady) = after(taken.view(), Some(&taken))
+                    && let Some(n) = n
+                    && why == 0
+                {
+                    self.seen.made_ready(list, n, steady);
                 }
-                Got::Gone => None,
-            },
-            _ => {
-                let view = crate::descriptor::view(handle);
-                if record.is_some() && view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
-                    count(elsewhere_kind);
-                }
-                view
+                // Owed at its next read unless the list's bits say the
+                // slot is ready for the kind.
+                let ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
+                count(staged_kind);
+                as_constants();
+                let lasts = ready.unwrap_or(Lasts::Counts);
+                let word = if texture {
+                    index & PACKED_SLOT_MASK
+                } else {
+                    pack_table_word(index, host)
+                };
+                return Some(Entry { word, owed: ready.is_none(), lasts, own: Own::None });
             }
+            Some(Got::Direct(view) | Got::Other(view)) => Some(view),
+            Some(Got::Refused(view)) => {
+                null_read(&view);
+                let index = match kept_as(Own::Refused) {
+                    Some(index) => index,
+                    None => {
+                        let index = self.single(heap_key, host)?;
+                        host.make_null_for(index, &view);
+                        index
+                    }
+                };
+                let steady = after(&view, None);
+                count(single_kind);
+                as_constants();
+                return Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
+            }
+            Some(Got::Gone) => None,
+            None => match decoded {
+                Some(crate::descriptor::DecodedRecord::Constant(address, size)) => Some(View::Constant(address, size)),
+                Some(crate::descriptor::DecodedRecord::Staged(r)) => {
+                    let view = crate::descriptor::view_from_words(r.i, r.generation);
+                    if view.as_ref().is_some_and(|v| !matches!(v, View::Constant(..))) {
+                        count(elsewhere_kind);
+                    }
+                    view
+                }
+                None => None,
+            },
         };
         let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
         // A constant view's place, kept: its bytes were asked for when it was
@@ -10174,13 +10296,19 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
-fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
-    let r = crate::descriptor::staged_record(handle)?;
-    let (at, len) = crate::descriptor::stage::carried_bytes(&r)?;
+#[inline]
+fn bytes_word_of(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
     let units = host.heap_view(at, len)?;
     let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
     copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
     Some(larp_shader::emit::BYTES_IN_HEAP | units)
+}
+
+#[cfg(feature = "diagnostics")]
+fn bytes_word(list: &HostList, host: &crate::descriptor::host::HostHeap, handle: u64) -> Option<u32> {
+    let r = crate::descriptor::staged_record(handle)?;
+    bytes_word_of(list, host, &r)
 }
 
 /// A list's entry (its index and class) with what a walk found: what its

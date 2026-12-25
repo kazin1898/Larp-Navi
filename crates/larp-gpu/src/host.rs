@@ -9453,7 +9453,7 @@ impl Host {
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            if due.len() >= 16 {
+            if due.len() >= 64 {
                 let workers = due.len().min(4);
                 let chunk_size = due.len().div_ceil(workers);
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = due
@@ -9835,7 +9835,7 @@ impl Host {
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
-        if slots.len() >= 16 {
+        if slots.len() >= 64 {
             let workers = slots.len().min(4);
             let chunk_size = slots.len().div_ceil(workers);
             let jobs: Vec<Box<dyn FnOnce() + Send>> = slots
@@ -12394,7 +12394,6 @@ impl Host {
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
         let mut open_objects: Vec<std::sync::Arc<crate::bufobj::Object>> = Vec::new();
-        let mut open_bytes: usize = 0;
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -12406,31 +12405,14 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                open_bytes = open_bytes.saturating_add(object.len);
+                if matches!(crate::shadow::object_written_open(object), crate::bufobj::Closed::Sent) {
+                    crate::bufobj::sent_at_submission(object.len as u64);
+                }
                 open_objects.push(std::sync::Arc::clone(object));
             }
             #[cfg(feature = "diagnostics")]
             if !used.is_empty() {
                 crate::bufobj::submitting(used);
-            }
-        }
-        if open_objects.len() >= 2 && open_bytes >= 256 * 1024 {
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = open_objects
-                .into_iter()
-                .map(|object| -> Box<dyn FnOnce() + Send> {
-                    Box::new(move || {
-                        if matches!(crate::shadow::object_written_open(&object), crate::bufobj::Closed::Sent) {
-                            crate::bufobj::sent_at_submission(object.len as u64);
-                        }
-                    })
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
-        } else {
-            for object in &open_objects {
-                if matches!(crate::shadow::object_written_open(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
-                }
             }
         }
         #[cfg(feature = "diagnostics")]

@@ -121,7 +121,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    state: std::cell::UnsafeCell<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -222,13 +222,13 @@ fn with_state_untimed(
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the title passes one of our lists; D3D12 command lists are
+    // strictly single-threaded while open (recording/reset/close).
+    let state = unsafe { &mut *(*this.cast::<List>()).state.get() };
     if mark_used {
-        guard.mark_used();
+        state.mark_used();
     }
-    f(list, &mut guard);
+    f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -261,11 +261,10 @@ fn with_state_mesh_emu_untimed(this: This, f: impl FnOnce(&crate::host::HostList
     let Some(list) = host_list_raw(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    guard.mark_used();
-    f(list, &mut guard);
+    // SAFETY: the title passes one of our lists; single-threaded while open.
+    let state = unsafe { &mut *(*this.cast::<List>()).state.get() };
+    state.mark_used();
+    f(list, state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -292,7 +291,8 @@ pub(crate) fn tables_done(lists: &[This]) {
             host.release_pass_dynamic();
         }
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            // SAFETY: list is closed and submission has completed.
+            unsafe { &mut *list.state.get() }.tables_done();
         }
     }
 }
@@ -315,11 +315,10 @@ fn with_state_only_untimed(this: This, f: impl FnOnce(&mut crate::draw::State)) 
     }
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    guard.mark_used();
-    f(&mut guard);
+    // SAFETY: the title passes one of our lists; single-threaded while open.
+    let state = unsafe { &mut *(*this.cast::<List>()).state.get() };
+    state.mark_used();
+    f(state);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
 }
@@ -360,17 +359,19 @@ fn with_state_or_cache_untimed(
         }
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        let mut guard = list.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.mark_used();
-        on_host(host, &mut guard);
+        // SAFETY: single-threaded while open.
+        let state = unsafe { &mut *list.state.get() };
+        state.mark_used();
+        on_host(host, state);
         #[cfg(feature = "diagnostics")]
         crate::copystat::recorded(started);
     } else if list.light.is_some() || list.pending_from_cut || !list.pending_queries.is_empty() {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        let mut guard = list.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.mark_used();
-        on_cache(&mut guard);
+        // SAFETY: single-threaded while open.
+        let state = unsafe { &mut *list.state.get() };
+        state.mark_used();
+        on_cache(state);
         #[cfg(feature = "diagnostics")]
         crate::copystat::recorded(started);
     }
@@ -443,10 +444,7 @@ fn materialize(list: &mut List) -> Option<&crate::host::HostList> {
     if let Some(buf) = light {
         merged::replay_light_buf(&fresh, &buf);
     }
-    list.state
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .replay_state_only(&fresh, from_cut);
+    list.state.get_mut().replay_state_only(&fresh, from_cut);
     if !open_queries.is_empty() {
         crate::query::take_over(&fresh, open_queries);
     }
@@ -583,9 +581,9 @@ pub(crate) fn with_recording<R>(
     if host.is_closed() {
         return None;
     }
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    let state = list.state.get_mut();
     state.mark_used();
-    Some(f(host, &mut state))
+    Some(f(host, state))
 }
 
 /// The host side of a submitted list, taken from it: a queue that waits
@@ -927,10 +925,8 @@ fn cut_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        // SAFETY: `list` is `&mut List` and `host` is disjoint from `list.state`.
+        unsafe { &mut *list.state.get() }.replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
@@ -1130,10 +1126,8 @@ fn end_at_write_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        // SAFETY: `list` is `&mut List` and `host` is disjoint from `list.state`.
+        unsafe { &mut *list.state.get() }.replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
@@ -1241,10 +1235,7 @@ fn take_list_pieces(list: &mut List) -> Vec<(Vec<ValueWait>, Queued)> {
 
     let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
     let spare = spare_state();
-    let mut state = std::mem::replace(
-        &mut *list.state.lock().unwrap_or_else(|e| e.into_inner()),
-        spare,
-    );
+    let mut state = std::mem::replace(list.state.get_mut(), spare);
     let last_host_idx = raw.iter().rposition(|(_, k)| matches!(k, PartKind::Host(_)));
     let mut uploads = Some(uploads);
     let mut state_opt = if last_host_idx.is_some() {
@@ -1468,7 +1459,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            std::cell::UnsafeCell::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -1583,8 +1574,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             return_to_idle(old_host);
         }
         list.light = Some(merged::LightBuf::default());
-        let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.reset(pipeline);
+        list.state.get_mut().reset(pipeline);
     } else {
         list.light = None;
         if list.host.is_none() {
@@ -1593,7 +1583,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         if let Some(host) = list.host.as_ref() {
             #[cfg(feature = "diagnostics")]
             let copy_started = std::time::Instant::now();
-            let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: `list` is `&mut List` and `host` is disjoint from `list.state`.
+            let state = unsafe { &mut *list.state.get() };
             crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
             host.reset();
             crate::cardzones::own(host, crate::cardzones::START);

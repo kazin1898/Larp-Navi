@@ -182,7 +182,9 @@ impl Drop for DirectState {
 const DIRECT_CACHE_LIMIT: u64 = 96 << 20;
 const DIRECT_DIFF_MIN_BYTES: usize = 4 << 10;
 const DIRECT_DIFF_MAX_BYTES: usize = 4 << 20;
-const DIRECT_DIFF_CHUNK: usize = 128 << 10;
+/// 16 KiB chunk stays resident inside Ryzen 5 5500's 32 KiB L1d cache between
+/// `read_chunk` and `diff_and_copy_chunk`, avoiding L1 eviction traffic.
+const DIRECT_DIFF_CHUNK: usize = 16 << 10;
 const DIRECT_DIFF_STRIPE: usize = 256;
 
 static DIRECT_CACHE_BYTES: AtomicU64 = AtomicU64::new(0);

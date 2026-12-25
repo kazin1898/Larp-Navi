@@ -1073,7 +1073,7 @@ pub(crate) fn left(start: u64, end: u64) {
 /// once.
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+static SHARED: [std::sync::RwLock<Option<Map<Arc<Kept>>>>; SHARDS] = [const { std::sync::RwLock::new(None) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
 /// view. A view is put here and taken out with its map locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
@@ -1088,10 +1088,9 @@ fn unranged(key: u64) -> Option<Arc<Kept>> {
 }
 
 /// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
-    let mut h = KeyHasher::default();
-    h.write_u64(key);
-    &SHARED[(h.finish() >> 40) as usize % SHARDS]
+#[inline]
+fn shard(key: u64) -> &'static std::sync::RwLock<Option<Map<Arc<Kept>>>> {
+    &SHARED[((key.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize]
 }
 
 /// Diagnostics: where the memory `[start, end)` of a placed buffer view
@@ -1156,6 +1155,77 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
                 texture: flags & TEXTURE != 0,
                 carried: false,
             })
+        }
+        _ => None,
+    }
+}
+
+/// Result of [`quick_or_find`]: either a quick-accepted slot or an already-resolved
+/// [`Taken`] view found without repeating `KeyHasher` or atomic key loads.
+pub(crate) enum QuickOrTaken {
+    Quick(Quick),
+    Taken(Taken),
+}
+
+/// Single-pass lookup combining [`quick`] and lock-free [`find`] for a live list:
+/// resolves `r` once, checks `accept_quick(q)`, and if not accepted immediately
+/// produces `Taken` without recomputing `carried`/`carried_entry` hashes or
+/// reloading entry keys.
+pub(crate) fn quick_or_find(
+    r: &Record,
+    live: &Live,
+    accept_quick: impl FnOnce(Quick) -> bool,
+) -> Option<QuickOrTaken> {
+    debug_assert!(live.serial() != 0, "a staged view looked up for a list not live");
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            let e = entry_made(r.i)?;
+            let key = e.key.load(Acquire);
+            if !answers(key, r.generation) {
+                return None;
+            }
+            let flags = (key >> 32) as u32;
+            let q = Quick {
+                index: key as u32,
+                texture: flags & TEXTURE != 0,
+                carried: false,
+            };
+            if accept_quick(q) {
+                return Some(QuickOrTaken::Quick(q));
+            }
+            let kept = kept_answering(e, key, r.generation, None)?;
+            touch(&e.used, now());
+            Some(QuickOrTaken::Taken(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false }))
+        }
+        PLACED | MIP => {
+            if r.generation >> KIND_SHIFT == PLACED
+                && let Some(c) = carried(r)
+            {
+                let q = Quick { index: c.index, texture: false, carried: true };
+                if accept_quick(q) {
+                    return Some(QuickOrTaken::Quick(q));
+                }
+                return take_carried(&c).map(QuickOrTaken::Taken);
+            }
+            let (i, generation) = carried_entry(r)?;
+            let e = PLACED_TABLE.made(i)?;
+            let key = e.key.load(Acquire);
+            if !answers(key, generation) {
+                return None;
+            }
+            let flags = (key >> 32) as u32;
+            let q = Quick {
+                index: key as u32,
+                texture: flags & TEXTURE != 0,
+                carried: false,
+            };
+            if accept_quick(q) {
+                return Some(QuickOrTaken::Quick(q));
+            }
+            let words = u64::from(r.generation) << 32 | u64::from(r.i);
+            let kept = kept_answering(e, key, generation, Some(words))?;
+            touch(&e.used, now());
+            Some(QuickOrTaken::Taken(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false }))
         }
         _ => None,
     }
@@ -1685,7 +1755,17 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
     let now = now();
-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+    let shard_lock = shard(key);
+    {
+        let shared = shard_lock.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key))
+            && !found.met.load(Acquire)
+        {
+            touch(&found.used, now);
+            return Got::Staged(Taken::kept(found, Found::Fallback, false));
+        }
+    }
+    let mut shared = shard_lock.write().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
@@ -2239,7 +2319,7 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
                 .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
@@ -2504,7 +2584,7 @@ pub(crate) fn line(frames: f64) {
         let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
         let mut in_pieces = 0u32;
         for shared in &SHARED {
-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 views.extend(shared.values().map(|k| {
                     let texture = super::host::is_texture_view(&k.view);
                     let unordered = matches!(k.view, View::Placed(true, ..));
@@ -2536,7 +2616,7 @@ pub(crate) fn line(frames: f64) {
     let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let placed: usize =
-        SHARED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+        SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
         (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
     });

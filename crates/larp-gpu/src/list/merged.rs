@@ -606,7 +606,7 @@ pub(crate) fn coalesce_queued(
     let compute = host_queue == crate::queues::COMPUTE;
     let keep_last_open =
         !compute && crate::perf_flags::opt_merge_lists() && crate::host::host().is_some();
-    let (out_lists, out_order, counts, kept_open_idx) = coalesce_generic_ex(
+    let (out_lists, out_order, counts) = coalesce_generic(
         items,
         order,
         keep_last_open,
@@ -642,7 +642,7 @@ pub(crate) fn coalesce_queued(
                 host.end_at_write();
             }
         },
-        |_| {},
+        |d| d.host().close(),
         |batch, leave_open| {
             let host = super::fresh_list(compute)?;
             crate::cardzones::own(&host, crate::cardzones::START);
@@ -669,39 +669,6 @@ pub(crate) fn coalesce_queued(
             Some(Detached::from_host(host))
         },
     );
-
-    // Close all deferred-close heavy lists (except `kept_open_idx` left open for
-    // `copyback::behind`) in parallel across `wide_run` when >= 3 lists are open,
-    // avoiding serial AMD RDNA 1 `ID3D12GraphicsCommandList::Close()` on the submit thread.
-    let unclosed: Vec<usize> = out_lists
-        .iter()
-        .enumerate()
-        .filter(|&(idx, d)| Some(idx) != kept_open_idx && !d.host().is_closed())
-        .map(|(_, d)| std::ptr::from_ref(d.host()) as usize)
-        .collect();
-    if unclosed.len() >= 3 {
-        let workers = unclosed.len().min(4);
-        let chunk_size = unclosed.len().div_ceil(workers);
-        let jobs: Vec<Box<dyn FnOnce() + Send>> = unclosed
-            .chunks(chunk_size)
-            .map(|chunk| {
-                let ptrs: Vec<usize> = chunk.to_vec();
-                Box::new(move || {
-                    for ptr in ptrs {
-                        // SAFETY: `out_lists` lives on this stack frame until `wide_run` joins;
-                        // each `HostList` is distinct and owns a disjoint D3D12 allocator/list.
-                        unsafe { &*(ptr as *const crate::host::HostList) }.close();
-                    }
-                }) as Box<dyn FnOnce() + Send>
-            })
-            .collect();
-        crate::shadow::wide_run(jobs);
-    } else {
-        for ptr in unclosed {
-            // SAFETY: `out_lists` is alive on this stack frame.
-            unsafe { &*(ptr as *const crate::host::HostList) }.close();
-        }
-    }
 
     if host_queue == crate::queues::GRAPHICS {
         TITLE_LISTS.fetch_add(counts.title, Ordering::Relaxed);
