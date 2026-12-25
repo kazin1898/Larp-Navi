@@ -14032,7 +14032,22 @@ impl<'a> Lower<'a> {
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
-                    let q = if w <= 17 {
+                    let q = if (host_nvidia() || rdna_float_bits() != 0) && (2..=17).contains(&w) {
+                        // On fused-FMA hosts (NVIDIA FFMA / AMD RDNA v_fma_f32),
+                        // IEEE FMA is odd-symmetric: `fma(float(s), hi, float(s) * lo)`
+                        // gives the exact nearest-even quotient for every `|s| < top`
+                        // in 3 ops with no abs/sign bit-twiddling (`at_top`/`at_bottom`
+                        // clamp `s >= top` to `+1.0` and `s <= -top` to `-1.0` below).
+                        let d = f64::from(top);
+                        let inv = 1.0f64 / d;
+                        let hi = inv as f32;
+                        let lo = (inv - f64::from(hi)) as f32;
+                        let fs = self.s.m.cast(c, Cast::SiToFp, s, f32t);
+                        let hi_v = self.s.m.f32(hi.to_bits());
+                        let lo_v = self.s.m.f32(lo.to_bits());
+                        let p_lo = self.s.m.bin(c, Bin::Mul, fs, lo_v);
+                        self.fmad(fs, hi_v, p_lo)
+                    } else if w <= 17 {
                         // The magnitude's quotient, signed (codes at and
                         // below -top are -1.0 below).
                         let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
@@ -14118,11 +14133,12 @@ impl<'a> Lower<'a> {
     /// integer is not relied on: WARP rounds those above 2^31 otherwise.
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
         let c = self.cur;
-        // On NVIDIA (fused FFMA for DXIL `FMad`), exact double-word FMA
-        // `fma(float(a), hi, float(a) * lo)` matches nearest-even IEEE-754 for
-        // every code `0 <= a < 2^w - 1` of every width `1 <= w <= 16` in 3 ops
-        // (verified exhaustively in `buffer_tests`; unfused hosts stay integer).
-        if host_nvidia() && (1..=16).contains(&w) {
+        // On fused-FMA hosts (NVIDIA FFMA and AMD RDNA v_fma_f32 — RDNA has no
+        // unfused v_mad_f32), exact double-word FMA `fma(float(a), hi, float(a) * lo)`
+        // matches nearest-even IEEE-754 for every code `0 <= a < 2^w - 1` of every
+        // width `1 <= w <= 16` in 3 ops (verified exhaustively in `buffer_tests`;
+        // unfused hosts stay integer).
+        if (host_nvidia() || rdna_float_bits() != 0) && (1..=16).contains(&w) {
             let d = f64::from((1u32 << w) - 1);
             let inv = 1.0f64 / d;
             let hi = inv as f32;
@@ -14143,11 +14159,24 @@ impl<'a> Lower<'a> {
         let (one, kv) = (k(self, 1), k(self, kk));
         let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
         if r != 1 {
-            // For w == 10 (`d = 1023`, `r = 4`): `floor(4 * a / 1023) == a >> 8`
-            // for every `0 <= a < 1023`, eliminating 32-bit `UDiv` universally.
-            let more = if w == 10 {
-                let k8 = k(self, 8);
-                self.s.m.bin(c, Bin::LShr, a, k8)
+            // Exact shift for every width `w <= 16` with `r != 1`: verified
+            // exhaustively over `0 <= a < 2^w - 1`, eliminating 32-bit `UDiv`
+            // (including `w == 15` `udiv 32767` and `w == 10` `udiv 1023`).
+            let exact_shift = match w {
+                3 => Some(1),
+                5 => Some(3),
+                6 => Some(4),
+                7 => Some(3),
+                9 => Some(4),
+                10 => Some(8),
+                13 => Some(7),
+                14 => Some(10),
+                15 => Some(13),
+                _ => None,
+            };
+            let more = if let Some(sh) = exact_shift {
+                let ksh = k(self, sh);
+                self.s.m.bin(c, Bin::LShr, a, ksh)
             } else {
                 let (rv, dv) = (k(self, r), k(self, d));
                 let t = self.s.m.bin(c, Bin::Mul, a, rv);
