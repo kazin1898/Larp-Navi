@@ -811,6 +811,12 @@ impl Module {
             // Run after our explicit DXIL FMad pass. Driver contraction
             // under fast-math flags is still up to the driver.
             self.fold_scaled_integer_guards();
+            if self.sink_vs_output_seeds() {
+                if passes & DEAD != 0 {
+                    self.drop_dead();
+                }
+                self.simplify_cfg(None);
+            }
             self.merge_linear_blocks();
         }
         if passes & LOADS != 0 {
@@ -823,7 +829,11 @@ impl Module {
             // Retyping and widening can expose matches after the first walk.
             self.merge(passes & (REUSE | FIXED));
         }
-        if passes & (LOADS | DEAD) == (LOADS | DEAD) {
+        if passes & (LOADS | DEAD) == (LOADS | DEAD)
+            && self.narrow_raw_loads()
+            && passes & WIDE != 0
+            && self.coalesce_raw_loads()
+        {
             self.narrow_raw_loads();
         }
         if passes & DEAD != 0 {
@@ -4555,6 +4565,30 @@ impl Module {
             .then_some((*f, args.as_slice(), src))
     }
 
+    /// Whether `h` is an `annotateHandle` for a pure read-only SRV resource
+    /// (Texture1D..CubeArray, TypedBuffer, RawBuffer; no UAV/ROV/GloballyCoherent bits).
+    fn is_srv_handle(&self, h: V) -> bool {
+        let V::Inst(handle) = h else {
+            return false;
+        };
+        let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
+            return false;
+        };
+        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(V::Const(props)) = a.get(2).copied() else {
+            return false;
+        };
+        let Const::Aggregate(words) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        let Some((32, w0)) = words.first().and_then(|&w| self.int_k(V::Const(w))) else {
+            return false;
+        };
+        (w0 & 0x7000) == 0 && (1..=11).contains(&(w0 & 0xFF))
+    }
+
     /// Host-populated read-only root SRV tables (`SLOT_TABLES`, `SLOT_SHIFTS`,
     /// `SLOT_MEMORY`, `SLOT_STRIDES`) in [`ROOT_CBV_SPACE`] are never
     /// written or aliased by shaders, so reads from them are pure.
@@ -7750,6 +7784,53 @@ impl Module {
             }
         }
         #[inline]
+        fn add_iv(a: Fiv, b: Fiv) -> Fiv {
+            match (a, b) {
+                (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
+                    if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() =>
+                {
+                    pad(l1 + l2, h1 + h2)
+                }
+                // Preserve half-bounded `[lo, +Inf]` when adding a finite value (e.g. `FMax(x, 0) + eps`).
+                (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
+                    if l1.is_finite() && h1 == f64::INFINITY && l2.is_finite() && h2.is_finite() =>
+                {
+                    let lo = (l1 + l2) - (l1 + l2).abs() * SLACK - 1e-37;
+                    if lo.is_finite() && lo.abs() <= MAX_BOUND {
+                        Fiv::Range(lo, f64::INFINITY)
+                    } else {
+                        Fiv::Top
+                    }
+                }
+                (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
+                    if l2.is_finite() && h2 == f64::INFINITY && l1.is_finite() && h1.is_finite() =>
+                {
+                    let lo = (l1 + l2) - (l1 + l2).abs() * SLACK - 1e-37;
+                    if lo.is_finite() && lo.abs() <= MAX_BOUND {
+                        Fiv::Range(lo, f64::INFINITY)
+                    } else {
+                        Fiv::Top
+                    }
+                }
+                _ => Fiv::Top,
+            }
+        }
+        #[inline]
+        fn mul_iv_pair(a: Fiv, b: Fiv, same: bool) -> Fiv {
+            if same {
+                return match a {
+                    Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite() => {
+                        let m0 = lo * lo;
+                        let m1 = hi * hi;
+                        let min_sq = if lo <= 0.0 && hi >= 0.0 { 0.0 } else { m0.min(m1) };
+                        pad(min_sq, m0.max(m1))
+                    }
+                    _ => Fiv::Top,
+                };
+            }
+            mul_iv(a, b)
+        }
+        #[inline]
         fn mul_iv(a: Fiv, b: Fiv) -> Fiv {
             match (a, b) {
                 (Fiv::Range(l1, h1), Fiv::Range(l2, h2)) if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() => {
@@ -7815,10 +7896,50 @@ impl Module {
                 Op::Cast(Cast::UiToFp, _) => Fiv::Range(0.0, 4_294_967_296.0),
                 Op::Cast(Cast::SiToFp, _) => Fiv::Range(-2_147_483_648.0, 2_147_483_648.0),
                 Op::Cast(Cast::Bitcast, inner) => {
-                    let V::Inst(j) = *inner else { return Fiv::Top };
+                    let int_as_f32_iv = |v: V| -> Fiv {
+                        if let Some((32, bits)) = m.int_k(v) {
+                            let f = f64::from(f32::from_bits(bits as u32));
+                            return clamp_fin(f, f);
+                        }
+                        if let V::Inst(k) = v
+                            && let Op::Cast(Cast::Bitcast, f) = m.insts[k as usize].op
+                            && m.types[m.type_of(f).0 as usize] == TypeDef::Float
+                        {
+                            return val_iv(m, ivs, f);
+                        }
+                        Fiv::Top
+                    };
+                    let V::Inst(j) = *inner else {
+                        return int_as_f32_iv(*inner);
+                    };
                     match &m.insts[j as usize].op {
                         Op::Cast(Cast::Bitcast, f) if m.types[m.type_of(*f).0 as usize] == TypeDef::Float => {
                             val_iv(m, ivs, *f)
+                        }
+                        Op::Select(_, t, f) => {
+                            let a = int_as_f32_iv(*t);
+                            let b = int_as_f32_iv(*f);
+                            if matches!(a, Fiv::Bottom) || matches!(b, Fiv::Bottom) {
+                                Fiv::Top
+                            } else {
+                                join(a, b)
+                            }
+                        }
+                        Op::Bin(Bin::Xor, a, b) => {
+                            let other = if m.int_k(*a) == Some((32, 0x8000_0000)) {
+                                Some(*b)
+                            } else if m.int_k(*b) == Some((32, 0x8000_0000)) {
+                                Some(*a)
+                            } else {
+                                None
+                            };
+                            if let Some(o) = other {
+                                return match int_as_f32_iv(o) {
+                                    Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite() => Fiv::Range(-hi, -lo),
+                                    _ => Fiv::Top,
+                                };
+                            }
+                            Fiv::Top
                         }
                         Op::Bin(Bin::And, a, b) => {
                             if let Some((32, mask_u64)) = m.int_k(*a).or_else(|| m.int_k(*b)) {
@@ -7834,23 +7955,18 @@ impl Module {
                                 // `fabs` via `and(bitcast(f), 0x7FFF_FFFF)`.
                                 if mask == 0x7FFF_FFFF {
                                     let other = if m.int_k(*a).is_some() { *b } else { *a };
-                                    if let V::Inst(k) = other
-                                        && let Op::Cast(Cast::Bitcast, f) = m.insts[k as usize].op
-                                        && m.types[m.type_of(f).0 as usize] == TypeDef::Float
-                                    {
-                                        return match val_iv(m, ivs, f) {
-                                            Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite() => {
-                                                if lo >= 0.0 {
-                                                    Fiv::Range(lo, hi)
-                                                } else if hi <= 0.0 {
-                                                    Fiv::Range(-hi, -lo)
-                                                } else {
-                                                    Fiv::Range(0.0, (-lo).max(hi))
-                                                }
+                                    return match int_as_f32_iv(other) {
+                                        Fiv::Range(lo, hi) if lo.is_finite() && hi.is_finite() => {
+                                            if lo >= 0.0 {
+                                                Fiv::Range(lo, hi)
+                                            } else if hi <= 0.0 {
+                                                Fiv::Range(-hi, -lo)
+                                            } else {
+                                                Fiv::Range(0.0, (-lo).max(hi))
                                             }
-                                            _ => Fiv::Top,
-                                        };
-                                    }
+                                        }
+                                        _ => Fiv::Top,
+                                    };
                                 }
                             }
                             Fiv::Top
@@ -7858,28 +7974,40 @@ impl Module {
                         _ => Fiv::Top,
                     }
                 }
-                Op::Bin(Bin::Add, a, b) => match (val_iv(m, ivs, *a), val_iv(m, ivs, *b)) {
-                    (Fiv::Range(l1, h1), Fiv::Range(l2, h2)) if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() => {
-                        pad(l1 + l2, h1 + h2)
-                    }
-                    _ => Fiv::Top,
-                },
+                Op::Bin(Bin::Add, a, b) => add_iv(val_iv(m, ivs, *a), val_iv(m, ivs, *b)),
                 Op::Bin(Bin::Sub, a, b) => match (val_iv(m, ivs, *a), val_iv(m, ivs, *b)) {
                     (Fiv::Range(l1, h1), Fiv::Range(l2, h2)) if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() => {
                         pad(l1 - h2, h1 - l2)
                     }
+                    (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
+                        if l1.is_finite() && h1 == f64::INFINITY && l2.is_finite() && h2.is_finite() =>
+                    {
+                        let lo = (l1 - h2) - (l1 - h2).abs() * SLACK - 1e-37;
+                        if lo.is_finite() && lo.abs() <= MAX_BOUND {
+                            Fiv::Range(lo, f64::INFINITY)
+                        } else {
+                            Fiv::Top
+                        }
+                    }
                     _ => Fiv::Top,
                 },
-                Op::Bin(Bin::Mul, a, b) => mul_iv(val_iv(m, ivs, *a), val_iv(m, ivs, *b)),
+                Op::Bin(Bin::Mul, a, b) => mul_iv_pair(val_iv(m, ivs, *a), val_iv(m, ivs, *b), a == b),
                 Op::Bin(Bin::SDiv, a, b) => match (val_iv(m, ivs, *a), val_iv(m, ivs, *b)) {
                     (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
-                        if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() && (l2 >= MIN_NONZERO || h2 <= -MIN_NONZERO) =>
+                        if l1.is_finite() && h1.is_finite() && (l2 >= MIN_NONZERO || h2 <= -MIN_NONZERO) =>
                     {
                         let q0 = l1 / l2;
-                        let q1 = l1 / h2;
+                        let q1 = if h2.is_finite() { l1 / h2 } else { 0.0 };
                         let q2 = h1 / l2;
-                        let q3 = h1 / h2;
-                        pad(q0.min(q1).min(q2.min(q3)), q0.max(q1).max(q2.max(q3)))
+                        let q3 = if h2.is_finite() { h1 / h2 } else { 0.0 };
+                        let (lo_q, hi_q) = if l2.is_finite() {
+                            (q0.min(q1).min(q2.min(q3)), q0.max(q1).max(q2.max(q3)))
+                        } else {
+                            let a0 = l1 / h2;
+                            let a1 = h1 / h2;
+                            (a0.min(a1).min(0.0), a0.max(a1).max(0.0))
+                        };
+                        pad(lo_q, hi_q)
                     }
                     _ => Fiv::Top,
                 },
@@ -7935,8 +8063,9 @@ impl Module {
                             _ => Fiv::Top,
                         },
                         ("dx.op.unary.f32", 25, [x]) => match val_iv(m, ivs, *x) {
-                            Fiv::Range(lo, hi) if lo >= MIN_NONZERO && hi.is_finite() => {
-                                pad(1.0 / hi.sqrt(), 1.0 / lo.sqrt())
+                            Fiv::Range(lo, hi) if lo >= MIN_NONZERO => {
+                                let lo_r = if hi.is_finite() { 1.0 / hi.sqrt() } else { 0.0 };
+                                pad(lo_r, 1.0 / lo.sqrt())
                             }
                             _ => Fiv::Top,
                         },
@@ -7976,15 +8105,8 @@ impl Module {
                             _ => Fiv::Top,
                         },
                         ("dx.op.tertiary.f32", 46, [a, b, c]) => {
-                            let prod = mul_iv(val_iv(m, ivs, *a), val_iv(m, ivs, *b));
-                            match (prod, val_iv(m, ivs, *c)) {
-                                (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
-                                    if l1.is_finite() && h1.is_finite() && l2.is_finite() && h2.is_finite() =>
-                                {
-                                    pad(l1 + l2, h1 + h2)
-                                }
-                                _ => Fiv::Top,
-                            }
+                            let prod = mul_iv_pair(val_iv(m, ivs, *a), val_iv(m, ivs, *b), a == b);
+                            add_iv(prod, val_iv(m, ivs, *c))
                         }
                         ("dx.op.dot2.f32", 54, [a0, a1, b0, b1]) => {
                             match (mul_iv(val_iv(m, ivs, *a0), val_iv(m, ivs, *b0)), mul_iv(val_iv(m, ivs, *a1), val_iv(m, ivs, *b1))) {
@@ -8387,8 +8509,9 @@ impl Module {
     /// floor came back wrong on RTX 50 cards (drivers 610.x), and the
     /// auto-exposure ran away to white in 21:9 cutscenes, where the black
     /// bars leave the floor as the only lower bound (PR #142 by @nuntax).
-    fn narrow_raw_loads(&mut self) {
+    fn narrow_raw_loads(&mut self) -> bool {
         let reached = self.reached();
+        let mut changed = false;
         // Bitmask of extracted lanes 0..=3; `0xFF` means a non-extract or status (lane 4) use.
         let mut used_lanes = vec![0u8; self.insts.len()];
         for (b, blk) in self.blocks.iter().enumerate() {
@@ -8441,10 +8564,12 @@ impl Module {
                     let new_mask = self.i8(((1u32 << (max_lane + 1)) - 1) as u8);
                     if let Op::Call(_, ref mut mut_args) = self.insts[id as usize].op {
                         mut_args[4] = new_mask;
+                        changed = true;
                     }
                 }
             }
         }
+        changed
     }
 
     fn dominates(idom: &[usize], a: usize, mut b: usize) -> bool {
@@ -8551,6 +8676,7 @@ impl Module {
             }
         }
         let mut any_changed = false;
+        let mut wave_uni: Option<Vec<bool>> = None;
         // Innermost headers appear latest in reverse postorder; outer loops may
         // still inherit newly hoisted instructions, so iterate while progress holds.
         loop {
@@ -8592,19 +8718,54 @@ impl Module {
                     .copied()
                     .filter(|&b| in_loop[b])
                     .collect();
+                // Check if this loop has zero memory writes/atomics/barriers so we
+                // may also hoist up to 16 wave-uniform SRV `rawBufferLoad`s into
+                // K$-cached SGPRs (zero VGPR pressure increase).
+                let loop_has_writes = loop_blocks.iter().any(|&b| {
+                    self.blocks[b].body.iter().any(|&id| {
+                        matches!(
+                            self.insts[id as usize].op,
+                            Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..)
+                        ) || matches!(
+                            self.insts[id as usize].op,
+                            Op::Call(f, _) if effects[f as usize] == Effect::Writes
+                        )
+                    })
+                });
+                let uni_ref = if !loop_has_writes {
+                    Some(wave_uni.get_or_insert_with(|| self.wave_uniform_set()).as_slice())
+                } else {
+                    None
+                };
+                let mut preheader_srv_loads = self.blocks[preheader]
+                    .body
+                    .iter()
+                    .filter(|&&id| self.raw_srv_load(id).is_some())
+                    .count();
+                const MAX_HOISTED_SRV_LOADS: usize = 16;
                 let mut hoisted = Vec::new();
                 for &b in &loop_blocks {
                     let in_header = b == h;
+                    let must_run = in_header || tails.iter().all(|&t| Self::dominates(&tree.idom, b, t));
                     let body = std::mem::take(&mut self.blocks[b].body);
                     let mut keep = Vec::with_capacity(body.len());
                     for id in body {
-                        if self.is_hoistable_pure(&effects, id, in_header)
+                        let hoist_pure = self.is_hoistable_pure(&effects, id, in_header);
+                        let hoist_srv = !hoist_pure
+                            && must_run
+                            && preheader_srv_loads < MAX_HOISTED_SRV_LOADS
+                            && uni_ref.is_some_and(|u| u.get(id as usize).copied().unwrap_or(false))
+                            && self.raw_srv_load(id).is_some();
+                        if (hoist_pure || hoist_srv)
                             && self.operands_outside_loop(
                                 &def_block,
                                 &in_loop,
                                 &self.insts[id as usize].op,
                             )
                         {
+                            if hoist_srv {
+                                preheader_srv_loads += 1;
+                            }
                             def_block[id as usize] = preheader;
                             hoisted.push(id);
                             round_changed = true;
@@ -8939,6 +9100,20 @@ impl Module {
                                     V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
                                 ) || is_u(off)
                             })
+                    } else if short.starts_with("bufferLoad.")
+                        || short.starts_with("textureLoad.")
+                        || short.starts_with("textureGather.")
+                        || short.starts_with("textureGatherCmp.")
+                        || short.starts_with("sampleLevel.")
+                        || short.starts_with("sampleCmpLevelZero.")
+                    {
+                        args.get(1).is_some_and(|&h| self.is_srv_handle(h) && is_u(h))
+                            && args.iter().skip(2).all(|&a| {
+                                matches!(
+                                    a,
+                                    V::Const(c) if matches!(self.consts[c as usize].1, Const::Undef)
+                                ) || is_u(a)
+                            })
                     } else if short.starts_with("unary.")
                         || short.starts_with("unaryBits.")
                         || short.starts_with("binary.")
@@ -8981,6 +9156,243 @@ impl Module {
             }
         }
         uni
+    }
+
+    /// Scans surviving instructions across all reachable blocks for any DXIL op
+    /// rejected by FastMesh vertex mode (called post-DCE so dead ops that only
+    /// fed skipped primitive exports or `SetMeshOutputCounts` do not falsely refuse).
+    pub(crate) fn first_vertex_refusal(
+        &self,
+        classify: fn(&str) -> Option<&'static str>,
+    ) -> Option<&'static str> {
+        let tree = self.dominator_tree();
+        for &b in &tree.order {
+            for &id in &self.blocks[b].body {
+                if let Op::Call(f, _) = &self.insts[id as usize].op {
+                    let name = self.funcs[*f as usize].name.as_str();
+                    let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                    if let Some(why) = classify(short) {
+                        return Some(why);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Sinks FastMesh VS entry-block `dx.op.storeOutput.*` seed writes out of
+    /// block 0 into cold uncovered return/else blocks so output VGPRs are NOT
+    /// held live across the entire vertex shader body on active vertices.
+    fn sink_vs_output_seeds(&mut self) -> bool {
+        if self.blocks.len() <= 1 {
+            return false;
+        }
+        let store_slot = |m: &Module, id: u32| -> Option<u32> {
+            let Op::Call(f, args) = &m.insts[id as usize].op else {
+                return None;
+            };
+            if !m.funcs[*f as usize].name.starts_with("dx.op.storeOutput.") {
+                return None;
+            }
+            if args.len() < 5 {
+                return None;
+            }
+            let (_, out_id) = m.int_k(args[1])?;
+            let (_, row) = m.int_k(args[2])?;
+            let (_, col) = m.int_k(args[3])?;
+            if row == 0 && out_id < 32 && col < 4 {
+                Some((out_id as u32) * 4 + (col as u32))
+            } else {
+                None
+            }
+        };
+        let mut entry_seeds: Vec<(u32, u32)> = Vec::new();
+        for &id in &self.blocks[0].body {
+            if let Some(slot) = store_slot(self, id) {
+                entry_seeds.push((id, slot));
+            }
+        }
+        if entry_seeds.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let mut reachable = vec![false; n];
+        for &b in &tree.order {
+            reachable[b] = true;
+        }
+        let mut blk_gen = vec![0u128; n];
+        for &b in &tree.order {
+            if b == 0 {
+                continue;
+            }
+            let mut mask = 0u128;
+            for &id in &self.blocks[b].body {
+                if let Some(slot) = store_slot(self, id) {
+                    mask |= 1u128 << slot;
+                }
+            }
+            blk_gen[b] = mask;
+        }
+        let mut must_out = vec![0u128; n];
+        let mut may_out = vec![0u128; n];
+        let all_bits = u128::MAX;
+        for &b in &tree.order {
+            if b != 0 {
+                must_out[b] = all_bits;
+            }
+        }
+        loop {
+            let mut changed = false;
+            for &b in &tree.order {
+                if b == 0 {
+                    continue;
+                }
+                let mut must_in = all_bits;
+                let mut may_in = 0u128;
+                let mut any_pred = false;
+                for &p in &tree.preds[b] {
+                    if p < n && reachable[p] {
+                        any_pred = true;
+                        must_in &= must_out[p];
+                        may_in |= may_out[p];
+                    }
+                }
+                if !any_pred {
+                    must_in = 0;
+                }
+                let nmust = must_in | blk_gen[b];
+                let nmay = may_in | blk_gen[b];
+                if nmust != must_out[b] || nmay != may_out[b] {
+                    must_out[b] = nmust;
+                    may_out[b] = nmay;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        let ret_blocks: Vec<usize> = tree
+            .order
+            .iter()
+            .copied()
+            .filter(|&b| matches!(self.blocks[b].term, Some(Term::Ret)))
+            .collect();
+        if ret_blocks.is_empty() || ret_blocks.contains(&0) {
+            return false;
+        }
+
+        let mut remove_ids: Vec<u32> = Vec::new();
+        let mut ret_sinks: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
+        let mut edge_sinks: FxHashMap<(usize, usize), Vec<u32>> = FxHashMap::default();
+
+        let all_body_writes: u128 = blk_gen.iter().copied().fold(0u128, |a, b| a | b);
+        for &(seed_id, slot) in &entry_seeds {
+            let bit = 1u128 << slot;
+            // Only sink true seed writes that are actually overwritten on a
+            // hot non-entry path (FastMesh VS entry seeds); never delay a
+            // regular single-write output computed in entry.
+            if all_body_writes & bit == 0 {
+                continue;
+            }
+            let mut plan_rets: Vec<usize> = Vec::new();
+            let mut plan_edges: Vec<(usize, usize)> = Vec::new();
+            let mut ok = true;
+            for &r in &ret_blocks {
+                if must_out[r] & bit != 0 {
+                    continue;
+                }
+                if may_out[r] & bit == 0 {
+                    plan_rets.push(r);
+                    continue;
+                }
+                if blk_gen[r] & bit != 0 {
+                    ok = false;
+                    break;
+                }
+                for &u in &tree.preds[r] {
+                    if u >= n || !reachable[u] {
+                        continue;
+                    }
+                    if must_out[u] & bit != 0 {
+                        continue;
+                    }
+                    if may_out[u] & bit == 0 {
+                        plan_edges.push((u, r));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            remove_ids.push(seed_id);
+            for r in plan_rets {
+                ret_sinks.entry(r).or_default().push(seed_id);
+            }
+            for e in plan_edges {
+                edge_sinks.entry(e).or_default().push(seed_id);
+            }
+        }
+        if remove_ids.is_empty() {
+            return false;
+        }
+
+        self.blocks[0].body.retain(|id| !remove_ids.contains(id));
+
+        for (r, seeds) in ret_sinks {
+            for seed_id in seeds {
+                let cloned = self.insts[seed_id as usize].clone();
+                let new_id = self.insts.len() as u32;
+                self.insts.push(cloned);
+                self.blocks[r].body.push(new_id);
+            }
+        }
+
+        for ((u, r), seeds) in edge_sinks {
+            let else_bb = self.blocks.len();
+            let mut body = Vec::with_capacity(seeds.len());
+            for seed_id in seeds {
+                let cloned = self.insts[seed_id as usize].clone();
+                let new_id = self.insts.len() as u32;
+                self.insts.push(cloned);
+                body.push(new_id);
+            }
+            self.blocks.push(super::Block {
+                phis: Vec::new(),
+                body,
+                term: Some(Term::Br(r)),
+            });
+            match self.blocks[u].term {
+                Some(Term::Br(ref mut t)) if *t == r => *t = else_bb,
+                Some(Term::CondBr(_, ref mut t, ref mut f)) => {
+                    if *t == r {
+                        *t = else_bb;
+                    }
+                    if *f == r {
+                        *f = else_bb;
+                    }
+                }
+                _ => {}
+            }
+            for &phi_id in &self.blocks[r].phis {
+                if let Op::Phi(ref mut arms) = self.insts[phi_id as usize].op {
+                    for (_, pred) in arms.iter_mut() {
+                        if *pred == u {
+                            *pred = else_bb;
+                        }
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Eliminates `dx.op.waveReadLaneFirst.*(v)` when `v` is provably wave-uniform,

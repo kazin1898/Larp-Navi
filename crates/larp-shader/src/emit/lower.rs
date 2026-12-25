@@ -3918,9 +3918,14 @@ impl UniformValues {
 /// wave-uniform data in VGPRs and fetches it with `v_readfirstlane`.
 /// shortcut: a value joined by a phi counts only where every predecessor is a block all lanes
 /// run (no lane branch can have split the arriving lanes); loop-carried values never do.
-pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> UniformValues {
+pub(super) fn lane_uniform(
+    p: &Program,
+    st: &Structured,
+    all: &[bool],
+    seed: Option<&HashSet<Value>>,
+) -> UniformValues {
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
-    let mut same: HashSet<Value> = HashSet::new();
+    let mut same: HashSet<Value> = seed.cloned().unwrap_or_default();
     let mut for_exec: HashMap<Value, (Value, Option<Bool>)> = HashMap::new();
     let mut exec_parent: HashMap<Value, Value> = HashMap::new();
     for b in crate::ir::reverse_postorder(&p.blocks) {
@@ -6703,8 +6708,10 @@ impl<'a> Lower<'a> {
             local_ok: false,
             local_any: LOCAL_ANY.get(),
             uniform: match &exchange {
-                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all),
-                None => vs_all.as_ref().map_or_else(UniformValues::default, |all| lane_uniform(p, x.st, all)),
+                Some((_, false, all)) if !LOCAL_WAVES.get() => lane_uniform(p, x.st, all, None),
+                None => vs_all
+                    .as_ref()
+                    .map_or_else(UniformValues::default, |all| lane_uniform(p, x.st, all, vs.as_ref().map(|v| &v.group))),
                 _ => UniformValues::default(),
             },
             whole_blocks: &fixed.whole_blocks,
@@ -7651,9 +7658,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         if let Some(vs) = &self.vs {
-            if let Some(why) = self.s.refused { return Err(unsupported(0, why)); }
-            if self.s.lds_dwords != 0 || self.s.uses_lds() { return Err(unsupported(0, "mesh vertex mode: thread-group shared memory")); }
-            if self.writes_uavs { return Err(unsupported(0, "mesh vertex mode: UAV writes")); }
+            if self.s.lds_dwords != 0 {
+                return Err(unsupported(0, "mesh vertex mode: thread-group shared memory"));
+            }
             self.s.threads = None;
             self.s.wave_size = None;
             self.s.lds_dwords = 0;
@@ -7699,7 +7706,7 @@ impl<'a> Lower<'a> {
         });
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_checked().map_err(|why| unsupported(0, why))?
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]

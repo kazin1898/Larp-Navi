@@ -378,7 +378,6 @@ pub(crate) struct Shader {
     emu_srv1: Option<V>,
     emu_uav1: Option<V>,
     pub vertex_lanes: bool,
-    pub refused: Option<&'static str>,
 }
 
 impl Shader {
@@ -478,7 +477,6 @@ impl Shader {
             emu_srv1: None,
             emu_uav1: None,
             vertex_lanes: false,
-            refused: None,
         }
     }
 
@@ -579,7 +577,6 @@ impl Shader {
     ) -> V {
         #[cfg(test)]
         record(|| name.to_owned());
-        if self.vertex_lanes && self.refused.is_none() { self.refused = vertex_refusal(name); }
         // A buffer offset or element index stays below 2 GiB of bytes.
         // Offsets the title computes from data wrap to near 2^32 (a record
         // before the first, `(x - 1) * stride`); the console reads zeros
@@ -1064,7 +1061,13 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_checked().unwrap_or_else(|why| panic!("unexpected shader refusal: {why}"))
+    }
+
+    /// Runs optimization passes, verifies post-DCE vertex-mode constraints when
+    /// `vertex_lanes` is active, and encodes the finished DXIL container.
+    pub fn finish_checked(mut self) -> Result<Vec<u8>, &'static str> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1110,6 +1113,14 @@ impl Shader {
             }
         } else if self.m.usage().native_16bit {
             self.flags |= flags::NATIVE_16BIT_OPS;
+        }
+        if self.vertex_lanes {
+            if let Some(why) = self.m.first_vertex_refusal(vertex_refusal) {
+                return Err(why);
+            }
+            if self.uses_lds() {
+                return Err("mesh vertex mode: thread-group shared memory");
+            }
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1626,7 +1637,7 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
-        container::build(&parts)
+        Ok(container::build(&parts))
     }
 
     /// The user-data buffer's annotation carries its size, known only now.
