@@ -1055,7 +1055,7 @@ mod tests {
             assert!(asm.contains("WaveAllBitCount"), "missing WaveAllBitCount:\n{asm}");
             assert!(asm.contains("dx.op.barrier"), "missing dx.op.barrier:\n{asm}");
             assert_eq!(
-                asm.matches("dx.op.atomicBinOp.i32").count(),
+                asm.matches("call i32 @dx.op.atomicBinOp.i32").count(),
                 1,
                 "expected 1 workgroup atomicBinOp.i32:\n{asm}"
             );

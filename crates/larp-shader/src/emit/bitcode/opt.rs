@@ -2881,9 +2881,10 @@ impl Module {
                             let keep_u24_mask = ka == 8
                                 && mul_operand.get(i as usize).copied().unwrap_or(false)
                                 && !match self.op_of(x) {
-                                    Some(&Op::Bin(Bin::And, _, m)) | Some(&Op::Bin(Bin::And, m, _)) => {
-                                        self.int_k(m).is_some_and(|(_, k)| k <= 0x00FF_FFFF)
-                                    }
+                                    Some(&Op::Bin(Bin::And, a, b)) => self
+                                        .int_k(a)
+                                        .or_else(|| self.int_k(b))
+                                        .is_some_and(|(_, k)| k <= 0x00FF_FFFF),
                                     Some(&Op::Bin(Bin::LShr, _, s)) => {
                                         self.int_k(s).is_some_and(|(_, k)| k >= 8)
                                     }
