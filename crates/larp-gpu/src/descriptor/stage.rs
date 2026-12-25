@@ -2215,6 +2215,7 @@ pub(crate) fn sweep() {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
+    static SHARED_CURSOR: AtomicUsize = AtomicUsize::new(0);
     let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
@@ -2228,7 +2229,13 @@ pub(crate) fn sweep() {
     ] {
         sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
     }
-    for shared in &SHARED {
+    // Sweep SHARED shards incrementally (16 of 64 per sweep) to avoid locking
+    // all 64 shards in one burst and stalling recording threads.
+    let shared_len = SHARED.len();
+    let shared_batch = (shared_len / 4).max(1);
+    let shared_start = SHARED_CURSOR.fetch_add(shared_batch, Relaxed) % shared_len;
+    for step in 0..shared_batch {
+        let shared = &SHARED[(shared_start + step) % shared_len];
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();

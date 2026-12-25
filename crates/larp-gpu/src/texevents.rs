@@ -2460,6 +2460,27 @@ pub(crate) fn tried(handle: u64) {
     }
 }
 
+/// Batched version of [`tried`]: acquires `HELD` once for all due handles
+/// processed in a single `texture_send` drain.
+pub(crate) fn tried_batch(handles: &[u64]) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut held = held();
+    let mut removed = 0u64;
+    for &handle in handles {
+        if held.get(&handle).is_some_and(|h| h.due)
+            && let Some(h) = held.remove(&handle)
+        {
+            removed += 1;
+            h.given_up(GAVE_UP_NOT_MADE);
+        }
+    }
+    if removed > 0 {
+        HOLDING.fetch_sub(removed, Relaxed);
+    }
+}
+
 /// Diagnostics: the drain's makings of due slots took `us`.
 pub(crate) fn flips_took(_us: u64) {
     add(FLIP_US, _us);

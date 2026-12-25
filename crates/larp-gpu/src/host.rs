@@ -9453,10 +9453,27 @@ impl Host {
         let due = crate::texevents::due();
         if !due.is_empty() {
             let began = std::time::Instant::now();
-            for handle in due {
-                crate::descriptor::mirror_now(handle);
-                crate::texevents::tried(handle);
+            if due.len() >= 16 {
+                let workers = due.len().min(4);
+                let chunk_size = due.len().div_ceil(workers);
+                let jobs: Vec<Box<dyn FnOnce() + Send>> = due
+                    .chunks(chunk_size)
+                    .map(|chunk| {
+                        let handles = chunk.to_vec();
+                        Box::new(move || {
+                            for handle in handles {
+                                crate::descriptor::mirror_now(handle);
+                            }
+                        }) as Box<dyn FnOnce() + Send>
+                    })
+                    .collect();
+                crate::shadow::wide_run(jobs);
+            } else {
+                for &handle in &due {
+                    crate::descriptor::mirror_now(handle);
+                }
             }
+            crate::texevents::tried_batch(&due);
             crate::texevents::flips_took(began.elapsed().as_micros() as u64);
         }
         // Last, so that a slot held on a released texture is flipped
@@ -9818,8 +9835,25 @@ impl Host {
         let handles: Vec<u64> = shows.into_iter().map(|(handle, _)| handle).collect();
         let slots = crate::texevents::slots_showing_batch(&handles);
         crate::mips::remade(slots.len() as u64);
-        for slot in slots {
-            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+        if slots.len() >= 16 {
+            let workers = slots.len().min(4);
+            let chunk_size = slots.len().div_ceil(workers);
+            let jobs: Vec<Box<dyn FnOnce() + Send>> = slots
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    let batch = chunk.to_vec();
+                    Box::new(move || {
+                        for slot in batch {
+                            crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+                        }
+                    }) as Box<dyn FnOnce() + Send>
+                })
+                .collect();
+            crate::shadow::wide_run(jobs);
+        } else {
+            for slot in slots {
+                crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
+            }
         }
     }
 
@@ -11896,20 +11930,49 @@ impl Host {
     fn sweep(&self, late: bool) {
         tick();
         let behind = late && flying();
-        // Before this submission counts as started: what the sweep lets go
-        // of is named by no list, and nothing runs now (behind flights the
-        // sweep waits for a submission that finds none in the air: there is
-        // one at every present).
-        // When flights stay in the air beyond `SWEEP_SETTLE_MS`, run sweep
-        // without draining the GPU pipeline: stage::sweep and shadow::let_go_idle
-        // guard in-flight resources via IDLE_FRAMES, refcounts, and deferred
-        // retirement (`retire_release`).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         static SWEEPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         let now = now_ms();
-        if should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed))
-            && let Some(_guard) = try_enter_sweep(&SWEEPING)
-        {
+        if !should_sweep_before_submit(behind, now, SWEPT.load(Ordering::Relaxed)) {
+            return;
+        }
+        // Offload `sweep()` (`stage::sweep` + `shadow::let_go_idle`) onto a
+        // dedicated background thread so the submitting thread never stalls on
+        // descriptor-shard locks or COM refcount probes inside `ExecuteCommandLists`.
+        if late {
+            static SWEEP_WAKE: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+            let pair = SWEEP_WAKE.get_or_init(|| {
+                let p = (Mutex::new(false), std::sync::Condvar::new());
+                let _ = std::thread::Builder::new()
+                    .name("larp-sweep".to_owned())
+                    .spawn(|| {
+                        let Some(pair) = SWEEP_WAKE.get() else { return };
+                        loop {
+                            let mut due = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                            while !*due {
+                                due = pair.1.wait(due).unwrap_or_else(|e| e.into_inner());
+                            }
+                            *due = false;
+                            drop(due);
+                            if let Some(_guard) = try_enter_sweep(&SWEEPING) {
+                                sweep();
+                                SWEPT.store(now_ms(), Ordering::Relaxed);
+                            }
+                        }
+                    });
+                p
+            });
+            if !SWEEPING.load(Ordering::Relaxed)
+                && let Ok(mut due) = pair.0.try_lock()
+            {
+                if !*due {
+                    *due = true;
+                    pair.1.notify_one();
+                }
+            }
+            return;
+        }
+        if let Some(_guard) = try_enter_sweep(&SWEEPING) {
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
         }

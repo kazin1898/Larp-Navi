@@ -246,6 +246,34 @@ fn coalesce_generic<H, L: LightLike>(
     finish_host: impl FnMut(&H),
     merge_lights: impl FnMut(&[&L], bool) -> Option<H>,
 ) -> (Vec<H>, Vec<usize>, CoalesceCounts) {
+    let (out_hosts, out_order, counts, _) = coalesce_generic_ex(
+        items,
+        order,
+        keep_last_open,
+        host_is_foldable,
+        host_is_appendable,
+        host_ends_at_write,
+        fold_writes,
+        append_light,
+        finish_host,
+        merge_lights,
+    );
+    (out_hosts, out_order, counts)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn coalesce_generic_ex<H, L: LightLike>(
+    items: Vec<Item<H, L>>,
+    order: Vec<usize>,
+    keep_last_open: bool,
+    host_is_foldable: impl Fn(&H) -> bool,
+    host_is_appendable: impl Fn(&H) -> bool,
+    host_ends_at_write: impl Fn(&H) -> bool,
+    fold_writes: impl FnMut(&H, &L),
+    append_light: impl FnMut(&H, &L),
+    finish_host: impl FnMut(&H),
+    merge_lights: impl FnMut(&[&L], bool) -> Option<H>,
+) -> (Vec<H>, Vec<usize>, CoalesceCounts, Option<usize>) {
     let mut fold_writes = fold_writes;
     let mut append_light = append_light;
     let mut finish_host = finish_host;
@@ -472,7 +500,7 @@ fn coalesce_generic<H, L: LightLike>(
         }
     }
 
-    (out_hosts, out_order, counts)
+    (out_hosts, out_order, counts, kept_open_idx)
 }
 
 /// Replays all [`LightOp`]s of `buf` onto an open `HostList` `host`.
@@ -578,7 +606,7 @@ pub(crate) fn coalesce_queued(
     let compute = host_queue == crate::queues::COMPUTE;
     let keep_last_open =
         !compute && crate::perf_flags::opt_merge_lists() && crate::host::host().is_some();
-    let (out_lists, out_order, counts) = coalesce_generic(
+    let (out_lists, out_order, counts, kept_open_idx) = coalesce_generic_ex(
         items,
         order,
         keep_last_open,
@@ -614,11 +642,7 @@ pub(crate) fn coalesce_queued(
                 host.end_at_write();
             }
         },
-        |d| {
-            if !d.host().is_closed() {
-                d.host().close();
-            }
-        },
+        |_| {},
         |batch, leave_open| {
             let host = super::fresh_list(compute)?;
             crate::cardzones::own(&host, crate::cardzones::START);
@@ -645,6 +669,39 @@ pub(crate) fn coalesce_queued(
             Some(Detached::from_host(host))
         },
     );
+
+    // Close all deferred-close heavy lists (except `kept_open_idx` left open for
+    // `copyback::behind`) in parallel across `wide_run` when >= 3 lists are open,
+    // avoiding serial AMD RDNA 1 `ID3D12GraphicsCommandList::Close()` on the submit thread.
+    let unclosed: Vec<usize> = out_lists
+        .iter()
+        .enumerate()
+        .filter(|&(idx, d)| Some(idx) != kept_open_idx && !d.host().is_closed())
+        .map(|(_, d)| std::ptr::from_ref(d.host()) as usize)
+        .collect();
+    if unclosed.len() >= 3 {
+        let workers = unclosed.len().min(4);
+        let chunk_size = unclosed.len().div_ceil(workers);
+        let jobs: Vec<Box<dyn FnOnce() + Send>> = unclosed
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let ptrs: Vec<usize> = chunk.to_vec();
+                Box::new(move || {
+                    for ptr in ptrs {
+                        // SAFETY: `out_lists` lives on this stack frame until `wide_run` joins;
+                        // each `HostList` is distinct and owns a disjoint D3D12 allocator/list.
+                        unsafe { &*(ptr as *const crate::host::HostList) }.close();
+                    }
+                }) as Box<dyn FnOnce() + Send>
+            })
+            .collect();
+        crate::shadow::wide_run(jobs);
+    } else {
+        for ptr in unclosed {
+            // SAFETY: `out_lists` is alive on this stack frame.
+            unsafe { &*(ptr as *const crate::host::HostList) }.close();
+        }
+    }
 
     if host_queue == crate::queues::GRAPHICS {
         TITLE_LISTS.fetch_add(counts.title, Ordering::Relaxed);
