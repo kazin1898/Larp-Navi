@@ -6,12 +6,53 @@
 //! the GPU copy + descriptor swap atomically under the `MIPS` and `OPS` locks.
 
 use super::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, OnceLock};
 
 static LAST_REQUEST: AtomicU64 = AtomicU64::new(u64::MAX);
 static LAST_TRIM: AtomicU64 = AtomicU64::new(u64::MAX);
+static LAST_WAKE: AtomicU64 = AtomicU64::new(u64::MAX);
 static READY: Mutex<Vec<Placement>> = Mutex::new(Vec::new());
+static READY_NON_EMPTY: AtomicBool = AtomicBool::new(false);
+
+/// Minimum title frames between background compaction scans so we do not spin
+/// `CreatePlacedResource` every frame while VRAM hovers near threshold.
+const COMPACT_INTERVAL_FRAMES: u64 = 4;
+
+fn wake_worker() {
+    static WORKER: OnceLock<Arc<(Mutex<bool>, Condvar)>> = OnceLock::new();
+    let signal = WORKER.get_or_init(|| {
+        let pair = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_pair = Arc::clone(&pair);
+        let _ = std::thread::Builder::new()
+            .name("larp-mips-compact".into())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_pair;
+                loop {
+                    {
+                        let mut wake = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*wake {
+                            wake = cvar.wait(wake).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *wake = false;
+                    }
+                    prepare();
+                }
+            });
+        pair
+    });
+    if let Ok(mut wake) = signal.0.try_lock()
+        && !*wake
+    {
+        *wake = true;
+        signal.1.notify_one();
+    }
+}
 
 /// Run per-frame store trim and sparse-heap texture compaction at submission.
+/// Relocation placement (`CreatePlacedResource`) runs asynchronously on a
+/// background worker thread; the submission thread only publishes already
+/// prepared placements and trims expired mips.
 pub(super) fn submit(frame: u64) {
     if LAST_REQUEST.load(Relaxed) == frame {
         return;
@@ -23,14 +64,18 @@ pub(super) fn submit(frame: u64) {
         }
         return;
     }
-    if !publish_ready(&READY, &MIPS) {
+    if READY_NON_EMPTY.load(Ordering::Acquire) && !publish_ready(&READY, &MIPS) {
         return;
     }
     if try_trim(&MIPS, &LAST_TRIM, frame) {
-        prepare();
-        if publish_ready(&READY, &MIPS) {
-            LAST_REQUEST.store(frame, Relaxed);
+        if !READY_NON_EMPTY.load(Ordering::Acquire) {
+            let last = LAST_WAKE.load(Relaxed);
+            if last == u64::MAX || frame.saturating_sub(last) >= COMPACT_INTERVAL_FRAMES {
+                LAST_WAKE.store(frame, Relaxed);
+                wake_worker();
+            }
         }
+        LAST_REQUEST.store(frame, Relaxed);
     }
 }
 
@@ -68,6 +113,7 @@ fn prepare() {
     });
     if !placed.is_empty() {
         *READY.lock().unwrap_or_else(|e| e.into_inner()) = placed;
+        READY_NON_EMPTY.store(true, Ordering::Release);
     }
 }
 
@@ -218,12 +264,14 @@ fn publish_ready(ready: &Mutex<Vec<Placement>>, lock: &Mutex<Option<Mips>>) -> b
         return false;
     };
     if batch.is_empty() {
+        READY_NON_EMPTY.store(false, Ordering::Release);
         return true;
     }
     let Ok(mut guard) = lock.try_lock() else {
         return false;
     };
     let placed = std::mem::take(&mut *batch);
+    READY_NON_EMPTY.store(false, Ordering::Release);
     drop(batch);
     let mut moved = 0;
     let mut bytes = 0;

@@ -294,9 +294,6 @@ struct State {
     /// A buffer object's piece.
     by_object: crate::host::FastMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
-    copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -306,16 +303,37 @@ struct State {
 // only by the thread that cut its range.
 unsafe impl Send for State {}
 
+/// Queued piece copies and their in-flight byte total, kept under a dedicated
+/// short-lived mutex separate from [`STATE`] so `pieces::take()` on the submit
+/// thread never stalls behind `CreateReservedResource` / `Sparse::span` /
+/// `make()` on streaming workers.
+struct CopyQueue {
+    copies: Vec<crate::host::CopyUp>,
+    bytes: u64,
+}
+// SAFETY: `CopyUp` holds COM `ID3D12Resource` pointers which are free-threaded.
+unsafe impl Send for CopyQueue {}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Lock-free mirrors of `State::copies` non-empty and the earliest
-/// `State::resting` submission number so [`take`] skips `STATE` when idle.
+static COPIES: Mutex<CopyQueue> = Mutex::new(CopyQueue { copies: Vec::new(), bytes: 0 });
+/// Lock-free mirrors of `COPIES.copies` non-empty and the earliest
+/// `State::resting` submission number so [`take`] skips locks when idle.
 static HAS_COPIES: AtomicBool = AtomicBool::new(false);
 static NEXT_REST: AtomicU64 = AtomicU64::new(u64::MAX);
-/// Signalled when a submission took what waited.
+/// Signalled when a submission took what waited in [`COPIES`].
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn copies_queue() -> std::sync::MutexGuard<'static, CopyQueue> {
+    COPIES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lock-free check for whether any piece uploads are waiting in [`COPIES`].
+pub(crate) fn has_copies() -> bool {
+    HAS_COPIES.load(Ordering::Acquire)
 }
 
 /// The host copy object of each slot (an own buffer's in each of its
@@ -512,12 +530,12 @@ impl State {
     }
 
     /// The piece at `address` is released: its space rests until the
-    /// submissions started now have finished, and the staged views' entries
-    /// of the views the title made of it end
-    /// (`crate::descriptor::stage::left`).
-    fn release(&mut self, address: u64) {
-        let Some(p) = self.pieces.remove(&address) else { return };
-        crate::descriptor::stage::left(address, address + p.len.max(1));
+    /// submissions started now have finished. Returns the piece's address
+    /// range so the caller calls `crate::descriptor::stage::left` AFTER
+    /// releasing `STATE`.
+    fn release(&mut self, address: u64) -> Option<(u64, u64)> {
+        let p = self.pieces.remove(&address)?;
+        let left_range = (address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
                 there.retain(|&a| a != address);
@@ -534,6 +552,7 @@ impl State {
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
         self.resting.push_back((started, rest));
         NEXT_REST.store(self.resting.front().map_or(u64::MAX, |r| r.0), Ordering::Release);
+        Some(left_range)
     }
 
     /// `len` bytes of upload memory, cut from the current upload buffer, or
@@ -672,11 +691,16 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     if !crate::pager::in_arena(system, len.max(1)) {
         // The object was made before, over memory in the arena, and not
         // ended since: that piece is not its any more.
-        if let Some(s) = state().as_mut()
-            && let Some(old) = s.by_object.get(&object).copied()
-        {
-            s.release(old);
-            add(REMADE, 1);
+        let left_range = {
+            let mut g = state();
+            g.as_mut()
+                .and_then(|s| s.by_object.get(&object).copied().and_then(|old| {
+                    add(REMADE, 1);
+                    s.release(old)
+                }))
+        };
+        if let Some((a, b)) = left_range {
+            crate::descriptor::stage::left(a, b);
         }
         return None;
     }
@@ -686,6 +710,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
     let kind = kind_of(vtable);
     let plen = (len as u64).max(1).next_multiple_of(UNIT);
     let settled_drop;
+    let mut remade_left = None;
     let (address, id) = {
         let mut g = state();
         let s = g.get_or_insert_with(State::default);
@@ -693,7 +718,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         // The same object made again with no end between: its piece is
         // not the title's any more.
         if let Some(&old) = s.by_object.get(&object) {
-            s.release(old);
+            remade_left = s.release(old);
             add(REMADE, 1);
         }
         let meeting = s.meeting(system, system + len.max(1));
@@ -715,6 +740,13 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
             }
         }
         let Some((slot, offset, span)) = s.room(plen) else {
+            drop(g);
+            if let Some((a, b)) = remade_left {
+                crate::descriptor::stage::left(a, b);
+            }
+            if !settled_drop.is_empty() {
+                crate::host::reap_now(0, settled_drop);
+            }
             add(REFUSED, 1);
             return None;
         };
@@ -745,13 +777,16 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         s.by_object.insert(object, address);
         (address, id)
     };
+    if let Some((a, b)) = remade_left {
+        crate::descriptor::stage::left(a, b);
+    }
     if !settled_drop.is_empty() {
         crate::host::reap_now(0, settled_drop);
     }
     add(MADE + kind as usize, 1);
     #[cfg(feature = "diagnostics")]
     made_bind(bind, kind, vtable);
-    go_up(address, id, system, len, 0);
+    go_up(address, id, system, len, 0, true);
     add(MADE_BYTES, len as u64);
     #[cfg(feature = "diagnostics")]
     add(MADE_US, began.elapsed().as_micros() as u64);
@@ -761,9 +796,9 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
 /// The piece made at `address` was not used after all (the title's
 /// creation failed after it): released at once.
 pub fn unmade(address: u64) {
-    let mut g = state();
-    if let Some(s) = g.as_mut() {
-        s.release(address);
+    let left_range = state().as_mut().and_then(|s| s.release(address));
+    if let Some((a, b)) = left_range {
+        crate::descriptor::stage::left(a, b);
     }
 }
 
@@ -775,53 +810,81 @@ pub fn ended(object: usize, system: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    match s.by_object.get(&object).copied() {
-        Some(address) => {
-            s.release(address);
-            add(ENDED, 1);
+    let left_range = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        match s.by_object.get(&object).copied() {
+            Some(address) => {
+                add(ENDED, 1);
+                s.release(address)
+            }
+            None if crate::pager::in_arena(system, 1) => {
+                add(ENDED_NO_PIECE, 1);
+                None
+            }
+            None => None,
         }
-        None if crate::pager::in_arena(system, 1) => add(ENDED_NO_PIECE, 1),
-        None => {}
+    };
+    if let Some((a, b)) = left_range {
+        crate::descriptor::stage::left(a, b);
     }
 }
 
 /// `len` bytes of the system copy at `system` go up to `at` bytes into the
 /// piece `id` at `address`, queued for the next submission; dropped if the
-/// piece is gone by then.
-fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
+/// piece is gone by then. When `pad_to_unit` is true (full piece upload from
+/// `make`, `at == 0`), the upload cut and copy length are rounded up to `UNIT`
+/// (256 B, zeroing the 0..255 B tail inside the piece's own slot) so adjacent
+/// pieces are contiguous in both upload and destination buffers and coalesce
+/// into far fewer `CopyBufferRegion` calls in `copy_stream`.
+fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64, pad_to_unit: bool) {
     if len == 0 {
         return;
     }
-    wait_for_room(len as u64);
-    let upload = upload(len as u64);
+    let copy_len = if pad_to_unit {
+        (len as u64).next_multiple_of(UNIT)
+    } else {
+        len as u64
+    };
+    wait_for_room(copy_len);
+    let upload = upload(copy_len);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
+        release_room(copy_len);
         return;
     };
-    // SAFETY: the upload memory cut for these `len` bytes.
+    // SAFETY: the upload memory cut for these `copy_len >= len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
     if !crate::host::read_title(system as *const u8, into) {
         add(UNREADABLE, 1);
     }
-    let mut g = state();
-    let s = g.get_or_insert_with(State::default);
-    let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
-    else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+    let pad = (copy_len as usize).saturating_sub(len);
+    if pad > 0 {
+        // SAFETY: `data.add(len)..data.add(copy_len)` lies inside the `copy_len` upload cut.
+        unsafe { std::ptr::write_bytes(data.add(len), 0, pad) };
+    }
+    let target = {
+        let g = state();
+        g.as_ref().and_then(|s| {
+            let p = s.pieces.get(&address).filter(|p| p.id == id)?;
+            let buf = s.buffers.get(&p.slot)?;
+            let effective_len = if pad_to_unit && copy_len <= p.len { copy_len } else { len as u64 };
+            Some((buf.resource.clone(), p.offset, effective_len))
+        })
+    };
+    let Some((to, offset_in, effective_len)) = target else {
+        release_room(copy_len);
         return;
     };
-    let (to, offset_in) = to;
-    s.copies.push(crate::host::CopyUp {
+    let mut cq = copies_queue();
+    cq.copies.push(crate::host::CopyUp {
         class: crate::host::CopyClass::Pieces,
         to,
         from: buffer,
         offset,
         at: offset_in + at,
-        len: len as u64,
+        len: effective_len,
     });
     HAS_COPIES.store(true, Ordering::Release);
 }
@@ -829,50 +892,55 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
 /// Waits, if upload bytes over the bound wait for a submission, until one
 /// took them (at most a second, counted); then counts `len` with them.
 fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
-    if busy(&g) {
+    let mut cq = copies_queue();
+    let busy = |cq: &CopyQueue| cq.bytes > 0 && cq.bytes + len > MOST;
+    if busy(&cq) {
         add(WAITS, 1);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while busy(&g) {
+        while busy(&cq) {
             let left = until.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            cq = DRAINED.wait_timeout(cq, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
+    cq.bytes += len;
 }
 
 fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+    let mut cq = copies_queue();
+    cq.bytes = cq.bytes.saturating_sub(len);
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
-/// ahead of its lists).
+/// ahead of its lists). Drains [`COPIES`] without blocking behind [`STATE`];
+/// settles resting piece spans only when `STATE` is uncontended.
 pub(crate) fn take() -> Vec<crate::host::CopyUp> {
-    if !HAS_COPIES.load(Ordering::Acquire)
-        && NEXT_REST.load(Ordering::Acquire) > crate::host::submissions().1
+    let copies = if HAS_COPIES.load(Ordering::Acquire) {
+        let mut cq = copies_queue();
+        let copies = std::mem::take(&mut cq.copies);
+        HAS_COPIES.store(false, Ordering::Release);
+        let had = cq.bytes;
+        cq.bytes = 0;
+        drop(cq);
+        if had != 0 {
+            DRAINED.notify_all();
+        }
+        copies
+    } else {
+        Vec::new()
+    };
+    if NEXT_REST.load(Ordering::Acquire) <= crate::host::submissions().1
+        && let Ok(mut g) = STATE.try_lock()
+        && let Some(s) = g.as_mut()
     {
-        return Vec::new();
-    }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return Vec::new() };
-    let settled_drop = s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    HAS_COPIES.store(false, Ordering::Release);
-    let had = s.bytes;
-    s.bytes = 0;
-    drop(g);
-    if !settled_drop.is_empty() {
-        crate::host::reap_now(0, settled_drop);
-    }
-    if had != 0 {
-        DRAINED.notify_all();
+        let settled_drop = s.settle();
+        drop(g);
+        if !settled_drop.is_empty() {
+            crate::host::reap_now(0, settled_drop);
+        }
     }
     copies
 }
@@ -908,7 +976,7 @@ pub(crate) fn filled(system: usize, len: usize) {
         add(FILLS_NO_PIECE, 1);
     }
     for (address, id, from, n, at) in found {
-        go_up(address, id, from, n, at);
+        go_up(address, id, from, n, at, false);
         add(FILLS, 1);
         add(FILL_BYTES, n as u64);
     }
@@ -920,11 +988,21 @@ pub(crate) fn released(system: usize, len: usize) {
     if RANGE[1].load(Relaxed) == 0 {
         return;
     }
-    let mut g = state();
-    let Some(s) = g.as_mut() else { return };
-    for address in s.meeting(system, system + len.max(1)) {
-        s.release(address);
-        add(RELEASED, 1);
+    let left_ranges: Vec<(u64, u64)> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        let meeting = s.meeting(system, system + len.max(1));
+        let mut ranges = Vec::with_capacity(meeting.len());
+        for address in meeting {
+            if let Some(range) = s.release(address) {
+                ranges.push(range);
+            }
+            add(RELEASED, 1);
+        }
+        ranges
+    };
+    for (a, b) in left_ranges {
+        crate::descriptor::stage::left(a, b);
     }
 }
 
@@ -1386,16 +1464,16 @@ pub(crate) fn report(frames: f64) {
     let c: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
     let per = |i: usize| c[i] as f64 / frames;
     let mb = |i: usize| c[i] as f64 / 1e6 / frames;
-    let (live, live_bytes, large, own, resting, waiting) = state().as_ref().map_or((0, 0, 0, 0, 0, 0), |s| {
+    let (live, live_bytes, large, own, resting) = state().as_ref().map_or((0, 0, 0, 0, 0), |s| {
         (
             s.pieces.len(),
             s.pieces.values().map(|p| p.len).sum::<u64>(),
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
         )
     });
+    let waiting = copies_queue().bytes;
     tracing::debug!(
         "  pieces per frame: made {:.2} placed, {:.2} vertex copies, {:.2} other ({:.2} MB, {:.2} ms on the making \
          threads); vertex copies' fills {:.2} ({:.3} MB), fills with no piece {:.2}; copies sent up {:.2} ({:.2} MB); \

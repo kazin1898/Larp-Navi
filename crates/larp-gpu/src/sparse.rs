@@ -78,9 +78,16 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
+/// Minimum idle time for streamed geometry chunks even under VRAM pressure so
+/// driving does not thrash 4 MiB chunks map/unmap every 250 ms.
+const GEOMETRY_PRESSURE_IDLE_US: u64 = 1_000_000;
 
 fn idle_us(pressure_enabled: bool, room: Option<u64>) -> u64 {
     if pressure_enabled && room == Some(0) { 250_000 } else { IDLE_US }
+}
+
+fn geometry_idle_us(pressure_enabled: bool, room: Option<u64>) -> u64 {
+    if pressure_enabled && room == Some(0) { GEOMETRY_PRESSURE_IDLE_US } else { IDLE_US }
 }
 
 #[cfg(test)]
@@ -179,22 +186,37 @@ struct Registry {
     buffers: BTreeMap<u64, Entry>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
+    /// Idle non-geometry chunks (Positions / Structures), oldest first.
     idle: VecDeque<(u64, u64, u32)>,
+    /// Idle geometry chunks (`Class::Geometry`), oldest first, using a longer
+    /// pressure grace period (`GEOMETRY_PRESSURE_IDLE_US`).
+    idle_geom: VecDeque<(u64, u64, u32)>,
     dead: Vec<u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Registry {}
 
-static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+static SPARSE: Mutex<Registry> = Mutex::new(Registry {
+    buffers: BTreeMap::new(),
+    next: 0,
+    to_map: BTreeSet::new(),
+    idle: VecDeque::new(),
+    idle_geom: VecDeque::new(),
+    dead: Vec::new(),
+});
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
-static PENDING: AtomicBool = AtomicBool::new(false);
+/// Immediate work (`to_map` or `dead`) awaiting [`send`]: set under [`SPARSE`],
+/// read without it so callers can skip both `pre.flush()` and locking `SPARSE`
+/// when only non-due idle chunks exist.
+static HAS_IMMEDIATE: AtomicBool = AtomicBool::new(false);
+/// Timestamp (`now_us()`) of the oldest chunk in `idle` / `idle_geom` (`u64::MAX` when empty).
+static NEXT_IDLE_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+static NEXT_IDLE_GEOM_AT: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -400,7 +422,7 @@ impl Sparse {
             }
         }
         if !r.to_map.is_empty() {
-            PENDING.store(true, Ordering::Release);
+            HAS_IMMEDIATE.store(true, Ordering::Release);
         }
         Some(Span { sparse: self.clone(), first, last })
     }
@@ -425,7 +447,7 @@ impl Drop for Sparse {
             } else {
                 entry.dead = true;
                 r.dead.push(self.id);
-                PENDING.store(true, Ordering::Release);
+                HAS_IMMEDIATE.store(true, Ordering::Release);
                 None
             }
         };
@@ -453,9 +475,10 @@ impl Drop for Span {
 /// left with none gives its piece back if it is not mapped (nothing on a queue maps it), else
 /// stands idle from now.
 fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
-    let Registry { buffers, to_map, idle, .. } = r;
+    let Registry { buffers, to_map, idle, idle_geom, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
+    let is_geom = entry.class == Class::Geometry;
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -464,8 +487,17 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
-            idle.push_back((now, id, c));
-            PENDING.store(true, Ordering::Release);
+            if is_geom {
+                if idle_geom.is_empty() {
+                    NEXT_IDLE_GEOM_AT.store(now, Ordering::Release);
+                }
+                idle_geom.push_back((now, id, c));
+            } else {
+                if idle.is_empty() {
+                    NEXT_IDLE_AT.store(now, Ordering::Release);
+                }
+                idle.push_back((now, id, c));
+            }
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
@@ -483,9 +515,28 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
-/// Whether any reserved-buffer chunk mappings or unmappings await [`send`].
+/// Whether any new chunk mappings or dead reserved buffers await [`send`] right now.
+pub(crate) fn has_immediate() -> bool {
+    HAS_IMMEDIATE.load(Ordering::Acquire)
+}
+
+/// Whether any reserved-buffer chunk mappings, dead buffers, or due idle
+/// unmappings await [`send`]. Lock-free so callers do not flush `PreGraphics`
+/// or lock `SPARSE` when idle chunks have not reached their timeout yet.
 pub(crate) fn has_pending() -> bool {
-    PENDING.load(Ordering::Acquire)
+    if HAS_IMMEDIATE.load(Ordering::Acquire) {
+        return true;
+    }
+    let next_rt = NEXT_IDLE_AT.load(Ordering::Acquire);
+    let next_geom = NEXT_IDLE_GEOM_AT.load(Ordering::Acquire);
+    if next_rt == u64::MAX && next_geom == u64::MAX {
+        return false;
+    }
+    let now = crate::host::now_us();
+    let pressure = crate::cardmem::pressure_enabled();
+    let room = crate::cardmem::room().1;
+    (next_rt != u64::MAX && now.saturating_sub(next_rt) >= idle_us(pressure, room))
+        || (next_geom != u64::MAX && now.saturating_sub(next_geom) >= geometry_idle_us(pressure, room))
 }
 
 /// The buffers' queue operations, ahead of the lists of the submission being prepared
@@ -493,19 +544,23 @@ pub(crate) fn has_pending() -> bool {
 /// [`IDLE_US`], and every mapped chunk of a buffer that ended, mapped to NULL, its piece going
 /// back once this submission has finished (and an ended buffer with it).
 pub(crate) fn send(host: &crate::host::Host) {
-    if !PENDING.load(Ordering::Acquire) {
+    if !has_pending() {
         return;
     }
     let now = crate::host::now_us();
-    let idle_us = idle_us(crate::cardmem::pressure_enabled(), crate::cardmem::room().1);
+    let pressure = crate::cardmem::pressure_enabled();
+    let room = crate::cardmem::room().1;
+    let rt_idle_us = idle_us(pressure, room);
+    let geom_idle_us = geometry_idle_us(pressure, room);
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
+    // Whether a chunk of the pieces' buffers is among those MAPPED (module comment:
+    // only new mappings require the copy queue to wait on `tiles_fence`; unmaps do not).
     let mut geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
         let mut r = registry();
-        let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
+        let Registry { buffers, to_map, idle, idle_geom, dead, .. } = &mut *r;
         for (id, c) in std::mem::take(to_map) {
             let Some(e) = buffers.get_mut(&id) else { continue };
             let Some(k) = e.chunks.get_mut(&c) else { continue };
@@ -524,25 +579,32 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
-            if now.saturating_sub(at) < idle_us {
-                break;
+        let drain_idle = |queue: &mut VecDeque<(u64, u64, u32)>,
+                          limit_us: u64,
+                          buffers: &mut BTreeMap<u64, Entry>,
+                          unmaps: &mut Vec<Op>,
+                          back: &mut Vec<crate::heaps::Tiles>| {
+            while let Some(&(at, id, c)) = queue.front() {
+                if now.saturating_sub(at) < limit_us {
+                    break;
+                }
+                queue.pop_front();
+                let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
+                if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                    continue;
+                }
+                let Some(k) = e.chunks.remove(&c) else { continue };
+                let tiles = (e.chunk / TILE) as u32;
+                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                back.push(k.tiles);
+                let class = e.class as usize;
+                MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+                UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+                HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             }
-            idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
-            }
-            let Some(k) = e.chunks.remove(&c) else { continue };
-            geometry |= e.class == Class::Geometry;
-            let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
-            back.push(k.tiles);
-            let class = e.class as usize;
-            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
-        }
+        };
+        drain_idle(idle, rt_idle_us, buffers, &mut unmaps, &mut back);
+        drain_idle(idle_geom, geom_idle_us, buffers, &mut unmaps, &mut back);
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
@@ -557,7 +619,9 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        HAS_IMMEDIATE.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
+        NEXT_IDLE_AT.store(idle.front().map_or(u64::MAX, |&(at, ..)| at), Ordering::Release);
+        NEXT_IDLE_GEOM_AT.store(idle_geom.front().map_or(u64::MAX, |&(at, ..)| at), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));

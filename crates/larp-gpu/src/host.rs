@@ -3897,6 +3897,9 @@ pub(crate) struct HostList {
     mesh_emu_title_args_clean: std::sync::atomic::AtomicBool,
     mesh_emu_used: std::sync::atomic::AtomicBool,
     ambient_used: std::sync::atomic::AtomicBool,
+    /// Number of draws / dispatches / indirect commands recorded into this list
+    /// (used to decide whether to close heavy lists directly on recording workers).
+    draw_count: std::sync::atomic::AtomicU32,
     /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
     /// so `draw::State` knows its cached root signatures/PSOs/topology changed.
     mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
@@ -9075,6 +9078,7 @@ impl Host {
                 mesh_emu_title_args_clean: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
                 ambient_used: std::sync::atomic::AtomicBool::new(false),
+                draw_count: std::sync::atomic::AtomicU32::new(0),
                 mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
             })
         }
@@ -9542,33 +9546,113 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    /// Dispatches non-readback `bufobj` and `taken` copy-queue uploads at the
-    /// start of `submit` and immediately signals `copy_fence`, hiding Copy Queue
-    /// DMA behind CPU submission preparation (`AskOnce`/`Steps`/`CardBefore`).
+    /// Whether `tiles_fence` has no unwaited/in-flight sparse geometry tile
+    /// mappings pending on the graphics queue.
+    fn tiles_fence_idle(&self) -> bool {
+        let value = self.tiles_sent.load(Ordering::Relaxed);
+        if value <= self.tiles_waited.load(Ordering::Relaxed) {
+            return true;
+        }
+        // SAFETY: a plain query.
+        unsafe { self.tiles_fence.GetCompletedValue() >= value }
+    }
+
+    /// Dispatches non-readback `bufobj`, `taken`, and ready `pieces` copy-queue
+    /// uploads at the start of `submit` and immediately signals `copy_fence`
+    /// (and `pieces_copy_fence`), hiding Copy Queue DMA behind CPU submission
+    /// preparation (`AskOnce`/`Steps`/`CardBefore`).
     fn early_owned_copy_send(&self, number: u64) {
         let up = crate::shadow::owned_sends_non_readback(number);
-        if up.is_empty() {
+        let pieces = if crate::pieces::has_copies()
+            && !crate::sparse::has_immediate()
+            && self.tiles_fence_idle()
+        {
+            crate::pieces::take()
+        } else {
+            Vec::new()
+        };
+        if up.is_empty() && pieces.is_empty() {
             return;
         }
-        let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len());
-        for send in &up {
-            let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
-            for r in &send.regions {
+        if !pieces.is_empty() && (crate::sparse::has_immediate() || !self.tiles_fence_idle()) {
+            // A worker queued a brand-new sparse chunk between the lock-free
+            // check and `pieces::take()`; map and order before sending.
+            crate::sparse::send(self);
+            self.copies_behind_tiles();
+        }
+        if split_pieces_copy_enabled() {
+            if !up.is_empty() {
+                let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len());
+                for send in &up {
+                    let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                    for r in &send.regions {
+                        copies.push(CopyRef {
+                            class,
+                            to: &send.copy.buffer,
+                            from: &send.upload,
+                            offset: r.offset,
+                            at: r.at,
+                            len: r.len,
+                        });
+                    }
+                }
+                if !copies.is_empty() {
+                    self.copy_send_on(false, number, &copies);
+                }
+            }
+            if !pieces.is_empty() {
+                let piece_copies: Vec<CopyRef<'_>> = pieces
+                    .iter()
+                    .map(|c| CopyRef {
+                        class: c.class,
+                        to: &c.to,
+                        from: &c.from,
+                        offset: c.offset,
+                        at: c.at,
+                        len: c.len,
+                    })
+                    .collect();
+                self.copy_send_on(true, number, &piece_copies);
+                crate::pieces::sent(&pieces);
+            }
+            self.signal_copies();
+        } else {
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len() + pieces.len());
+            for c in &pieces {
                 copies.push(CopyRef {
-                    class,
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: r.offset,
-                    at: r.at,
-                    len: r.len,
+                    class: c.class,
+                    to: &c.to,
+                    from: &c.from,
+                    offset: c.offset,
+                    at: c.at,
+                    len: c.len,
                 });
             }
+            for send in &up {
+                let class = if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken };
+                for r in &send.regions {
+                    copies.push(CopyRef {
+                        class,
+                        to: &send.copy.buffer,
+                        from: &send.upload,
+                        offset: r.offset,
+                        at: r.at,
+                        len: r.len,
+                    });
+                }
+            }
+            if !copies.is_empty() {
+                self.copy_send_on(false, number, &copies);
+                self.signal_copies();
+            }
+            drop(copies);
+            if !pieces.is_empty() {
+                crate::pieces::sent(&pieces);
+            }
         }
-        if !copies.is_empty() {
-            self.copy_send_on(false, number, &copies);
-            self.signal_copies();
+        if !pieces.is_empty() {
+            retire(pieces);
         }
-        drop(copies);
         let mut retired_bytes: usize = 0;
         let mut retired_up: Vec<ID3D12Resource> = Vec::new();
         let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
@@ -13780,6 +13864,21 @@ impl HostList {
         self.mesh_emu_holding.load(Ordering::Relaxed)
     }
 
+    #[inline]
+    pub(crate) fn mesh_emu_used(&self) -> bool {
+        self.mesh_emu_used.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn note_draw(&self) {
+        self.draw_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(crate) fn draw_count(&self) -> u32 {
+        self.draw_count.load(Ordering::Relaxed)
+    }
+
     /// Defers a rasterizer/OM state change into the open emulated mesh batch so
     /// viewport/scissor/stencil/blend/depth-bounds changes never force a flush.
     /// Returns `false` if no mesh batch is open (caller should emit immediately).
@@ -14476,6 +14575,7 @@ impl HostList {
         self.mesh_emu_holding.store(false, Ordering::Relaxed);
         self.mesh_emu_used.store(false, Ordering::Relaxed);
         self.ambient_used.store(false, Ordering::Relaxed);
+        self.draw_count.store(0, Ordering::Relaxed);
         self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
@@ -14703,8 +14803,12 @@ impl HostList {
     /// `wanted`: moved there from the state the list has it in, its resting
     /// state where that holds the use. [`HostList::own_back`] brings it
     /// back before the list closes, so every list finds it resting.
-    fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let Some(rest) = copy.rest() else { return };
+    fn own_use_barrier(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+    ) -> Option<D3D12_RESOURCE_BARRIER> {
+        let rest = copy.rest()?;
         let wanted = legal_for(copy.flags(), wanted);
         let to = if wanted & !rest == 0 { rest } else { wanted };
         let from = {
@@ -14712,7 +14816,7 @@ impl HostList {
             let at = away.iter().position(|(c, _)| std::sync::Arc::ptr_eq(c, copy));
             let from = at.map_or(rest, |at| away[at].1);
             match at {
-                _ if from == to => return,
+                _ if from == to => return None,
                 Some(at) if to == rest => drop(away.swap_remove(at)),
                 Some(at) => away[at].1 = to,
                 None => {
@@ -14730,11 +14834,50 @@ impl HostList {
             (from, to)
         };
         if from == to {
-            return;
+            return None;
         }
-        let barrier = transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32));
-        // SAFETY: an open list and a live texture.
-        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        Some(transition(&copy.texture, D3D12_RESOURCE_STATES(from as i32), D3D12_RESOURCE_STATES(to as i32)))
+    }
+
+    fn own_use(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        if let Some(barrier) = self.own_use_barrier(copy, wanted) {
+            // SAFETY: an open list and a live texture.
+            unsafe { self.list.ResourceBarrier(&[barrier]) };
+        }
+    }
+
+    /// Transitions one or two layer-owned textures to `wanted` in a single
+    /// `ResourceBarrier` call.
+    fn own_use_pair(
+        &self,
+        a: &std::sync::Arc<crate::resource::HostTexture>,
+        b: Option<&std::sync::Arc<crate::resource::HostTexture>>,
+        wanted: u32,
+    ) {
+        let mut barriers = [None, None];
+        let mut n = 0usize;
+        if let Some(ba) = self.own_use_barrier(a, wanted) {
+            barriers[n] = Some(ba);
+            n += 1;
+        }
+        if let Some(b) = b
+            && let Some(bb) = self.own_use_barrier(b, wanted)
+        {
+            barriers[n] = Some(bb);
+            n += 1;
+        }
+        match n {
+            1 => {
+                // SAFETY: an open list and a live texture.
+                unsafe { self.list.ResourceBarrier(&[barriers[0].take().unwrap()]) };
+            }
+            2 => {
+                let pair = [barriers[0].take().unwrap(), barriers[1].take().unwrap()];
+                // SAFETY: an open list and two live textures.
+                unsafe { self.list.ResourceBarrier(&pair) };
+            }
+            _ => {}
+        }
     }
 
     /// Before the close: every texture of the layer's own the list has out
@@ -15035,15 +15178,9 @@ impl HostList {
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
-            self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            if let Some(stencil) = stencil {
-                self.own_use(stencil, PIXEL_SHADER_RESOURCE);
-            }
+            self.own_use_pair(plane, stencil, PIXEL_SHADER_RESOURCE);
             left = record_plane_pass(self, &depth.texture, &plane.texture, stencil.map(|s| &s.texture));
-            self.own_use(plane, UNORDERED_ACCESS);
-            if let Some(stencil) = stencil {
-                self.own_use(stencil, UNORDERED_ACCESS);
-            }
+            self.own_use_pair(plane, stencil, UNORDERED_ACCESS);
             crate::barriers::record_textures(&self.list, &[back]);
         });
         if left != PASS_STATE_NONE {
@@ -22683,6 +22820,7 @@ pub(crate) mod pix_test_support {
             mesh_emu_title_args_clean: std::sync::atomic::AtomicBool::new(false),
             mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
             ambient_used: std::sync::atomic::AtomicBool::new(false),
+            draw_count: std::sync::atomic::AtomicU32::new(0),
             mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),

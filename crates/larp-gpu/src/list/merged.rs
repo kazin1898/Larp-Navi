@@ -503,21 +503,40 @@ fn coalesce_generic_ex<H, L: LightLike>(
     (out_hosts, out_order, counts, kept_open_idx)
 }
 
-/// Replays all [`LightOp`]s of `buf` onto an open `HostList` `host`.
-pub(super) fn replay_light_buf(host: &crate::host::HostList, buf: &LightBuf) {
-    for op in &buf.ops {
-        match op {
-            LightOp::BarrierGroups(saved) => {
-                let _orders = crate::barriers::replay_title_groups(host, saved);
+/// Replays a contiguous batch of [`LightBuf`]s onto an open `HostList`,
+/// deduplicating back-to-back `SyncWait` global barriers and coalescing
+/// back-to-back disjoint `BarrierGroups` into single `Barrier()` calls.
+fn replay_light_batch(host: &crate::host::HostList, batch: &[&LightBuf]) {
+    let mut flat: Vec<&LightOp> = Vec::new();
+    for buf in batch {
+        flat.extend(buf.ops.iter());
+    }
+    let mut i = 0;
+    while i < flat.len() {
+        match flat[i] {
+            LightOp::BarrierGroups(first) => {
+                let mut merged = vec![first];
+                while i + 1 < flat.len() {
+                    if let LightOp::BarrierGroups(next) = flat[i + 1]
+                        && merged.iter().all(|prev| crate::barriers::can_merge_groups(prev, next))
+                    {
+                        merged.push(next);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let _orders = crate::barriers::replay_title_groups_merged(host, &merged);
                 #[cfg(feature = "diagnostics")]
                 if _orders {
                     crate::barriers::title_ordered_indirect(host);
                 }
             }
-            LightOp::LegacyBarrier(barriers) => {
-                super::record_legacy_barriers(host, barriers);
-            }
             LightOp::SyncWait { flags, control } => {
+                // Collapse consecutive redundant global SyncWaits with nothing between them.
+                while i + 1 < flat.len() && matches!(flat[i + 1], LightOp::SyncWait { .. }) {
+                    i += 1;
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::barriers::sync_seen(
                     host,
@@ -531,59 +550,95 @@ pub(super) fn replay_light_buf(host: &crate::host::HostList, buf: &LightBuf) {
                 #[cfg(feature = "diagnostics")]
                 crate::barriers::title_ordered_indirect(host);
             }
-            LightOp::ClearRtv {
-                record,
-                color,
-                rects,
-            } => {
-                super::record_clear_rtv(host, *record, color, rects);
+            other => replay_single_light_op(host, other),
+        }
+        i += 1;
+    }
+}
+
+/// Replays all [`LightOp`]s of `buf` onto an open `HostList` `host`.
+pub(super) fn replay_light_buf(host: &crate::host::HostList, buf: &LightBuf) {
+    replay_light_batch(host, &[buf]);
+}
+
+fn replay_single_light_op(host: &crate::host::HostList, op: &LightOp) {
+    match op {
+        LightOp::BarrierGroups(saved) => {
+            let _orders = crate::barriers::replay_title_groups(host, saved);
+            #[cfg(feature = "diagnostics")]
+            if _orders {
+                crate::barriers::title_ordered_indirect(host);
             }
-            LightOp::ClearDsv {
-                record,
-                flags,
-                depth,
-                stencil,
-                rects,
-            } => {
-                super::record_clear_dsv(host, *record, *flags, *depth, *stencil, rects);
-            }
-            LightOp::CopyResourceTex { dst, src } => {
-                super::record_copy_resource_tex(host, *dst, *src);
-            }
-            LightOp::CopyTextureRegionTex {
-                dst,
-                x,
-                y,
-                z,
-                src,
-                source_box,
-            } => {
-                super::record_copy_texture_region_tex(
-                    host,
-                    *dst,
-                    *x,
-                    *y,
-                    *z,
-                    *src,
-                    source_box.as_ref(),
-                );
-            }
-            LightOp::Resolve {
-                dst,
-                dst_sub,
-                src,
-                src_sub,
-                format,
-            } => {
-                super::record_resolve(host, *dst, *dst_sub, *src, *src_sub, *format);
-            }
-            LightOp::WriteValue {
-                address,
-                what,
-                bytes,
-            } => {
-                super::defer_write_on(host, *address, *what, *bytes);
-            }
+        }
+        LightOp::LegacyBarrier(barriers) => {
+            super::record_legacy_barriers(host, barriers);
+        }
+        LightOp::SyncWait { flags, control } => {
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::sync_seen(
+                host,
+                false,
+                *flags,
+                *control,
+                "a global barrier ALL>ALL access COMMON>COMMON",
+            );
+            let _ = (flags, control);
+            crate::barriers::sync_wait(host);
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::title_ordered_indirect(host);
+        }
+        LightOp::ClearRtv {
+            record,
+            color,
+            rects,
+        } => {
+            super::record_clear_rtv(host, *record, color, rects);
+        }
+        LightOp::ClearDsv {
+            record,
+            flags,
+            depth,
+            stencil,
+            rects,
+        } => {
+            super::record_clear_dsv(host, *record, *flags, *depth, *stencil, rects);
+        }
+        LightOp::CopyResourceTex { dst, src } => {
+            super::record_copy_resource_tex(host, *dst, *src);
+        }
+        LightOp::CopyTextureRegionTex {
+            dst,
+            x,
+            y,
+            z,
+            src,
+            source_box,
+        } => {
+            super::record_copy_texture_region_tex(
+                host,
+                *dst,
+                *x,
+                *y,
+                *z,
+                *src,
+                source_box.as_ref(),
+            );
+        }
+        LightOp::Resolve {
+            dst,
+            dst_sub,
+            src,
+            src_sub,
+            format,
+        } => {
+            super::record_resolve(host, *dst, *dst_sub, *src, *src_sub, *format);
+        }
+        LightOp::WriteValue {
+            address,
+            what,
+            bytes,
+        } => {
+            super::defer_write_on(host, *address, *what, *bytes);
         }
     }
 }
@@ -646,10 +701,10 @@ pub(crate) fn coalesce_queued(
         |batch, leave_open| {
             let host = super::fresh_list(compute)?;
             crate::cardzones::own(&host, crate::cardzones::START);
+            replay_light_batch(&host, batch);
             let mut any_syncs = false;
             let mut ends_at_write = false;
             for buf in batch {
-                replay_light_buf(&host, buf);
                 any_syncs |= buf.repeat_syncs;
                 ends_at_write |= buf.ends_at_write;
             }

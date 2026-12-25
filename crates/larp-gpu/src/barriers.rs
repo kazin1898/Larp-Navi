@@ -2560,6 +2560,81 @@ pub(crate) fn save_title_groups(count: u32, groups: *const u8) -> SavedGroups {
     }
 }
 
+/// Returns true if two adjacent [`SavedGroups`] calls have no invalid entries
+/// and touch completely disjoint texture resources, so they can be emitted as
+/// a single `title_groups()` / `Barrier()` call without violating sequential
+/// per-resource layout transitions.
+pub(crate) fn can_merge_groups(a: &SavedGroups, b: &SavedGroups) -> bool {
+    if a.invalid_header || b.invalid_header || a.groups.is_empty() || b.groups.is_empty() {
+        return false;
+    }
+    let total_groups = a.groups.len().saturating_add(b.groups.len());
+    if total_groups > MOST_GROUPS as usize {
+        return false;
+    }
+    let mut a_tex: Vec<usize> = Vec::new();
+    for g in &a.groups {
+        match g {
+            SavedGroup::Invalid => return false,
+            SavedGroup::Buffer(_) => {}
+            SavedGroup::Texture(recs) => {
+                for r in recs {
+                    a_tex.push(r.resource);
+                }
+            }
+        }
+    }
+    for g in &b.groups {
+        match g {
+            SavedGroup::Invalid => return false,
+            SavedGroup::Buffer(_) => {}
+            SavedGroup::Texture(recs) => {
+                for r in recs {
+                    if a_tex.contains(&r.resource) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Replays a slice of mutually disjoint [`SavedGroups`] in a single
+/// [`title_groups`] call.
+pub(crate) fn replay_title_groups_merged(list: &HostList, saved_batch: &[&SavedGroups]) -> bool {
+    if saved_batch.len() == 1 {
+        return replay_title_groups(list, saved_batch[0]);
+    }
+    let total: usize = saved_batch.iter().map(|s| s.groups.len()).sum();
+    if total == 0 {
+        return false;
+    }
+    let mut raw: Vec<Group> = Vec::with_capacity(total);
+    for saved in saved_batch {
+        for group in &saved.groups {
+            match group {
+                SavedGroup::Buffer(records) => raw.push(Group {
+                    kind: GROUP_BUFFER,
+                    count: records.len() as u32,
+                    records: records.as_ptr().cast(),
+                }),
+                SavedGroup::Texture(records) => raw.push(Group {
+                    kind: GROUP_TEXTURE,
+                    count: records.len() as u32,
+                    records: records.as_ptr().cast(),
+                }),
+                SavedGroup::Invalid => raw.push(Group {
+                    kind: 0,
+                    count: 0,
+                    records: std::ptr::null(),
+                }),
+            }
+        }
+    }
+    title_groups(list, raw.len() as u32, raw.as_ptr().cast())
+}
+
 /// Replays a [`SavedGroups`] captured at record time through [`title_groups`].
 pub(crate) fn replay_title_groups(list: &HostList, saved: &SavedGroups) -> bool {
     if saved.invalid_header {

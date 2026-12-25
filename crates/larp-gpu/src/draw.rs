@@ -5461,6 +5461,7 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        list.note_draw();
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::benchmark::dropped_draw();
@@ -9565,6 +9566,7 @@ impl State {
             return;
         }
         list.flush_mesh_emu();
+        list.note_draw();
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
@@ -9881,6 +9883,7 @@ impl State {
             return;
         }
         list.flush_mesh_emu();
+        list.note_draw();
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -9963,6 +9966,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        list.note_draw();
         if max == 0 {
             return true;
         }

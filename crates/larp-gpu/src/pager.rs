@@ -140,6 +140,14 @@ const SLOT: usize = 4 << 10;
 const BIG: u64 = 61442;
 /// Orders of the buddy allocator: blocks of 1 to 2^MAX_ORDER pages.
 const MAX_ORDER: usize = 20;
+/// Bounded committed-block recycle cache: keeps freed streaming blocks
+/// committed across rapid free/alloc churn so we avoid cross-core
+/// `VirtualFree(MEM_DECOMMIT)` TLB shootdowns + `VirtualAlloc(MEM_COMMIT)`
+/// + 4 KiB demand-zero page faults, while capping overhead to 32 MiB and
+/// draining back to the buddy allocator immediately if the arena runs low.
+const RECYCLE_MAX_ORDER: usize = 6; // up to 4 MiB (64 × 64 KiB pages)
+const RECYCLE_MAX_BYTES: u64 = 32 << 20;
+const RECYCLE_PER_ORDER_MAX_BYTES: u64 = 8 << 20;
 
 /// Where the title keeps what the allocator works with: offsets resolved to
 /// addresses in its image.
@@ -853,6 +861,12 @@ struct State {
     /// page, order and committed pages): free again once it does not
     /// ([`State::settle`]).
     resting: Vec<(u32, usize, u32)>,
+    /// Recently freed blocks kept committed for O(1) reuse by order
+    /// `(page, committed_pages)` to avoid `VirtualFree`/`VirtualAlloc` TLB
+    /// shootdowns and 4 KiB demand-zero faults during streaming churn.
+    recycled: [Vec<(u32, u32)>; RECYCLE_MAX_ORDER + 1],
+    recycled_order_bytes: [u64; RECYCLE_MAX_ORDER + 1],
+    recycled_bytes: u64,
     /// What is handed out, by the allocator's own count: blocks of chunks
     /// (their chunks' bytes rounded to 64 KiB), small pages (64 KiB each).
     counted: u64,
@@ -893,6 +907,9 @@ impl State {
             small: BTreeMap::new(),
             runs: std::array::from_fn(|_| std::array::from_fn(|_| BTreeSet::new())),
             resting: Vec::new(),
+            recycled: std::array::from_fn(|_| Vec::new()),
+            recycled_order_bytes: [0; RECYCLE_MAX_ORDER + 1],
+            recycled_bytes: 0,
             counted: 0,
         }
     }
@@ -924,29 +941,162 @@ impl State {
         written
     }
 
+    /// Keeps a freed block committed in the bounded recycle cache when it
+    /// fits, evicting from the fullest bucket if needed; otherwise decommits
+    /// and returns it to the buddy allocator immediately.
+    fn recycle_or_release(
+        base: usize,
+        buddy: &mut Buddy,
+        recycled: &mut [Vec<(u32, u32)>; RECYCLE_MAX_ORDER + 1],
+        recycled_order_bytes: &mut [u64; RECYCLE_MAX_ORDER + 1],
+        recycled_bytes: &mut u64,
+        page: u32,
+        order: usize,
+        committed: u32,
+    ) {
+        let bytes = u64::from(committed) * PAGE as u64;
+        if order > RECYCLE_MAX_ORDER
+            || committed == 0
+            || bytes > RECYCLE_PER_ORDER_MAX_BYTES
+            || recycled_order_bytes[order] + bytes > RECYCLE_PER_ORDER_MAX_BYTES
+        {
+            Self::decommit_at(base, page, committed);
+            buddy.give(page, order);
+            return;
+        }
+        while *recycled_bytes + bytes > RECYCLE_MAX_BYTES {
+            let Some((victim_order, _)) = recycled_order_bytes
+                .iter()
+                .enumerate()
+                .filter(|&(o, &b)| b > 0 && !recycled[o].is_empty())
+                .max_by_key(|&(_, &b)| b)
+            else {
+                break;
+            };
+            if let Some((vpage, vcomm)) = recycled[victim_order].pop() {
+                let vbytes = u64::from(vcomm) * PAGE as u64;
+                recycled_order_bytes[victim_order] = recycled_order_bytes[victim_order].saturating_sub(vbytes);
+                *recycled_bytes = recycled_bytes.saturating_sub(vbytes);
+                Self::decommit_at(base, vpage, vcomm);
+                buddy.give(vpage, victim_order);
+            }
+        }
+        if *recycled_bytes + bytes <= RECYCLE_MAX_BYTES {
+            recycled[order].push((page, committed));
+            recycled_order_bytes[order] += bytes;
+            *recycled_bytes += bytes;
+        } else {
+            Self::decommit_at(base, page, committed);
+            buddy.give(page, order);
+        }
+    }
+
+    /// Returns all cached committed blocks back to the buddy allocator
+    /// (decommitting their pages) so buddy coalescing can satisfy a larger
+    /// allocation when the arena is tight or fragmented.
+    fn drain_recycled(&mut self) {
+        if self.recycled_bytes == 0 {
+            return;
+        }
+        for order in 0..=RECYCLE_MAX_ORDER {
+            while let Some((page, committed)) = self.recycled[order].pop() {
+                Self::decommit_at(self.base, page, committed);
+                self.buddy.give(page, order);
+            }
+            self.recycled_order_bytes[order] = 0;
+        }
+        self.recycled_bytes = 0;
+    }
+
+    /// Takes a block of `order` with its first `committed` pages committed,
+    /// reusing a cached committed block when available to avoid `VirtualAlloc`
+    /// and demand-zero page faults, or falling back to the buddy allocator
+    /// (draining the recycle cache on buddy exhaustion so no false OOM occurs).
+    fn take_committed(&mut self, order: usize, committed: u32) -> Option<u32> {
+        if order <= RECYCLE_MAX_ORDER && !self.recycled[order].is_empty() {
+            let bucket = &mut self.recycled[order];
+            // Prefer exact committed-page match (zero syscalls), else LIFO top.
+            let idx = bucket
+                .iter()
+                .rposition(|&(_, have)| have == committed)
+                .unwrap_or(bucket.len() - 1);
+            let (page, have) = bucket.swap_remove(idx);
+            let have_bytes = u64::from(have) * PAGE as u64;
+            self.recycled_order_bytes[order] = self.recycled_order_bytes[order].saturating_sub(have_bytes);
+            self.recycled_bytes = self.recycled_bytes.saturating_sub(have_bytes);
+            if committed > have {
+                if !self.commit(page + have, committed - have) {
+                    self.decommit(page, have);
+                    self.buddy.give(page, order);
+                    return None;
+                }
+            } else if committed < have {
+                self.decommit(page + committed, have - committed);
+            }
+            return Some(page);
+        }
+        let page = match self.buddy.take(order) {
+            Some(page) => page,
+            None => {
+                self.drain_recycled();
+                self.buddy.take(order)?
+            }
+        };
+        if !self.commit(page, committed) {
+            self.buddy.give(page, order);
+            return None;
+        }
+        Some(page)
+    }
+
     /// A block nothing holds any more, its first `committed` pages
-    /// committed, goes back to the free ones and its pages to the system,
-    /// unless a storage read still writes it: then it rests as it is.
+    /// committed, goes back to the recycle cache (or free ones and its pages
+    /// to the system), unless a storage read still writes it: then it rests
+    /// as it is.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
         if self.written(page, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
-            self.decommit(page, committed);
-            self.buddy.give(page, order);
+            Self::recycle_or_release(
+                self.base,
+                &mut self.buddy,
+                &mut self.recycled,
+                &mut self.recycled_order_bytes,
+                &mut self.recycled_bytes,
+                page,
+                order,
+                committed,
+            );
         }
     }
 
-    /// The resting blocks whose reads are done go back to the free ones.
+    /// The resting blocks whose reads are done go back to the recycle cache
+    /// or the free ones.
     fn settle(&mut self) {
         let base = self.base;
-        let (resting, buddy) = (&mut self.resting, &mut self.buddy);
+        let State {
+            resting,
+            buddy,
+            recycled,
+            recycled_order_bytes,
+            recycled_bytes,
+            ..
+        } = self;
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::decommit_at(base, page, committed);
-                buddy.give(page, order);
+                Self::recycle_or_release(
+                    base,
+                    buddy,
+                    recycled,
+                    recycled_order_bytes,
+                    recycled_bytes,
+                    page,
+                    order,
+                    committed,
+                );
             },
         );
     }
@@ -1010,16 +1160,11 @@ impl State {
     fn block(&mut self, bytes: u64, kind: Kind) -> Option<usize> {
         let order = order_for(bytes);
         self.settle();
-        let Some(page) = self.buddy.take(order) else {
+        let committed = (round64k(bytes) / PAGE as u64) as u32;
+        let Some(page) = self.take_committed(order, committed) else {
             refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         };
-        let committed = (round64k(bytes) / PAGE as u64) as u32;
-        if !self.commit(page, committed) {
-            self.buddy.give(page, order);
-            refuse(REFUSED_ROOM, round64k(bytes));
-            return None;
-        }
         self.blocks.insert(page, Block { order: order as u8, kind, committed });
         self.counted += round64k(bytes);
         Some(self.address(page))
@@ -1097,15 +1242,10 @@ impl State {
             return None;
         }
         self.settle();
-        let Some(page) = self.buddy.take(0) else {
+        let Some(page) = self.take_committed(0, 1) else {
             refuse(REFUSED_ROOM, asked);
             return None;
         };
-        if !self.commit(page, 1) {
-            self.buddy.give(page, 0);
-            refuse(REFUSED_ROOM, asked);
-            return None;
-        }
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
@@ -1753,6 +1893,42 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn recycle_cache_reuses_committed_block_and_drains_on_full_arena() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+        // Reserve 4 pages (256 KiB): enough for two order-0 blocks or one order-2 block.
+        let len = 4 * PAGE;
+        // SAFETY: reserving private virtual address space for the test; released at end.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let mut st = State::new(base, 4);
+
+        // Allocate and free a 64 KiB block: it stays committed in the recycle cache.
+        let a1 = st.block(PAGE as u64, Kind::Gpu).expect("first 64 KiB block");
+        assert!(st.unblock(a1, PAGE as u64, Kind::Gpu, "test").is_some());
+        assert_eq!(st.recycled_bytes, PAGE as u64);
+
+        // Re-allocating the same size reuses the cached block with zero extra commits.
+        let a2 = st.block(PAGE as u64, Kind::Gpu).expect("reused 64 KiB block");
+        assert_eq!(a2, a1);
+        assert_eq!(st.recycled_bytes, 0);
+
+        // Free it back into the recycle cache, then request a 256 KiB (order-2) block:
+        // buddy cannot satisfy order-2 while order-0 is cached, so drain_recycled()
+        // must flush it back to buddy and allow the 256 KiB allocation to succeed!
+        assert!(st.unblock(a2, PAGE as u64, Kind::Gpu, "test").is_some());
+        assert_eq!(st.recycled_bytes, PAGE as u64);
+        let big = st.block(4 * PAGE as u64, Kind::Gpu).expect("256 KiB after drain_recycled");
+        assert_eq!(big, base);
+        assert_eq!(st.recycled_bytes, 0);
+
+        // Clean up the big block and release the reservation.
+        assert!(st.unblock(big, 4 * PAGE as u64, Kind::Gpu, "test").is_some());
+        st.drain_recycled();
+        // SAFETY: matching reservation from VirtualAlloc above.
+        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn starvation_requires_a_full_period_and_budget_refusals() {
