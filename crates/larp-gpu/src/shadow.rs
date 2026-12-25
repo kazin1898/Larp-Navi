@@ -2306,6 +2306,7 @@ fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
 
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
+    #[inline]
     pub(crate) fn gpu(&self, address: u64) -> u64 {
         self.gpu + (address - self.start)
     }
@@ -2390,6 +2391,7 @@ impl Shadow {
     }
 
     /// Offset of a title address from the buffer's start.
+    #[inline]
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start
     }

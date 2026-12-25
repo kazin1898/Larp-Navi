@@ -147,6 +147,7 @@ thread_local! {
             both: false,
         })
     };
+    static CAST_USE_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The pixel shaders of the title's decoration bake (the title:
@@ -701,9 +702,22 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// Per-state carved slice of the current `HostList`'s scratch memory so
+    /// small table-list writes (`State::place`) bump-allocate locally without
+    /// acquiring `HostList::scratch` Mutex on every draw.
+    local_scratch: LocalScratch,
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
+}
+
+#[derive(Default)]
+struct LocalScratch {
+    list_id: u64,
+    chunk: usize,
+    offset: u64,
+    ptr: usize,
+    left: usize,
 }
 
 /// What a recording of the vertex buffers or the index buffer on a host list
@@ -1188,6 +1202,7 @@ struct Built {
     /// word was found from (none past the heap's end).
     prior: bool,
     layout: u64,
+    layout_header: u64,
     records: Vec<Option<[u64; 4]>>,
     /// The entries and the bytes' slots of the list before, while a build
     /// reads them (kept for their room).
@@ -2624,12 +2639,7 @@ fn view_bias<S: std::borrow::Borrow<std::sync::Arc<crate::shadow::Shadow>>>(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        let s = s.borrow();
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    find(address).map_or(0, |s| (s.borrow().offset(address) & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -3121,6 +3131,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            local_scratch,
             recycled_clean,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
@@ -3207,6 +3218,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *local_scratch = LocalScratch::default();
         *recycled_clean = false;
     }
 
@@ -3760,7 +3772,9 @@ impl State {
         self.viewports.clear();
         self.viewports.extend_from_slice(viewports);
         self.host_viewports_valid = true;
-        if !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Viewports(viewports.to_vec())) {
+        if !list.mesh_emu_is_holding()
+            || !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Viewports(viewports.to_vec()))
+        {
             crate::draw::viewports(list, viewports);
         }
     }
@@ -3789,7 +3803,9 @@ impl State {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         self.host_scissors_valid = true;
-        if !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Scissors(rects.to_vec())) {
+        if !list.mesh_emu_is_holding()
+            || !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Scissors(rects.to_vec()))
+        {
             crate::draw::scissors(list, rects);
         }
     }
@@ -4504,7 +4520,9 @@ impl State {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
         let l = &list.list;
-        CAST_USE.with_borrow_mut(CastUse::clear);
+        if CAST_USE_DIRTY.replace(false) {
+            CAST_USE.with_borrow_mut(CastUse::clear);
+        }
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute_title);
         // Heaps first: a root signature with directly indexed heaps must be
@@ -4867,9 +4885,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
                 if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
+                    let offset = s.offset(*a);
                     // Raw views start on 16 bytes: from the 16 bytes
                     // below, and the shader adds the rest to its offsets
                     // (`larp_shader::emit::USER_VIEW_BIAS`).
@@ -4945,9 +4961,7 @@ impl State {
                 return None;
             };
             refresh_root_srv(list, s, address, size, s.left(address));
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            (s.gpu(address), s.offset(address))
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -7667,10 +7681,12 @@ impl State {
         list: &HostList,
         p: &HostPipeline,
         stride: u32,
-        max: u32,
-        args: &std::sync::Arc<crate::shadow::Shadow>,
-        arguments: u64,
-        counter: Option<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+        args_base: u64,
+        args_off: u32,
+        safe_max: u32,
+        count_base: u64,
+        count_off: u32,
+        has_count: u32,
     ) -> bool {
         let Some(emu) = p.mesh_emu.as_ref() else {
             return false;
@@ -7678,54 +7694,16 @@ impl State {
         let Some(bufs) = crate::mesh_emu::buffers() else {
             return false;
         };
-        if max == 0 {
+        if safe_max == 0 {
             return true;
-        }
-        if stride < 4 || stride % 4 != 0 || arguments % 4 != 0
-            || args.offset_in(arguments).is_none()
-            || counter.as_ref().is_some_and(|(c, address)| {
-                address % 4 != 0 || c.offset_in(*address).is_none() || c.left(*address) < 4
-            })
-        {
-            return false;
         }
         let cap = bufs.group_cap(emu.info.group_bytes());
         if cap == 0 {
             return false;
         }
         self.sync_mesh_emu_flush(list);
-        // `LARP_MESH_PREP_GROUP=1`: the v16 grouping. Read from the Shadow buffer's base
-        // + 32-bit offset so consecutive draws from one arguments buffer share
-        // `args_base` and coalesce into one `PREP_FAST_BATCH` dispatch.
-        let (args_base, args_off) = if crate::mesh_emu::prep_group_enabled()
-            && let Some(rel) = args.offset_in(arguments)
-            && let Ok(off) = u32::try_from(rel)
-            && u64::from(off)
-                .saturating_add(u64::from(stride).saturating_mul(u64::from(max.min(4096))))
-                <= u64::from(u32::MAX) - 16
-        {
-            (args.gpu(args.span().0), off)
-        } else {
-            crate::mesh_emu::indirect_args_root(args.gpu(arguments))
-        };
-        let safe_max = crate::mesh_emu::safe_indirect_count(args.left(arguments), stride, max, args_off);
-        if safe_max == 0 {
-            return true;
-        }
-        let len = u64::from(stride) * u64::from(safe_max - 1) + 4;
-        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-        list.keep(&args.buffer);
 
-        let single_fast = safe_max == 1 && counter.is_none();
-        let (count_base, count_off, has_count) = if let Some((c, c_addr)) = &counter {
-            c.refresh(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
-            list.keep(&c.buffer);
-            let c_gpu = c.gpu(*c_addr);
-            let c_base = c_gpu & !15;
-            (c_base, (c_gpu - c_base) as u32, 1u32)
-        } else {
-            (args_base, 0u32, 0u32)
-        };
+        let single_fast = safe_max == 1 && has_count == 0;
         let multi = (!single_fast).then_some(crate::mesh_emu::MultiIndirect {
             safe_max,
             stride,
@@ -8488,7 +8466,14 @@ impl State {
                 Described::Transient(layout) => layout,
                 _ => 0,
             };
-            let from_before = std::mem::take(&mut built.prior)
+            let layout_header = if layout != 0 {
+                // SAFETY: transient layout header (+8..+16) is title data living
+                // as long as the program using it (`tablefill::entries`).
+                unsafe { ((layout + 8) as *const u64).read_unaligned() }
+            } else {
+                0
+            };
+            let from_before_meta = std::mem::take(&mut built.prior)
                 && layout != 0
                 && built.layout == layout
                 && built.part == self.part
@@ -8497,30 +8482,39 @@ impl State {
                 && built.heap == heap_key
                 && built.counts.moved == now.moved;
             built.made = false;
-            std::mem::swap(&mut built.entries, &mut built.before);
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
-            built.entries.clear();
             built.bytes.clear();
-            let count = tablefill::entries(described, &mut built.entries)?;
-            if from_before
-                && built.entries.len() == built.before.len()
-                && (built.records.len() != built.entries.len()
-                    || !sized_for(count, built.words.len(), built.at.len()))
-            {
-                // (Issue 3844: such a build wrote a record past the end.)
-                once!(
-                    entries = built.entries.len(),
-                    records = built.records.len(),
-                    words = built.words.len(),
-                    at = built.at.len(),
-                    count,
-                    "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
-                );
-            }
-            let from_before = from_before
-                && count == built.count
-                && names_the_same(&built.entries, &built.before, built.records.len())
-                && sized_for(count, built.words.len(), built.at.len());
+            let same_layout_in_place = from_before_meta
+                && layout_header == built.layout_header
+                && built.records.len() == built.entries.len()
+                && sized_for(built.count, built.words.len(), built.at.len());
+            let (count, from_before) = if same_layout_in_place {
+                (built.count, true)
+            } else {
+                std::mem::swap(&mut built.entries, &mut built.before);
+                built.entries.clear();
+                let count = tablefill::entries(described, &mut built.entries)?;
+                if from_before_meta
+                    && built.entries.len() == built.before.len()
+                    && (built.records.len() != built.entries.len()
+                        || !sized_for(count, built.words.len(), built.at.len()))
+                {
+                    // (Issue 3844: such a build wrote a record past the end.)
+                    once!(
+                        entries = built.entries.len(),
+                        records = built.records.len(),
+                        words = built.words.len(),
+                        at = built.at.len(),
+                        count,
+                        "descriptor tables: the list before is short of a record, a word or a place for some entry; built whole (said once)"
+                    );
+                }
+                let ok = from_before_meta
+                    && count == built.count
+                    && names_the_same(&built.entries, &built.before, built.records.len())
+                    && sized_for(count, built.words.len(), built.at.len());
+                (count, ok)
+            };
             if !from_before {
                 built.words.clear();
                 built.words.resize(count.max(1) as usize, host.title_null());
@@ -8544,6 +8538,7 @@ impl State {
             built.owing.clear();
             built.owing.resize(built.words.len().div_ceil(64), 0);
             built.owed = 0;
+            let is_transient = matches!(described, Described::Transient(_));
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -8557,9 +8552,10 @@ impl State {
                     Own::Place => was_bytes || built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
                     Own::View | Own::Refused => false,
                 };
-                // Fast zero-seqlock carry path when comparing against the previous table fill.
+                // Fast zero-seqlock path for thread-local transient tables (immutable
+                // once filled on this thread) and `from_before` carry comparisons.
                 let mut decoded_once: Option<Option<crate::descriptor::DecodedRecord>> = None;
-                let record = if from_before {
+                let record = if from_before || is_transient {
                     // SAFETY: an entry of the table in the view heap, 32 bytes.
                     title_slot.map(|_| unsafe { (h as *const [u64; 4]).read_unaligned() })
                 } else {
@@ -8569,7 +8565,8 @@ impl State {
                         raw
                     })
                 };
-                let before = (from_before && record.is_some() && built.records[i] == record).then(|| built.before[i]);
+                let before = (from_before && record.is_some() && built.records[i] == record)
+                    .then(|| if same_layout_in_place { e } else { built.before[i] });
                 let kept = match before {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
@@ -8603,12 +8600,15 @@ impl State {
                 }
                 let (record, decoded) = match decoded_once {
                     Some(dec) => (record, dec),
-                    None => match title_slot {
-                        Some(_) => {
-                            let (raw, dec) = crate::descriptor::read_entry_record(h);
-                            (Some(raw), dec)
-                        }
-                        None => (None, None),
+                    None => match record {
+                        Some(raw) if is_transient => (Some(raw), crate::descriptor::decode_entry_words(raw)),
+                        _ => match title_slot {
+                            Some(_) => {
+                                let (raw, dec) = crate::descriptor::read_entry_record(h);
+                                (Some(raw), dec)
+                            }
+                            None => (None, None),
+                        },
                     },
                 };
                 let entry = match decoded {
@@ -8646,7 +8646,8 @@ impl State {
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
-            (built.counts, built.count, built.layout, built.made) = (now, count, layout, true);
+            (built.counts, built.count, built.layout, built.layout_header, built.made) =
+                (now, count, layout, layout_header, true);
             tablefill::add(if matches!(described, Described::Persistent(_)) { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -8936,6 +8937,55 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
+        const LOCAL_CARVE: usize = 1024;
+        const LOCAL_MAX: usize = 256;
+        let list_id = list.id();
+        if n <= LOCAL_MAX {
+            if self.local_scratch.list_id == list_id && self.local_scratch.left >= n {
+                let chunk = self.local_scratch.chunk;
+                let offset = self.local_scratch.offset;
+                let to = self.local_scratch.ptr as *mut u32;
+                let bytes = (n as u64) * 4;
+                self.local_scratch.offset += bytes;
+                self.local_scratch.ptr += bytes as usize;
+                self.local_scratch.left -= n;
+                if !self.list_views.contains_key(&(heap_key, chunk)) {
+                    // Slow fallback when bound view heap changed on the same list.
+                    if let Some((buffer, b_off, b_to)) = list.scratch_words(n) {
+                        let b_chunk = buffer.as_raw() as usize;
+                        if !self.list_views.contains_key(&(heap_key, b_chunk)) {
+                            let view = self.single(heap_key, host)?;
+                            let width = unsafe { buffer.GetDesc() }.Width;
+                            host.raw_at(view, &buffer, 0, width);
+                            self.list_views.insert((heap_key, b_chunk), view);
+                        }
+                        return Some((b_chunk, b_off, b_to));
+                    }
+                    once!("draw: dropped, no scratch memory for a stage's table lists");
+                    return None;
+                }
+                return Some((chunk, offset, to));
+            }
+            if let Some((buffer, offset, to)) = list.scratch_words(LOCAL_CARVE) {
+                let chunk = buffer.as_raw() as usize;
+                if !self.list_views.contains_key(&(heap_key, chunk)) {
+                    let view = self.single(heap_key, host)?;
+                    // SAFETY: a live buffer.
+                    let width = unsafe { buffer.GetDesc() }.Width;
+                    host.raw_at(view, &buffer, 0, width);
+                    self.list_views.insert((heap_key, chunk), view);
+                }
+                let bytes = (n as u64) * 4;
+                self.local_scratch = LocalScratch {
+                    list_id,
+                    chunk,
+                    offset: offset + bytes,
+                    ptr: (to as usize) + bytes as usize,
+                    left: LOCAL_CARVE - n,
+                };
+                return Some((chunk, offset, to));
+            }
+        }
         // (The chunk's buffer is lent for this call, not counted: the list
         // holds the chunk until its reset, `HostList::scratch_view`.)
         let Some((buffer, offset, to)) = list.scratch_words(n) else {
@@ -10012,6 +10062,61 @@ impl State {
         } else {
             u64::from(stride) * u64::from(records)
         };
+        if kind == MESH {
+            let p = self.quad_pipeline(p);
+            if p.mesh_emu.is_some() {
+                if self.is_shadow_mesh_pass() {
+                    self.counts.shadow_skip += 1;
+                    return true;
+                }
+                let (args_base, args_off, safe_max) = {
+                    let Some(args) = self.memo.find_ref(arguments, len, Asker::Indirect) else {
+                        why("arguments outside title buffers");
+                        return false;
+                    };
+                    if args.offset_in(arguments).is_none() {
+                        return false;
+                    }
+                    let (args_base, args_off) = if crate::mesh_emu::prep_group_enabled()
+                        && let Some(rel) = args.offset_in(arguments)
+                        && let Ok(off) = u32::try_from(rel)
+                        && u64::from(off)
+                            .saturating_add(u64::from(stride).saturating_mul(u64::from(max.min(4096))))
+                            <= u64::from(u32::MAX) - 16
+                    {
+                        (args.gpu(args.span().0), off)
+                    } else {
+                        crate::mesh_emu::indirect_args_root(args.gpu(arguments))
+                    };
+                    let safe_max = crate::mesh_emu::safe_indirect_count(args.left(arguments), stride, max, args_off);
+                    if safe_max == 0 {
+                        return true;
+                    }
+                    let refresh_len = u64::from(stride) * u64::from(safe_max - 1) + 4;
+                    args.refresh(list, arguments, refresh_len, Ask::sized(Who::Indirect, refresh_len));
+                    (args_base, args_off, safe_max)
+                };
+                let (count_base, count_off, has_count) = match count {
+                    Some(at) => {
+                        let Some(c) = self.memo.find_ref(at, 4, Asker::Indirect) else {
+                            why("count outside title buffers");
+                            return false;
+                        };
+                        if c.offset_in(at).is_none() || c.left(at) < 4 {
+                            return false;
+                        }
+                        c.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
+                        let c_gpu = c.gpu(at);
+                        let c_base = c_gpu & !15;
+                        (c_base, (c_gpu - c_base) as u32, 1u32)
+                    }
+                    None => (args_base, 0u32, 0u32),
+                };
+                return self.execute_indirect_mesh_emulated(
+                    list, p, stride, args_base, args_off, safe_max, count_base, count_off, has_count,
+                );
+            }
+        }
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
@@ -10026,18 +10131,6 @@ impl State {
             },
             None => None,
         };
-        if kind == MESH {
-            let p = self.quad_pipeline(p);
-            if p.mesh_emu.is_some() {
-                if self.is_shadow_mesh_pass() {
-                    self.counts.shadow_skip += 1;
-                    return true;
-                }
-                return self.execute_indirect_mesh_emulated(
-                    list, p, stride, max, &args, arguments, counter,
-                );
-            }
-        }
         list.flush_mesh_emu();
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
@@ -10861,12 +10954,14 @@ impl CastUse {
         {
             self.read.push(texture);
             self.both |= written;
+            CAST_USE_DIRTY.set(true);
         }
         written
     }
 
     /// The command moves `texture` to unordered access.
     fn wrote(&mut self, texture: usize) {
+        CAST_USE_DIRTY.set(true);
         self.written.push(texture);
         #[cfg(feature = "diagnostics")]
         if !self.read.is_empty() && self.read.contains(&texture) {

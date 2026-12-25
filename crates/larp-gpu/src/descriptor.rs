@@ -1669,6 +1669,31 @@ pub(crate) enum DecodedRecord {
     Constant(u64, u32),
 }
 
+/// Decodes 32 already-read bytes (`[u64; 4]`) of a view-heap slot without
+/// re-touching the seqlock stripes (safe for thread-local transient tables
+/// whose entries were already read whole).
+#[inline]
+pub(crate) fn decode_entry_words(raw: [u64; 4]) -> Option<DecodedRecord> {
+    let tag = raw[0] as u32;
+    if tag != VIEW_TAG {
+        return None;
+    }
+    let i = (raw[0] >> 32) as u32;
+    let generation = raw[1] as u32;
+    if generation >> KIND_SHIFT == CONSTANT {
+        if let View::Constant(address, size) = constant_of(i, generation) {
+            return Some(DecodedRecord::Constant(address, size));
+        }
+        return None;
+    }
+    let a = (raw[1] >> 32) as u32;
+    let b = raw[2] as u32;
+    let c = (raw[2] >> 32) as u32;
+    let d = raw[3] as u32;
+    let e = (raw[3] >> 32) as u32;
+    Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] }))
+}
+
 /// Reads all 32 bytes of the view slot at `handle` in a single seqlock pass,
 /// returning both its raw `[u64; 4]` representation (for `Built::records`
 /// carry comparisons) and its decoded [`DecodedRecord`] if valid.
@@ -1681,17 +1706,7 @@ pub(crate) fn read_entry_record(handle: u64) -> ([u64; 4], Option<DecodedRecord>
         u64::from(words[4]) | (u64::from(words[5]) << 32),
         u64::from(words[6]) | (u64::from(words[7]) << 32),
     ];
-    let [tag, i, generation, a, b, c, d, e] = words;
-    if tag != VIEW_TAG {
-        return (raw, None);
-    }
-    if generation >> KIND_SHIFT == CONSTANT {
-        if let View::Constant(address, size) = constant_of(i, generation) {
-            return (raw, Some(DecodedRecord::Constant(address, size)));
-        }
-        return (raw, None);
-    }
-    (raw, Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] })))
+    (raw, decode_entry_words(raw))
 }
 
 /// Resolves a [`View`] directly from already-read `(i, generation)` words,

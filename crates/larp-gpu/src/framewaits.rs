@@ -93,8 +93,33 @@ fn now() -> u64 {
 }
 
 /// `what` happens now.
+/// For `Then::Draw` (called 10k-12k times/frame across all recording threads
+/// when `LARP_CARD_TIMES=1`), batch 32 draws per thread before sampling QPC
+/// and touching the shared `AFTER_PRESENT[0]` cache line.
 pub(crate) fn happened(what: Then) {
     if !crate::cardzones::times() {
+        return;
+    }
+    if matches!(what, Then::Draw) {
+        thread_local! {
+            static DRAW_BATCH: Cell<u32> = const { Cell::new(0) };
+        }
+        const BATCH: u32 = 32;
+        let n = DRAW_BATCH.with(|c| {
+            let v = c.get() + 1;
+            if v >= BATCH {
+                c.set(0);
+                v
+            } else {
+                c.set(v);
+                0
+            }
+        });
+        if n == 0 {
+            return;
+        }
+        let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;
+        AFTER_PRESENT[Then::Draw as usize][(ms as usize).min(SLICES - 1)].fetch_add(u64::from(n), Relaxed);
         return;
     }
     let ms = now().saturating_sub(PRESENT_AT.load(Relaxed)) / 1_000_000;

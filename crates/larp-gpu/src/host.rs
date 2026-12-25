@@ -3892,6 +3892,9 @@ pub(crate) struct HostList {
     barrier_marks: Mutex<crate::barriers::Marks>,
     /// Whether any deferred emulated mesh draws are queued on this list.
     mesh_emu_holding: std::sync::atomic::AtomicBool,
+    /// Whether title indirect args have already been ordered (`Wait::TitleArgs`)
+    /// with no intervening title compute/copy/barrier/list-reset since.
+    mesh_emu_title_args_clean: std::sync::atomic::AtomicBool,
     mesh_emu_used: std::sync::atomic::AtomicBool,
     ambient_used: std::sync::atomic::AtomicBool,
     /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
@@ -5882,7 +5885,6 @@ struct Deferred {
     mesh_emu_jumbo_count: u16,
     mesh_emu_extra_ind: u8,
     mesh_emu_jumbo_refill_blocked: bool,
-    mesh_emu_title_args_clean: bool,
     mesh_emu_map_srv: u128,
     mesh_emu_compact_read: u128,
     mesh_emu_compact_ib: u128,
@@ -5950,7 +5952,6 @@ impl Deferred {
             mesh_emu_jumbo_count,
             mesh_emu_extra_ind,
             mesh_emu_jumbo_refill_blocked,
-            mesh_emu_title_args_clean,
             mesh_emu_map_srv,
             mesh_emu_compact_read,
             mesh_emu_compact_ib,
@@ -6002,7 +6003,6 @@ impl Deferred {
         *mesh_emu_jumbo_count = 0;
         *mesh_emu_extra_ind = 0;
         *mesh_emu_jumbo_refill_blocked = false;
-        *mesh_emu_title_args_clean = false;
         *mesh_emu_map_srv = 0;
         *mesh_emu_compact_read = 0;
         *mesh_emu_compact_ib = 0;
@@ -9072,6 +9072,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
                 mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_title_args_clean: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
                 ambient_used: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
@@ -13773,6 +13774,12 @@ impl HostList {
         self.closed_side(LEASE_LIST);
     }
 
+    /// Lock-free check for whether an emulated mesh batch is currently open.
+    #[inline]
+    pub(crate) fn mesh_emu_is_holding(&self) -> bool {
+        self.mesh_emu_holding.load(Ordering::Relaxed)
+    }
+
     /// Defers a rasterizer/OM state change into the open emulated mesh batch so
     /// viewport/scissor/stencil/blend/depth-bounds changes never force a flush.
     /// Returns `false` if no mesh batch is open (caller should emit immediately).
@@ -13993,8 +14000,12 @@ impl HostList {
 
     /// Flushes any queued emulated mesh draws into `self.list` in 3 GPU phases.
     pub(crate) fn flush_mesh_emu(&self) {
+        if !self.mesh_emu_holding.load(Ordering::Relaxed) {
+            self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
+            return;
+        }
         if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
-            self.deferred().mesh_emu_title_args_clean = false;
+            self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
             return;
         }
         let (mut items, mut tail) = {
@@ -14016,8 +14027,8 @@ impl HostList {
         }
         items.clear();
         tail.clear();
+        self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
         let mut d = self.deferred();
-        d.mesh_emu_title_args_clean = false;
         if d.mesh_emu_batch.is_empty() && d.mesh_emu_batch.capacity() < items.capacity() {
             d.mesh_emu_batch = items;
         }
@@ -14027,17 +14038,14 @@ impl HostList {
     }
 
     pub(crate) fn mesh_emu_mark_title_args_dirty(&self) {
-        self.deferred().mesh_emu_title_args_clean = false;
+        self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
     }
 
     /// Returns `true` if a title compute/copy/barrier (or list open) may have
     /// written indirect args since the last `Wait::TitleArgs`, and marks them
     /// clean so consecutive ring-full mesh flushes skip the global UAV flush.
     pub(crate) fn mesh_emu_take_title_args_dirty(&self) -> bool {
-        let mut d = self.deferred();
-        let dirty = !d.mesh_emu_title_args_clean;
-        d.mesh_emu_title_args_clean = true;
-        dirty
+        !self.mesh_emu_title_args_clean.swap(true, Ordering::Relaxed)
     }
 
     pub(crate) fn mesh_emu_next_batch_ind_bank(&self) -> usize {
@@ -14233,7 +14241,7 @@ impl HostList {
             d.mesh_emu_jumbo_count = 0;
             d.mesh_emu_extra_ind = 0;
             d.mesh_emu_jumbo_refill_blocked = false;
-            d.mesh_emu_title_args_clean = false;
+            self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
             d.mesh_emu_map_srv = 0;
             d.mesh_emu_compact_read = 0;
             d.mesh_emu_compact_ib = 0;
@@ -14484,7 +14492,7 @@ impl HostList {
             deferred.mesh_emu_batch_ind = 0;
             deferred.mesh_emu_batch_ind_idx = 0;
             deferred.mesh_emu_fast_pool_state = 0;
-            deferred.mesh_emu_title_args_clean = false;
+            self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
             deferred.mesh_emu_map_srv = 0;
             deferred.mesh_emu_compact_read = 0;
             deferred.mesh_emu_compact_ib = 0;
@@ -22672,6 +22680,7 @@ pub(crate) mod pix_test_support {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+            mesh_emu_title_args_clean: std::sync::atomic::AtomicBool::new(false),
             mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
             ambient_used: std::sync::atomic::AtomicBool::new(false),
             mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
