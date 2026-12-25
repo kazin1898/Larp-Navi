@@ -7272,6 +7272,7 @@ impl Module {
                     && self.funcs[hf as usize].name == "dx.op.createHandleFromHeap"
                     && let Some(&slot_idx) = hargs.get(1)
                     && matches!(self.op_of(slot_idx), Some(Op::Select(..)))
+                    && !(super::super::lower::host_is_amd() && !super::super::on_wine())
                 {
                     continue;
                 }
@@ -8502,7 +8503,16 @@ impl Module {
         if guarded < LegacyRun::LEAST {
             return;
         }
-        let strict = self.strict_fp_insts();
+        // Skip only direct non-finite producers (`rcp`/`log`/`rsqrt`/`fdiv`),
+        // NOT `strict_fp_cone`: `SV_Position` skinning/MVP transforms use
+        // `!dx.precise FMad(a, b, +0.0)` (no contraction with `fadd`), preserving
+        // exact depth-prepass parity while unlocking the 2.2x-3.5x RDNA1 fast path.
+        let strict = self.non_finite_fp_insts();
+        let strict_cone = if self.allow_fmad_contract {
+            Some(self.strict_fp_cone())
+        } else {
+            None
+        };
         let mut uses = vec![0u32; self.insts.len()];
         for blk in &self.blocks {
             for &i in blk.phis.iter().chain(&blk.body) {
@@ -8617,6 +8627,50 @@ impl Module {
                 for m in &run.products {
                     self.insts[m.id as usize].op = Op::Call(fmad, vec![k46, m.a, m.b, zero]);
                     self.mark_precise(V::Inst(m.id));
+                }
+                // Fuse non-strict single-use `FMad(a, b, +0.0) + c` -> `FMad(a, b, c)`
+                // inside the fast block (leaving the exact guarded sum in `slow`).
+                // `FMad(0, Inf, c)` still yields `NaN` caught by `checks` below,
+                // and `drop_dead()` removes the now-unused `m.id` and its `cont` phi.
+                if let Some(cone_strict) = strict_cone.as_deref() {
+                    let check_set: HashSet<u32> = checks.iter().copied().collect();
+                    let mut prod_by_id: FxHashMap<u32, (V, V)> = FxHashMap::default();
+                    for m in &run.products {
+                        if uses.get(m.id as usize).copied().unwrap_or(0) == 1
+                            && !check_set.contains(&m.id)
+                            && !cone_strict.get(m.id as usize).copied().unwrap_or(true)
+                        {
+                            prod_by_id.insert(m.id, (m.a, m.b));
+                        }
+                    }
+                    if !prod_by_id.is_empty() {
+                        for &u in &run.cone {
+                            if cone_strict.get(u as usize).copied().unwrap_or(true)
+                                || strict.get(u as usize).copied().unwrap_or(true)
+                            {
+                                continue;
+                            }
+                            if let Op::Bin(Bin::Add, x, y) = self.insts[u as usize].op
+                                && self.types[self.insts[u as usize].ty.0 as usize] == TypeDef::Float
+                                && x != y
+                            {
+                                let fused = match (x, y) {
+                                    (V::Inst(mx), c) if prod_by_id.contains_key(&mx) => {
+                                        let (a, b) = prod_by_id.remove(&mx).unwrap();
+                                        Some((a, b, c))
+                                    }
+                                    (c, V::Inst(my)) if prod_by_id.contains_key(&my) => {
+                                        let (a, b) = prod_by_id.remove(&my).unwrap();
+                                        Some((a, b, c))
+                                    }
+                                    _ => None,
+                                };
+                                if let Some((a, b, c)) = fused {
+                                    self.insts[u as usize].op = Op::Call(fmad, vec![k46, a, b, c]);
+                                }
+                            }
+                        }
+                    }
                 }
                 let mut nan = None;
                 for pair in checks.chunks(2) {
@@ -11251,8 +11305,36 @@ impl Module {
     /// A constant table no remaining load reads leaves the module (the
     /// validator refuses an internal declaration nothing uses). Shared
     /// memory stays declared whether it is read or not.
+    /// Whether any reachable instruction references a groupshared (address space 3)
+    /// global (`lds`). Used after `optimise()` so FastMesh VS accepts mesh shaders
+    /// whose LDS use only fed primitive outputs and was eliminated by DCE.
+    pub(crate) fn uses_lds(&self) -> bool {
+        let is_lds = |g: u32| self.globals.get(g as usize).is_some_and(|gl| gl.space == 3);
+        if !self.globals.iter().any(|gl| gl.space == 3) {
+            return false;
+        }
+        let reached = self.reached();
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in blk.phis.iter().chain(&blk.body) {
+                let mut hit = false;
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Global(g) = v && is_lds(g) {
+                        hit = true;
+                    }
+                });
+                if hit {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn drop_unused_tables(&mut self) {
-        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none()).collect();
+        let mut used: Vec<bool> = self.globals.iter().map(|g| g.init.is_none() && g.space != 3).collect();
         if used.iter().all(|&u| u) {
             return;
         }

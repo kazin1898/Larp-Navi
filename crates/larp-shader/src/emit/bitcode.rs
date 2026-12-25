@@ -574,18 +574,50 @@ impl Module {
         }
     }
 
-    /// Protect both the strict dataflow cone and local operations that can
-    /// produce or consume non-finite values from `fast` and `FMad` contraction.
-    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
-        let mut strict = self.strict_fp_cone();
+    /// Whether `v` is provably a view-heap descriptor handle (`createHandleFromHeap`,
+    /// possibly through `annotateHandle` or a `Select` of heap handles — never a
+    /// root descriptor from `createHandleFromBinding`). Every view-heap SRV/UAV has
+    /// a hardware SRD (`V#`) whose unsigned 32-bit `num_records <= 0x7fff_0000`
+    /// bounds-checks raw accesses on native Windows AMD D3D12 without `UMin`.
+    pub(crate) fn is_heap_buffer_handle(&self, v: V) -> bool {
+        fn check(m: &Module, v: V, depth: u8) -> bool {
+            if depth > 4 {
+                return false;
+            }
+            let V::Inst(i) = v else {
+                return false;
+            };
+            match &m.insts[i as usize].op {
+                Op::Call(f, args) => {
+                    let name = m.funcs[*f as usize].name.as_str();
+                    if name == "dx.op.createHandleFromHeap" {
+                        true
+                    } else if name == "dx.op.annotateHandle" {
+                        args.get(1).is_some_and(|&inner| check(m, inner, depth + 1))
+                    } else {
+                        false
+                    }
+                }
+                Op::Select(_, a, b) => check(m, *a, depth + 1) && check(m, *b, depth + 1),
+                _ => false,
+            }
+        }
+        check(self, v, 0)
+    }
+
+    /// Local float operations that can produce or consume non-finite values
+    /// (`fdiv`, or `fadd`/`fsub`/`fmul` with a recent `rcp`/`log`/`rsqrt`/`exp2`
+    /// producer). Used by `split_legacy_muls_on_nan` so `0 * rsqrt(0)` keeps its
+    /// inline guard without blocking `SV_Position` transforms in `strict_fp_cone`.
+    pub(super) fn non_finite_fp_insts(&self) -> Vec<bool> {
+        let mut nf = vec![false; self.insts.len()];
         for blk in &self.blocks {
             for &i in &blk.body {
                 let inst = &self.insts[i as usize];
-                if strict[i as usize] || !matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
-                {
+                if !matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
                     continue;
                 }
-                strict[i as usize] = match &inst.op {
+                nf[i as usize] = match &inst.op {
                     Op::Bin(Bin::SDiv, _, _) => true,
                     Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) => {
                         self.may_be_non_finite(*a, 2) || self.may_be_non_finite(*b, 2)
@@ -594,10 +626,21 @@ impl Module {
                 };
             }
         }
+        nf
+    }
+
+    /// Protect both the strict dataflow cone and local operations that can
+    /// produce or consume non-finite values from `fast` and `FMad` contraction.
+    pub(super) fn strict_fp_insts(&self) -> Vec<bool> {
+        let mut strict = self.strict_fp_cone();
+        let nf = self.non_finite_fp_insts();
+        for (s, is_nf) in strict.iter_mut().zip(nf) {
+            *s |= is_nf;
+        }
         strict
     }
 
-    fn strict_fp_cone(&self) -> Vec<bool> {
+    pub(super) fn strict_fp_cone(&self) -> Vec<bool> {
         let mut strict = vec![false; self.insts.len()];
         let mut work: Vec<u32> = Vec::new();
         let mark = |v: V, strict: &mut [bool], work: &mut Vec<u32>| {

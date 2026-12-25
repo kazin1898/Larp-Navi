@@ -1071,8 +1071,15 @@ mod tests {
     fn fast_mesh_refuses_shared_memory_and_restores_translation_scope() {
         use super::super::{emit, lower};
         let cs = lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)).unwrap();
-        let plan = vertex_plan(cs.mesh_emu.as_ref().unwrap(), None).unwrap();
-        let rejected = lower::with_mesh_vertex(plan, || fixture_fast_mesh(256, &[], emit));
+        let plan_unused = vertex_plan(cs.mesh_emu.as_ref().unwrap(), None).unwrap();
+        // Declaring `lds_bytes > 0` without any live LDS access feeding vertex
+        // outputs is rescued post-DCE (stripping unused `lds`).
+        let rescued = lower::with_mesh_vertex(plan_unused, || fixture_fast_mesh(256, &[], emit));
+        assert!(rescued.is_ok(), "unused lds_bytes should be rescued post-DCE: {:?}", rescued.err());
+        assert!(!lower::mesh_fast_translation());
+        // Live `ds_read_b32 v0, v0` feeding `SV_Position` must still be refused.
+        let plan_live = vertex_plan(cs.mesh_emu.as_ref().unwrap(), None).unwrap();
+        let rejected = lower::with_mesh_vertex(plan_live, || fixture_fast_mesh(256, &[0xd8d8_0000, 0x0000_0000], emit));
         assert!(rejected.is_err());
         assert!(!lower::mesh_fast_translation());
         let unwound = std::panic::catch_unwind(|| lower::with_mesh_index_only(|| panic!("scope test")));

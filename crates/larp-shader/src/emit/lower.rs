@@ -7687,9 +7687,9 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         if let Some(vs) = &self.vs {
-            if self.s.lds_dwords != 0 {
-                return Err(unsupported(0, "mesh vertex mode: thread-group shared memory"));
-            }
+            // Do not refuse `lds_dwords != 0` before `optimise()`: mesh shaders
+            // that only use LDS for primitive culling/packing have their LDS
+            // stripped by DCE and are accepted post-DCE in `Shader::finish()`.
             self.s.threads = None;
             self.s.wave_size = None;
             self.s.lds_dwords = 0;
@@ -16165,6 +16165,7 @@ impl<'a> Lower<'a> {
                 let one = self.s.m.f32(1.0f32.to_bits());
                 let r = self.s.m.bin(c, Bin::SDiv, one, a);
                 let r = if inst.name() == "v_rcp_f32"
+                    && !host_is_amd()
                     && self.rcp_quantized(inst)
                 {
                     self.rcp_rounded(a, r)
@@ -16413,6 +16414,12 @@ impl<'a> Lower<'a> {
                         let sign = self.s.m.i32(0x8000);
                         x = self.s.m.bin(c, Bin::Xor, x, sign);
                     }
+                    if native_f16_enabled() {
+                        let i16t = self.s.m.int(16);
+                        let i32t = self.s.t.i32;
+                        let h16 = self.s.m.cast(c, Cast::Trunc, x, i16t);
+                        x = self.s.m.cast(c, Cast::ZExt, h16, i32t);
+                    }
                     halves.push(x);
                 }
                 let k16 = self.s.m.i32(16);
@@ -16658,7 +16665,11 @@ impl<'a> Lower<'a> {
                         let c = self.s.m.i32(count);
                         return int(self, c);
                     }
-                    return Err("mesh vertex mode: a first-lane read of a value that differs between lanes");
+                    // Defer refusal to post-DCE (`first_vertex_refusal` catches any
+                    // surviving `waveReadLaneFirst`): primitive-only first-lane reads
+                    // are stripped by DCE, rescuing FastMesh VS for those shaders.
+                    let r = self.s.op(self.cur, "waveReadLaneFirst.i32", Attr::NoUnwind, self.s.t.i32, 118, &[a]);
+                    return int(self, r);
                 }
                 if alike && self.alike.is_some() {
                     // Every lane of the console wave holds the same there (`alike`), inside
@@ -17903,8 +17914,8 @@ impl<'a> Lower<'a> {
             }
             "v_bfe_u32" | "v_bfe_i32" => {
                 let (a, off, w) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let w = m31(self, w);
-                self.bfe(a, off, w, name == "v_bfe_i32")
+                let opcode = if name == "v_bfe_i32" { 51 } else { 52 };
+                self.s.op(c, "tertiary.i32", Attr::ReadNone, self.s.t.i32, opcode, &[w, off, a])
             }
             "v_bfi_b32" => {
                 let (m, a, b) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);

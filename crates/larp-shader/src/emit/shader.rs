@@ -523,8 +523,6 @@ impl Shader {
     }
 
     /// Calls `dx.op.<name>` (class and overload) with `opcode` and `args`.
-    pub fn uses_lds(&self) -> bool { self.lds.is_some() }
-
     pub fn op(
         &mut self,
         block: usize,
@@ -589,11 +587,17 @@ impl Shader {
         // 5090). Clamped, the access is still past every host buffer, which
         // is bounded as before.
         // Only raw buffer opcodes (139/140, cap 0x7fff_ffc0) may omit the
-        // clamp when statically proven in bounds; typed ops (68/69, cap
-        // 0x07ff_ffff) are hardware element-bounded on native Windows AMD D3D12
-        // (<= 2^27 elements), while NVIDIA/Wine/vkd3d and atomics (78/79) stay clamped.
-        let typed_bounded = matches!(opcode, 68 | 69) && super::lower::host_is_amd() && !super::on_wine();
-        let clamp = !typed_bounded && (clamp || !matches!(opcode, 139 | 140));
+        // clamp when statically proven in bounds; on native Windows AMD D3D12,
+        // typed ops (68/69) and view-heap raw buffer ops (139/140/78/79) are
+        // hardware SRD-bounded (`V#` `num_records <= 0x7fff_0000`), unlocking
+        // RDNA's free 12-bit `inst_offset` folding while root descriptors,
+        // NVIDIA, and Wine/vkd3d stay clamped.
+        let amd_native = super::lower::host_is_amd() && !super::on_wine();
+        let typed_bounded = matches!(opcode, 68 | 69) && amd_native;
+        let raw_heap_bounded = matches!(opcode, 139 | 140 | 78 | 79)
+            && amd_native
+            && args.first().is_some_and(|&h| self.m.is_heap_buffer_handle(h));
+        let clamp = !typed_bounded && !raw_heap_bounded && (clamp || !matches!(opcode, 139 | 140));
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;
         let args = match opcode {
@@ -1120,9 +1124,11 @@ impl Shader {
             if let Some(why) = self.m.first_vertex_refusal(vertex_refusal) {
                 return Err(why);
             }
-            if self.uses_lds() {
+            if self.m.uses_lds() {
                 return Err("mesh vertex mode: thread-group shared memory");
             }
+            self.lds = None;
+            self.lds_dwords = 0;
         }
         let mut resources = None;
         let mut bindings = Vec::new();
