@@ -684,6 +684,52 @@ fn twin_texture(
     }))
 }
 
+/// A depth texture of the console's format `format` on the host, in the
+/// common layout, and its twins.
+#[cfg(test)]
+pub(crate) fn test_depth_with_twins(
+    format: u32,
+    [width, height]: [u32; 2],
+    [slices, mips]: [u16; 2],
+) -> (std::sync::Arc<HostTexture>, std::sync::Arc<Twin>) {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: u64::from(width),
+        height,
+        depth_or_array_size: slices,
+        mip_levels: mips,
+        format,
+        sample_count: 1,
+        sample_quality: 0,
+        layout: 0,
+        flags: 6,
+    };
+    let mut host_desc = desc;
+    host_desc.format = family(pc_format(format));
+    host_desc.flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32;
+    let mut depth: Option<ID3D12Resource> = None;
+    // SAFETY: as in `twin_texture`.
+    unsafe {
+        crate::host::host()
+            .expect("a D3D12 device")
+            .device
+            .CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                (&raw const host_desc).cast(),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut depth,
+            )
+            .expect("a depth texture");
+    }
+    let depth = depth.expect("a depth texture");
+    let twin = twin_texture(&desc, &depth).expect("its twins");
+    (std::sync::Arc::new(HostTexture::new(depth, crate::barriers::LAYOUT_COMMON)), twin)
+}
+
 /// The typeless format of a format's family (itself if it has none).
 pub(crate) fn family(format: u32) -> u32 {
     const FAMILIES: [(u32, u32); 22] = [
