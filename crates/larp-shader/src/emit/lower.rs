@@ -772,6 +772,11 @@ struct Lower<'a> {
     /// The lane booleans as they are lowered ([`Self::boolean`]).
     reordered: Reordered,
     lane_bits: HashMap<Value, V>,
+    /// Tracks canonical RDNA2 IEEE-754 f32 division chains (`v_div_scale_f32` ->
+    /// `v_div_fmas_f32` -> `v_div_fixup_f32`) so `v_div_fixup_f32` collapses
+    /// ~123 DXIL ops into a single `!dx.precise fdiv float num, den`.
+    vcc_div_pair: HashMap<Value, (V, V)>,
+    fmas_div_pair: HashMap<Value, (V, V)>,
     /// IR phi location by value.
     phi_at: &'a HashMap<Value, (usize, usize)>,
     /// Who reads each value, for [`Self::read_as_numbers`].
@@ -6696,6 +6701,8 @@ impl<'a> Lower<'a> {
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
+            vcc_div_pair: HashMap::new(),
+            fmas_div_pair: HashMap::new(),
             phi_at: &fixed.phi_at,
             readers: &fixed.readers,
             mask_phis: HashMap::new(),
@@ -16023,6 +16030,7 @@ impl<'a> Lower<'a> {
                     && let Some(w) = inst.write(Reg::S(code))
                 {
                     self.lane_bits.insert(w, flag);
+                    self.vcc_div_pair.insert(w, (den, num));
                 }
                 for &(_, w) in &inst.writes {
                     self.vals
@@ -16033,8 +16041,9 @@ impl<'a> Lower<'a> {
             }
             "v_div_fmas_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = inst
-                    .read(Reg::S(crate::ir::VCC))
+                let vcc_val = inst.read(Reg::S(crate::ir::VCC));
+                let div_pair = vcc_val.and_then(|val| self.vcc_div_pair.get(&val).copied());
+                let m = vcc_val
                     .and_then(|v| self.x.st.masks.get(&v).copied())
                     .ok_or("v_div_fmas_f32 without VCC")?;
                 let vcc = self.boolean(m, c)?;
@@ -16048,10 +16057,30 @@ impl<'a> Lower<'a> {
                 let scale = self.s.m.select(c, exp_ge, k_up, k_dn);
                 let scaled = self.s.m.bin(c, Bin::Mul, tmp, scale);
                 let r = self.s.m.select(c, vcc, scaled, tmp);
+                if let Some(pair) = div_pair
+                    && let Some(Operand::Vector { reg, .. }) = v.dst
+                    && let Some(w) = inst.write(Reg::V(reg))
+                {
+                    self.fmas_div_pair.insert(w, pair);
+                }
                 float(self, r)
             }
             "v_div_fixup_f32" => {
                 let (q, den, num) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
+                // Canonical RDNA2 IEEE-754 single-precision division idiom:
+                // `v_div_scale_f32` -> `v_div_fmas_f32` -> `v_div_fixup_f32`
+                // collapses ~123 DXIL ops into 1 exact `!dx.precise fdiv` (re-lowered
+                // to native RDNA 1 hardware `v_div_scale/fmas/fixup` by `amdxc64`).
+                if v.abs & 1 == 0
+                    && v.neg & 1 == 0
+                    && let Some(&Operand::Vector { reg, .. }) = v.src.first()
+                    && let Some(qv) = inst.read(Reg::V(reg))
+                    && self.fmas_div_pair.get(&qv) == Some(&(den, num))
+                {
+                    let rf = self.s.m.bin(c, Bin::SDiv, num, den);
+                    self.s.m.mark_precise(rf);
+                    return float(self, rf);
+                }
                 let (qi, di, ni) = (self.as_int(q), self.as_int(den), self.as_int(num));
                 let (ksign, kabs, kinf) = (
                     self.s.m.i32(0x8000_0000),
@@ -17927,14 +17956,13 @@ impl<'a> Lower<'a> {
             }
             "v_max_i32" | "v_min_i32" | "v_max_u32" | "v_min_u32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
-                let p = match name {
-                    "v_max_i32" => pred::SGT,
-                    "v_min_i32" => pred::SLT,
-                    "v_max_u32" => pred::IUGT,
-                    _ => pred::IULT,
+                let opcode = match name {
+                    "v_max_i32" => 37,
+                    "v_min_i32" => 38,
+                    "v_max_u32" => 39,
+                    _ => 40,
                 };
-                let t = self.s.m.cmp(c, p, a, b);
-                self.s.m.select(c, t, a, b)
+                self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, opcode, &[a, b])
             }
             "v_mul_hi_u32" | "v_mul_hi_i32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -17993,30 +18021,28 @@ impl<'a> Lower<'a> {
             "v_min3_i32" | "v_max3_i32" | "v_min3_u32" | "v_max3_u32" | "v_med3_i32"
             | "v_med3_u32" => {
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
-                let signed = name.ends_with("i32");
-                let (lt, gt) = if signed {
-                    (pred::SLT, pred::SGT)
+                let (min_op, max_op) = if name.ends_with("i32") {
+                    (38u32, 37u32)
                 } else {
-                    (pred::IULT, pred::IUGT)
+                    (40u32, 39u32)
                 };
-                let pick = |l: &mut Self, p, x, y| {
-                    let t = l.s.m.cmp(c, p, x, y);
-                    l.s.m.select(c, t, x, y)
+                let bin = |l: &mut Self, op, x, y| {
+                    l.s.op(c, "binary.i32", Attr::ReadNone, l.s.t.i32, op, &[x, y])
                 };
                 match &name[2..6] {
                     "min3" => {
-                        let t = pick(self, lt, a, b);
-                        pick(self, lt, t, d)
+                        let t = bin(self, min_op, a, b);
+                        bin(self, min_op, t, d)
                     }
                     "max3" => {
-                        let t = pick(self, gt, a, b);
-                        pick(self, gt, t, d)
+                        let t = bin(self, max_op, a, b);
+                        bin(self, max_op, t, d)
                     }
                     _ => {
-                        let lo = pick(self, lt, a, b);
-                        let hi = pick(self, gt, a, b);
-                        let t = pick(self, lt, hi, d);
-                        pick(self, gt, lo, t)
+                        let lo = bin(self, min_op, a, b);
+                        let hi = bin(self, max_op, a, b);
+                        let t = bin(self, min_op, hi, d);
+                        bin(self, max_op, lo, t)
                     }
                 }
             }

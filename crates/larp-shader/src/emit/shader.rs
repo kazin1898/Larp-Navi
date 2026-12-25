@@ -594,9 +594,17 @@ impl Shader {
         // NVIDIA, and Wine/vkd3d stay clamped.
         let amd_native = super::lower::host_is_amd() && !super::on_wine();
         let typed_bounded = matches!(opcode, 68 | 69) && amd_native;
+        let is_emu_handle = |h: V| {
+            self.emu_srv == Some(h)
+                || self.emu_srv1 == Some(h)
+                || self.emu_uav == Some(h)
+                || self.emu_uav1 == Some(h)
+        };
         let raw_heap_bounded = matches!(opcode, 139 | 140 | 78 | 79)
             && amd_native
-            && args.first().is_some_and(|&h| self.m.is_heap_buffer_handle(h));
+            && args
+                .first()
+                .is_some_and(|&h| self.m.is_heap_buffer_handle(h) || is_emu_handle(h));
         let clamp = !typed_bounded && !raw_heap_bounded && (clamp || !matches!(opcode, 139 | 140));
         let mut bounded_stack = [V::Const(0); 16];
         let bounded_heap: Vec<V>;

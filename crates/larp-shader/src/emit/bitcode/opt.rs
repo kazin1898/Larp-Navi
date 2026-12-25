@@ -6059,7 +6059,11 @@ impl Module {
                     continue;
                 }
                 let c0 = seg[i];
-                if m.known_u32_max(c0.off, 12) > 0x7fff_ffc0 {
+                let amd_heap_granule = super::super::lower::host_is_amd()
+                    && !super::super::on_wine()
+                    && c0.kind == CoalesceHandle::AlignedGranule16
+                    && m.is_heap_buffer_handle(c0.handle);
+                if !amd_heap_granule && m.known_u32_max(c0.off, 12) > 0x7fff_ffc0 {
                     continue;
                 }
                 if c0.kind == CoalesceHandle::AlignedGranule16

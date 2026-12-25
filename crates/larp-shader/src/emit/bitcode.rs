@@ -2077,7 +2077,7 @@ impl Module {
         Md(self.mds.len() as u32 - 1)
     }
     /// Keeps the driver from simplifying the call `v` algebraically.
-    fn mark_precise(&mut self, v: V) {
+    pub(crate) fn mark_precise(&mut self, v: V) {
         let V::Inst(i) = v else { return };
         if self.precise.is_none() {
             let one = self.i32(1);
@@ -2843,8 +2843,10 @@ impl Module {
                 match &inst.op {
                     Op::Bin(op, a, b) => {
                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
+                        let is_precise = self.precise.as_ref().is_some_and(|(_, on)| on.contains(&i));
                         if self.fast_fp
                             && !strict_fp[i as usize]
+                            && !is_precise
                             && !is_fneg
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
