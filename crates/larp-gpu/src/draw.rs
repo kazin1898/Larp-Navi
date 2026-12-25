@@ -2341,6 +2341,11 @@ struct WatchIndex {
 }
 
 impl WatchIndex {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.levels.iter().all(|m| m.is_empty()) && self.overflow.is_empty()
+    }
+
     fn level_and_bucket(watch: (u64, u64)) -> Option<(usize, u64)> {
         let len = watch.1.checked_sub(watch.0).filter(|&l| l > 0)?;
         for (level, &shift) in WATCH_SHIFTS.iter().enumerate() {
@@ -6652,24 +6657,20 @@ impl State {
     /// queuing a batched emulated mesh draw. Flushes any open batch first if
     /// the title switched descriptor heaps.
     fn ensure_mesh_emu_heaps(&mut self, list: &HostList) {
-        if list.pass_state_left() {
-            list.flush_mesh_emu();
-            self.set_again(list, true);
+        match list.pass_state_left() {
+            crate::host::PassState::None => {}
+            crate::host::PassState::Graphics => {
+                list.flush_mesh_emu();
+                self.after_plane_pass_same_heap(list);
+            }
+            crate::host::PassState::All => {
+                list.flush_mesh_emu();
+                self.set_again(list, true);
+            }
         }
         if self.host_heaps != self.heaps {
             list.flush_mesh_emu();
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
-            heaps.iter().flatten().for_each(|h| list.keep(h));
-            // SAFETY: an open list and shader-visible heaps.
-            unsafe { list.list.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = self.heaps;
-            self.host_roots = [0; 2];
+            self.ensure_title_heaps(list);
         }
     }
 

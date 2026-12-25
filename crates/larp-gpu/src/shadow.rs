@@ -4474,7 +4474,7 @@ pub(crate) fn has_registered(address: u64, len: u64) -> bool {
         return true;
     }
     let map = buffers();
-    holding_span(&map, address, end).is_some()
+    holding_entry(&map, address, end).is_some()
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an

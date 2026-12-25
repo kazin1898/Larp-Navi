@@ -1282,7 +1282,7 @@ impl HostHeap {
             {
                 self.unmake(index);
                 self.set_shift(index, 0);
-                self.note_buffer(index, None);
+                self.note_buffer(index, None, true);
                 cleared += 1;
             }
         }
