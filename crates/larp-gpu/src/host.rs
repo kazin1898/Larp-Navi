@@ -12330,7 +12330,7 @@ impl Host {
                     continue;
                 }
                 crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                if matches!(crate::shadow::object_written_open(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
                 }
             }
@@ -17300,6 +17300,7 @@ impl Meter {
             crate::mesh_emu::report(line_frames);
             crate::list::report_merge(line_frames);
             crate::queues::report(line_frames);
+            crate::shadow::report_direct_mapped(line_frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -20612,6 +20613,30 @@ impl Host {
         };
         note_buffer("unordered access, over a CPU-mapped heap of its own", &buffer, size);
         Some((buffer, heap, data))
+    }
+
+    /// A heap of `bytes` in `D3D12_HEAP_TYPE_GPU_UPLOAD` for buffers only,
+    /// counted in `pool` (`crate::hostmem`) until destroyed, for packing small
+    /// CPU-mapped `bufobj`/`taken` copies without AMD 256 KiB committed waste.
+    #[track_caller]
+    pub(crate) fn mapped_buffer_heap(&self, pool: Pool, bytes: u64) -> Option<ID3D12Heap> {
+        if self.card_mapped_kind() != Some(CardMapped::GpuUpload) {
+            return None;
+        }
+        crate::made::at("card heap", bytes);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(bytes, Ordering::Relaxed);
+        match crate::uploadheaps::buffer_heap(&self.device, bytes) {
+            Ok(heap) => {
+                crate::hostmem::heap(pool, &heap);
+                crate::residency::set_heap(&self.device, &heap, crate::residency::Priority::Elevated);
+                Some(heap)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, bytes, "host buffers: no GPU_UPLOAD heap for small mapped copies");
+                None
+            }
+        }
     }
 
     /// A heap of `bytes` in the card's memory for buffers only, made zeroed,

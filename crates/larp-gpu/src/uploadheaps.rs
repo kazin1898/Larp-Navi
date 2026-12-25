@@ -170,6 +170,27 @@ pub(crate) fn paths_on_now() -> bool {
     paths_on(switch)
 }
 
+/// `LARP_OWNED_MAPPED` as read: on unless `0` / `off`.
+pub(crate) fn owned_mapped_of(value: Option<&str>) -> bool {
+    switch_of(value) != Some(false)
+}
+
+/// Buffer objects (`crate::bufobj`) and non-readback taken buffers
+/// (`crate::wcheap`) placed directly in `D3D12_HEAP_TYPE_GPU_UPLOAD`
+/// (`LARP_OWNED_MAPPED`, default on where the host offers `GPU_UPLOAD`;
+/// `0` / `off` reverts to `DEFAULT` + copy queue staging).
+pub(crate) fn owned_mapped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = owned_mapped_of(std::env::var("LARP_OWNED_MAPPED").ok().as_deref());
+        tracing::info!(
+            on,
+            "perf: buffer objects and non-readback taken buffers in card memory the CPU maps (LARP_OWNED_MAPPED)"
+        );
+        on
+    })
+}
+
 /// `LARP_FED_MAPPED` as read: on unless `0` / `off` (since v16.7).
 pub(crate) fn fed_mapped_of(value: Option<&str>) -> bool {
     switch_of(value) != Some(false)
@@ -379,6 +400,16 @@ mod tests {
         // available.
         assert!(paths_on(switch_of(None)));
         assert!(paths_on(switch_of(Some("auto"))));
+    }
+
+    #[test]
+    fn owned_mapped_is_on_unless_turned_off() {
+        assert!(owned_mapped_of(None));
+        assert!(!owned_mapped_of(Some("0")));
+        assert!(!owned_mapped_of(Some(" off ")));
+        assert!(owned_mapped_of(Some("auto")));
+        assert!(owned_mapped_of(Some("1")));
+        assert!(owned_mapped_of(Some(" on ")));
     }
 
     #[test]

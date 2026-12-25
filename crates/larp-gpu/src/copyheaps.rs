@@ -82,12 +82,16 @@ struct Filling {
 }
 
 static FILLING: Mutex<Option<Filling>> = Mutex::new(None);
+static FILLING_MAPPED: Mutex<Option<Filling>> = Mutex::new(None);
 
 /// Copies placed in heaps here, heaps made, and copies made committed for a
 /// place refused.
 static PLACED: AtomicU64 = AtomicU64::new(0);
 static HEAPS: AtomicU64 = AtomicU64::new(0);
 static REFUSED: AtomicU64 = AtomicU64::new(0);
+static MAPPED_PLACED: AtomicU64 = AtomicU64::new(0);
+static MAPPED_HEAPS: AtomicU64 = AtomicU64::new(0);
+static MAPPED_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// A place for a copy of `size` bytes: a heap and the offset in it. A new
 /// heap where the one being filled has no room.
@@ -128,6 +132,51 @@ pub(crate) fn buffer(size: u64, make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID
     match placed {
         Some(_) => PLACED.fetch_add(1, Relaxed),
         None => REFUSED.fetch_add(1, Relaxed),
+    };
+    placed
+}
+
+/// A place for a CPU-mapped (`GPU_UPLOAD`) copy of `size` bytes: a 256 KiB
+/// `GPU_UPLOAD` heap and the offset in it. Avoids AMD's 256 KiB committed
+/// allocation granularity for small dynamic `bufobj`/`taken` buffers.
+fn place_mapped(size: u64) -> Option<(ID3D12Heap, u64)> {
+    let mut filling = FILLING_MAPPED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = filling.as_mut()
+        && let Some(offset) = f.cutter.cut(size)
+    {
+        return Some((f.heap.clone(), offset));
+    }
+    let heap = crate::host::host()?.mapped_buffer_heap(Pool::Copies, SLAB)?;
+    crate::host::name(&heap, || "small GPU_UPLOAD host copies, a heap of them".to_owned());
+    if MAPPED_HEAPS.fetch_add(1, Relaxed) == 0 {
+        tracing::info!(
+            slab = SLAB,
+            most = MOST,
+            "host copies: small GPU_UPLOAD copies of up to {} KiB packed into {} KiB GPU_UPLOAD heaps",
+            MOST >> 10,
+            SLAB >> 10
+        );
+    }
+    let mut cutter = Cutter::default();
+    let offset = cutter.cut(size)?;
+    *filling = Some(Filling { heap: heap.clone(), cutter });
+    Some((heap, offset))
+}
+
+/// The buffer of a CPU-mapped (`GPU_UPLOAD`) copy of `size` bytes, placed by
+/// `make` in a 256 KiB `GPU_UPLOAD` heap shared with other small mapped copies.
+/// `None` if `size > MOST` or `GPU_UPLOAD` heaps are unavailable.
+pub(crate) fn mapped_buffer(
+    size: u64,
+    make: impl FnOnce(&ID3D12Heap, u64) -> Option<ID3D12Resource>,
+) -> Option<ID3D12Resource> {
+    if !packed(size) {
+        return None;
+    }
+    let placed = place_mapped(size).and_then(|(heap, offset)| make(&heap, offset).filter(|buffer| hold(buffer, &heap)));
+    match placed {
+        Some(_) => MAPPED_PLACED.fetch_add(1, Relaxed),
+        None => MAPPED_REFUSED.fetch_add(1, Relaxed),
     };
     placed
 }
