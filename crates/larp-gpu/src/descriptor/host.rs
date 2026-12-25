@@ -314,14 +314,17 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
-        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
-        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
-        // those slots so lighting & RT shadows read garbage and rendered pitch black!
-        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
-        let uncapped = std::env::var("LARP_VIEW_HEAP")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
-        let views = if uncapped && fits(UNCAPPED_VIEWS) {
+        // Every replacement shader (`shaders/replace`, including the LumeGX shadow masks)
+        // now uses `view_heap_layout.hlsli` and builds `heap-2097152/` variants alongside
+        // the portable 1M variants. On D3D12 Tier 3 GPUs (AMD RDNA 1+), defaulting to
+        // `UNCAPPED_VIEWS` (2,097,152) raises `title_end` from 606,782 to 1,703,934,
+        // fitting all 1,245,184 title view slots without clamping textures to null (Issue #5).
+        // `LARP_VIEW_HEAP=portable` (or `0` / `1000000`) forces the legacy 1,000,000 cap.
+        let portable = std::env::var("LARP_VIEW_HEAP").is_ok_and(|v| {
+            let v = v.trim();
+            v.eq_ignore_ascii_case("portable") || v == "0" || v == "1000000"
+        });
+        let views = if !portable && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS

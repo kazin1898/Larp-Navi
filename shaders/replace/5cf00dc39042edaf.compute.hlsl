@@ -18,6 +18,8 @@
 // gfx1010: 128 VGPRs, 94 SGPRs, no spills (translation 256 / 103). Replayed recorded dispatches: the outputs equal the
 // translation's up to the order of the atomics (tools/masks/compare.py); 1.009 ms against 1.784 ms.
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 ByteAddressBuffer bt252_1 : register(t252, space1);
 ByteAddressBuffer bt253_1 : register(t253, space1);
@@ -9415,7 +9417,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
         v27 = asfloat(uint4(bt252_1.Load(v24), 0u, 0u, 0u)); }
     v28 = v27.x;
     v29 = asuint(v28);
-    v30 = min(v29, 0xF423Fu);
+    v30 = min(v29, NULL_SLOT);
     { Texture2D<uint4> _h = ResourceDescriptorHeap[v30];
         v33 = _h.Load(int3(v20, v21, 0x0u)); }
     v34 = v33.x;
@@ -9429,9 +9431,9 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
     v41 = asuint(v40);
     v42 = v41 >> 0x1Fu;
     v43 = (v42 != 0x0u);
-    v44 = v43 ? 0x9423Fu : v41;
+    v44 = v43 ? HEAP_VIEW_SLOT : v41;
     v45 = v41 << 0x4u;
-    v46 = min(v44, 0xF423Fu);
+    v46 = min(v44, NULL_SLOT);
     v49 = min(v41, 0x1FFFFFu);
     v50 = v49 << 0x2u;
     {
@@ -9466,7 +9468,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
             v80 = asfloat(uint4(bt252_1.Load(v79), 0u, 0u, 0u)); }
         v81 = v80.x;
         v82 = asuint(v81);
-        v83 = min(v82, 0xF423Fu);
+        v83 = min(v82, NULL_SLOT);
         { Texture3D<uint4> _h = ResourceDescriptorHeap[v83];
             v86 = _h.Load(int4(v76, v75, 0x0u, 0x0u)); }
         v87 = v86.x;
@@ -9486,9 +9488,9 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
             v98 = asuint(v97);
             v99 = v98 >> 0x1Fu;
             v100 = (v99 != 0x0u);
-            v101 = v100 ? 0x9423Fu : v98;
+            v101 = v100 ? HEAP_VIEW_SLOT : v98;
             v102 = v98 << 0x4u;
-            v103 = min(v101, 0xF423Fu);
+            v103 = min(v101, NULL_SLOT);
             v106 = min(v98, 0x1FFFFFu);
             v107 = v106 << 0x2u;
             {
@@ -9529,10 +9531,10 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                 v137 = asuint(v136);
                 v138 = v137 >> 0x1Fu;
                 v139 = (v138 != 0x0u);
-                v140 = v139 ? 0x9423Fu : v137;
+                v140 = v139 ? HEAP_VIEW_SLOT : v137;
                 v141 = v137 << 0x4u;
                 v142 = v139 ? v141 : 0x0u;
-                v143 = min(v140, 0xF423Fu);
+                v143 = min(v140, NULL_SLOT);
                 v146 = v142 + 0x80u;
                 { ByteAddressBuffer _h = ResourceDescriptorHeap[v143];
                     v147 = asfloat(_h.Load4(v146)); }
@@ -9577,7 +9579,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                     v182 = asfloat(uint4(bt252_1.Load(v181), 0u, 0u, 0u)); }
                 v183 = v182.x;
                 v184 = asuint(v183);
-                v185 = min(v184, 0xF423Fu);
+                v185 = min(v184, NULL_SLOT);
                 { Texture2D<float4> _h = ResourceDescriptorHeap[v185];
                     v188 = _h.Load(int3(v64, v18, 0x0u)); }
                 v189 = v188.x;
@@ -9590,7 +9592,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                     v195 = asfloat(uint4(bt252_1.Load(v194), 0u, 0u, 0u)); }
                 v196 = v195.x;
                 v197 = asuint(v196);
-                v198 = min(v197, 0xF423Fu);
+                v198 = min(v197, NULL_SLOT);
                 { Texture2D<uint4> _h = ResourceDescriptorHeap[v198];
                     v201 = _h.Load(int3(v64, v18, 0x0u)); }
                 v202 = v201.y;
@@ -9601,7 +9603,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                     v206 = asfloat(uint4(bt252_1.Load(v205), 0u, 0u, 0u)); }
                 v207 = v206.x;
                 v208 = asuint(v207);
-                v209 = min(v208, 0xF423Fu);
+                v209 = min(v208, NULL_SLOT);
                 { Texture2D<float4> _h = ResourceDescriptorHeap[v209];
                     v212 = _h.Load(int3(v64, v18, 0x0u)); }
                 v213 = v212.w;
@@ -9612,7 +9614,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                     v217 = asfloat(uint4(bt252_1.Load(v216), 0u, 0u, 0u)); }
                 v218 = v217.x;
                 v219 = asuint(v218);
-                v220 = min(v219, 0xF423Fu);
+                v220 = min(v219, NULL_SLOT);
                 { Texture2D<float4> _h = ResourceDescriptorHeap[v220];
                     v223 = _h.Load(int3(v64, v18, 0x0u)); }
                 v224 = v223.y;
@@ -9625,7 +9627,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                     v230 = asfloat(uint4(bt252_1.Load(v229), 0u, 0u, 0u)); }
                 v231 = v230.x;
                 v232 = asuint(v231);
-                v233 = min(v232, 0xF423Fu);
+                v233 = min(v232, NULL_SLOT);
                 { Texture2D<float4> _h = ResourceDescriptorHeap[v233];
                     v236 = _h.Load(int3(v64, v18, 0x0u)); }
                 v237 = v236.y;
@@ -9641,7 +9643,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                     v246 = asfloat(uint4(bt252_1.Load(v245), 0u, 0u, 0u)); }
                 v247 = v246.x;
                 v248 = asuint(v247);
-                v249 = min(v248, 0xF423Fu);
+                v249 = min(v248, NULL_SLOT);
                 { Texture2D<float4> _h = ResourceDescriptorHeap[v249];
                     v252 = _h.Load(int3(v64, v18, 0x0u)); }
                 v253 = v252.x;
@@ -9656,7 +9658,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                     v261 = asfloat(uint4(bt252_1.Load(v260), 0u, 0u, 0u)); }
                 v262 = v261.x;
                 v263 = asuint(v262);
-                v264 = min(v263, 0xF423Fu);
+                v264 = min(v263, NULL_SLOT);
                 { Texture2D<float4> _h = ResourceDescriptorHeap[v264];
                     v267 = _h.Load(int3(v64, v18, 0x0u)); }
                 v268 = v267.x;
@@ -10220,7 +10222,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                             v717 = asfloat(uint4(bt252_1.Load(v716), 0u, 0u, 0u)); }
                         v718 = v717.x;
                         v719 = asuint(v718);
-                        v720 = min(v719, 0xF423Fu);
+                        v720 = min(v719, NULL_SLOT);
                         { Buffer<float4> _h = ResourceDescriptorHeap[v720];
                             v723 = (_h.Load(v711)); }
                         v724 = v723.x;
@@ -10232,7 +10234,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                             v729 = asfloat(uint4(bt252_1.Load(v728), 0u, 0u, 0u)); }
                         v730 = v729.x;
                         v731 = asuint(v730);
-                        v732 = min(v731, 0xF423Fu);
+                        v732 = min(v731, NULL_SLOT);
                         { Texture2D<float4> _h = ResourceDescriptorHeap[v732];
                             v735 = _h.Load(int3(v64, v18, 0x0u)); }
                         v736 = v735.x;
@@ -10324,7 +10326,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                     v824 = asuint(v823);
                                     v825 = v824 >> 0x1Fu;
                                     v826 = (v825 != 0x0u);
-                                    v827 = v826 ? 0x9423Fu : v824;
+                                    v827 = v826 ? HEAP_VIEW_SLOT : v824;
                                     v828 = v824 << 0x4u;
                                     v829 = min(v824, 0x1FFFFFu);
                                     v830 = v829 << 0x2u;
@@ -10336,7 +10338,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                     v835 = v818 + v834;
                                     v836 = (asint(v818) < asint(0x0u));
                                     v837 = v836 ? v818 : v835;
-                                    v838 = min(v827, 0xF423Fu);
+                                    v838 = min(v827, NULL_SLOT);
                                     { ByteAddressBuffer _h = ResourceDescriptorHeap[v838];
                                         v841 = asfloat(uint4(_h.Load3(v837), 0u)); }
                                     v842 = v841.x;
@@ -10402,10 +10404,10 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                         v901 = asuint(v900);
                                         v902 = v901 >> 0x1Fu;
                                         v903 = (v902 != 0x0u);
-                                        v904 = v903 ? 0x9423Fu : v901;
+                                        v904 = v903 ? HEAP_VIEW_SLOT : v901;
                                         v905 = v901 << 0x4u;
                                         v906 = v903 ? v905 : 0x0u;
-                                        v907 = min(v904, 0xF423Fu);
+                                        v907 = min(v904, NULL_SLOT);
                                         v910 = v906 + 0x30u;
                                         { ByteAddressBuffer _h = ResourceDescriptorHeap[v907];
                                             v911 = asfloat(_h.Load4(v910)); }
@@ -10423,7 +10425,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                             v922 = asfloat(uint4(bt252_1.Load(v921), 0u, 0u, 0u)); }
                                         v923 = v922.x;
                                         v924 = asuint(v923);
-                                        v925 = min(v924, 0xF423Fu);
+                                        v925 = min(v924, NULL_SLOT);
                                         { Texture2D<float4> _h = ResourceDescriptorHeap[v925];
                                             v930 = _h.SampleLevel(smp0, float2(v916, v918), asfloat(0x00000000u)); }
                                         v931 = v930.x;
@@ -10541,10 +10543,10 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                     v1005 = asuint(v1004);
                                     v1006 = v1005 >> 0x1Fu;
                                     v1007 = (v1006 != 0x0u);
-                                    v1008 = v1007 ? 0x9423Fu : v1005;
+                                    v1008 = v1007 ? HEAP_VIEW_SLOT : v1005;
                                     v1009 = v1005 << 0x4u;
                                     v1010 = v1007 ? v1009 : 0x0u;
-                                    v1011 = min(v1008, 0xF423Fu);
+                                    v1011 = min(v1008, NULL_SLOT);
                                     v1014 = v1010 + 0x50u;
                                     { ByteAddressBuffer _h = ResourceDescriptorHeap[v1011];
                                         v1015 = asfloat(_h.Load4(v1014)); }
@@ -10952,7 +10954,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                         v1341 = asfloat(uint4(bt252_1.Load(v1340), 0u, 0u, 0u)); }
                     v1342 = v1341.x;
                     v1343 = asuint(v1342);
-                    v1344 = min(v1343, 0xF423Fu);
+                    v1344 = min(v1343, NULL_SLOT);
                     { Texture2D<float4> _h = ResourceDescriptorHeap[v1344];
                         v1347 = _h.Load(int3(v1326, v18, 0x0u)); }
                     v1348 = v1347.x;
@@ -11128,9 +11130,9 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                 v1509 = asuint(v1508);
                                 v1510 = v1509 >> 0x1Fu;
                                 v1511 = (v1510 != 0x0u);
-                                v1512 = v1511 ? 0x9423Fu : v1509;
+                                v1512 = v1511 ? HEAP_VIEW_SLOT : v1509;
                                 v1513 = v1509 << 0x4u;
-                                v1514 = min(v1512, 0xF423Fu);
+                                v1514 = min(v1512, NULL_SLOT);
                                 v1517 = min(v1509, 0x1FFFFFu);
                                 v1518 = v1517 << 0x2u;
                                 {
@@ -11660,9 +11662,9 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                             v1981 = asuint(v1980);
                                             v1982 = v1981 >> 0x1Fu;
                                             v1983 = (v1982 != 0x0u);
-                                            v1984 = v1983 ? 0x9423Fu : v1981;
+                                            v1984 = v1983 ? HEAP_VIEW_SLOT : v1981;
                                             v1985 = v1981 << 0x4u;
-                                            v1986 = min(v1984, 0xF423Fu);
+                                            v1986 = min(v1984, NULL_SLOT);
                                             v1989 = min(v1981, 0x1FFFFFu);
                                             v1990 = v1989 << 0x2u;
                                             {
@@ -11750,10 +11752,10 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                 v2053 = asuint(v2052);
                                                 v2054 = v2053 >> 0x1Fu;
                                                 v2055 = (v2054 != 0x0u);
-                                                v2056 = v2055 ? 0x9423Fu : v2053;
+                                                v2056 = v2055 ? HEAP_VIEW_SLOT : v2053;
                                                 v2057 = v2053 << 0x4u;
                                                 v2058 = v2055 ? v2057 : 0x0u;
-                                                v2059 = min(v2056, 0xF423Fu);
+                                                v2059 = min(v2056, NULL_SLOT);
                                                 v2062 = v2058 + 0x1A0u;
                                                 { ByteAddressBuffer _h = ResourceDescriptorHeap[v2059];
                                                     v2063 = asfloat(_h.Load4(v2062)); }
@@ -11769,7 +11771,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v2073 = asuint(v2072);
                                                     v2074 = v2073 >> 0x1Fu;
                                                     v2075 = (v2074 != 0x0u);
-                                                    v2076 = v2075 ? 0x9423Fu : v2073;
+                                                    v2076 = v2075 ? HEAP_VIEW_SLOT : v2073;
                                                     v2077 = v2073 << 0x4u;
                                                     v2078 = min(v2073, 0x1FFFFFu);
                                                     v2079 = v2078 << 0x2u;
@@ -11781,7 +11783,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v2084 = v2068 + v2083;
                                                     v2085 = (asint(v2068) < asint(0x0u));
                                                     v2086 = v2085 ? v2068 : v2084;
-                                                    v2087 = min(v2076, 0xF423Fu);
+                                                    v2087 = min(v2076, NULL_SLOT);
                                                     { ByteAddressBuffer _h = ResourceDescriptorHeap[v2087];
                                                         v2090 = asfloat(uint4(_h.Load(v2086), 0u, 0u, 0u)); }
                                                     v2091 = v2090.x;
@@ -11818,7 +11820,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v2118 = asuint(v2117);
                                                     v2119 = v2118 >> 0x1Fu;
                                                     v2120 = (v2119 != 0x0u);
-                                                    v2121 = v2120 ? 0x9423Fu : v2118;
+                                                    v2121 = v2120 ? HEAP_VIEW_SLOT : v2118;
                                                     v2122 = v2118 << 0x4u;
                                                     v2123 = min(v2118, 0x1FFFFFu);
                                                     v2124 = v2123 << 0x2u;
@@ -11828,7 +11830,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v2127 = asuint(v2126);
                                                     v2128 = v2120 ? v2122 : v2127;
                                                     v2129 = 0xDCu + v2128;
-                                                    v2130 = min(v2121, 0xF423Fu);
+                                                    v2130 = min(v2121, NULL_SLOT);
                                                     { ByteAddressBuffer _h = ResourceDescriptorHeap[v2130];
                                                         v2133 = asfloat(uint4(_h.Load3(v2129), 0u)); }
                                                     v2134 = v2133.x;
@@ -11957,7 +11959,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                                 v2251 = asuint(v2250);
                                                                 v2252 = v2251 >> 0x1Fu;
                                                                 v2253 = (v2252 != 0x0u);
-                                                                v2254 = v2253 ? 0x9423Fu : v2251;
+                                                                v2254 = v2253 ? HEAP_VIEW_SLOT : v2251;
                                                                 v2255 = v2251 << 0x4u;
                                                                 v2256 = min(v2251, 0x1FFFFFu);
                                                                 v2257 = v2256 << 0x2u;
@@ -11969,7 +11971,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                                 v2262 = v2245 + v2261;
                                                                 v2263 = (asint(v2245) < asint(0x0u));
                                                                 v2264 = v2263 ? v2245 : v2262;
-                                                                v2265 = min(v2254, 0xF423Fu);
+                                                                v2265 = min(v2254, NULL_SLOT);
                                                                 { ByteAddressBuffer _h = ResourceDescriptorHeap[v2265];
                                                                     v2268 = asfloat(uint4(_h.Load(v2264), 0u, 0u, 0u)); }
                                                                 v2269 = v2268.x;
@@ -11986,7 +11988,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                                 v2279 = asuint(v2278);
                                                                 v2280 = v2279 >> 0x1Fu;
                                                                 v2281 = (v2280 != 0x0u);
-                                                                v2282 = v2281 ? 0x9423Fu : v2279;
+                                                                v2282 = v2281 ? HEAP_VIEW_SLOT : v2279;
                                                                 v2283 = v2279 << 0x4u;
                                                                 v2284 = min(v2279, 0x1FFFFFu);
                                                                 v2285 = v2284 << 0x2u;
@@ -11998,7 +12000,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                                 v2290 = v2273 + v2289;
                                                                 v2291 = (asint(v2273) < asint(0x0u));
                                                                 v2292 = v2291 ? v2273 : v2290;
-                                                                v2293 = min(v2282, 0xF423Fu);
+                                                                v2293 = min(v2282, NULL_SLOT);
                                                                 { ByteAddressBuffer _h = ResourceDescriptorHeap[v2293];
                                                                     v2296 = asfloat(uint4(_h.Load(v2292), 0u, 0u, 0u)); }
                                                                 v2297 = v2296.x;
@@ -12027,7 +12029,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                                 v2320 = asfloat(uint4(bt252_1.Load(v2319), 0u, 0u, 0u)); }
                                                             v2321 = v2320.x;
                                                             v2322 = asuint(v2321);
-                                                            v2323 = min(v2322, 0xF423Fu);
+                                                            v2323 = min(v2322, NULL_SLOT);
                                                             { Texture2DArray<float4> _h = ResourceDescriptorHeap[v2323];
                                                                 v2326 = _h.Load(int4(v2047, v2044, 0x0u, 0x0u)); }
                                                             v2327 = v2326.x;
@@ -12293,8 +12295,8 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                                     v4715 = mad(v4684, v4714, v4653);
                                                                     v4716 = mad(v4705, v2458, v4656);
                                                                     v4717 = v4657 >> 0x5u;
-                                                                    v4718 = min(v4717, 0x9423Eu);
-                                                                    v4719 = min(v4718, 0xF423Fu);
+                                                                    v4718 = min(v4717, TITLE_LIMIT);
+                                                                    v4719 = min(v4718, NULL_SLOT);
                                                                     { Texture2D<float4> _h = ResourceDescriptorHeap[v4719];
                                                                         v4724 = float4(_h.SampleCmpLevelZero(cmp1, float2(v4703, v4706), v4713), 0.0f, 0.0f, 0.0f); }
                                                                     v4725 = v4724.x;
@@ -12648,8 +12650,8 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                                     v4666 = -v4654;
                                                                     v4667 = mad(v4666, v4661, v4653);
                                                                     v4668 = v4657 >> 0x5u;
-                                                                    v4669 = min(v4668, 0x9423Eu);
-                                                                    v4670 = min(v4669, 0xF423Fu);
+                                                                    v4669 = min(v4668, TITLE_LIMIT);
+                                                                    v4670 = min(v4669, NULL_SLOT);
                                                                     { Texture2D<float4> _h = ResourceDescriptorHeap[v4670];
                                                                         v4675 = float4(_h.SampleCmpLevelZero(cmp1, float2(v4662, v4665), v4656), 0.0f, 0.0f, 0.0f); }
                                                                     v4676 = v4675.x;
@@ -13021,8 +13023,8 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                                     v3020 = v3004 + v2533;
                                                                     v3021 = mad(v3012, v3012, v3011);
                                                                     v3022 = v2867 >> 0x5u;
-                                                                    v3023 = min(v3022, 0x9423Eu);
-                                                                    v3024 = min(v3023, 0xF423Fu);
+                                                                    v3023 = min(v3022, TITLE_LIMIT);
+                                                                    v3024 = min(v3023, NULL_SLOT);
                                                                     { Texture2DArray<float4> _h = ResourceDescriptorHeap[v3024];
                                                                         v3029 = float4(_h.SampleCmpLevelZero(cmp1, float3(v2999, v3000, v3008), v3010), 0.0f, 0.0f, 0.0f); }
                                                                     v3030 = v3029.x;
@@ -14968,8 +14970,8 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                                     v2734 = mad(v2729, v2724, asfloat(0x3F000000u));
                                                                     v2735 = mad(v2729, v2719, asfloat(0x3F000000u));
                                                                     v2736 = v2619 >> 0x5u;
-                                                                    v2737 = min(v2736, 0x9423Eu);
-                                                                    v2738 = min(v2737, 0xF423Fu);
+                                                                    v2737 = min(v2736, TITLE_LIMIT);
+                                                                    v2738 = min(v2737, NULL_SLOT);
                                                                     { Texture2DArray<float4> _h = ResourceDescriptorHeap[v2738];
                                                                         v2743 = float4(_h.SampleCmpLevelZero(cmp1, float3(v2732, v2733, v2730), v2662), 0.0f, 0.0f, 0.0f); }
                                                                     v2744 = v2743.x;
@@ -15038,9 +15040,9 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                 v5079 = asuint(v5078);
                                                 v5080 = v5079 >> 0x1Fu;
                                                 v5081 = (v5080 != 0x0u);
-                                                v5082 = v5081 ? 0x9423Fu : v5079;
+                                                v5082 = v5081 ? HEAP_VIEW_SLOT : v5079;
                                                 v5083 = v5079 << 0x4u;
-                                                v5084 = min(v5082, 0xF423Fu);
+                                                v5084 = min(v5082, NULL_SLOT);
                                                 v5087 = min(v5079, 0x1FFFFFu);
                                                 v5088 = v5087 << 0x2u;
                                                 {
@@ -15076,7 +15078,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v5114 = asuint(v5113);
                                                     v5115 = v5114 >> 0x1Fu;
                                                     v5116 = (v5115 != 0x0u);
-                                                    v5117 = v5116 ? 0x9423Fu : v5114;
+                                                    v5117 = v5116 ? HEAP_VIEW_SLOT : v5114;
                                                     v5118 = v5114 << 0x4u;
                                                     v5119 = min(v5114, 0x1FFFFFu);
                                                     v5120 = v5119 << 0x2u;
@@ -15088,7 +15090,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v5125 = v5108 + v5124;
                                                     v5126 = (asint(v5108) < asint(0x0u));
                                                     v5127 = v5126 ? v5108 : v5125;
-                                                    v5128 = min(v5117, 0xF423Fu);
+                                                    v5128 = min(v5117, NULL_SLOT);
                                                     { ByteAddressBuffer _h = ResourceDescriptorHeap[v5128];
                                                         v5131 = asfloat(uint4(_h.Load(v5127), 0u, 0u, 0u)); }
                                                     v5132 = v5131.x;
@@ -15105,7 +15107,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v5142 = asuint(v5141);
                                                     v5143 = v5142 >> 0x1Fu;
                                                     v5144 = (v5143 != 0x0u);
-                                                    v5145 = v5144 ? 0x9423Fu : v5142;
+                                                    v5145 = v5144 ? HEAP_VIEW_SLOT : v5142;
                                                     v5146 = v5142 << 0x4u;
                                                     v5147 = min(v5142, 0x1FFFFFu);
                                                     v5148 = v5147 << 0x2u;
@@ -15117,7 +15119,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v5153 = v5136 + v5152;
                                                     v5154 = (asint(v5136) < asint(0x0u));
                                                     v5155 = v5154 ? v5136 : v5153;
-                                                    v5156 = min(v5145, 0xF423Fu);
+                                                    v5156 = min(v5145, NULL_SLOT);
                                                     { ByteAddressBuffer _h = ResourceDescriptorHeap[v5156];
                                                         v5159 = asfloat(uint4(_h.Load(v5155), 0u, 0u, 0u)); }
                                                     v5160 = v5159.x;
@@ -15140,7 +15142,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v5177 = asfloat(uint4(bt252_1.Load(v5176), 0u, 0u, 0u)); }
                                                 v5178 = v5177.x;
                                                 v5179 = asuint(v5178);
-                                                v5180 = min(v5179, 0xF423Fu);
+                                                v5180 = min(v5179, NULL_SLOT);
                                                 { Texture2DArray<float4> _h = ResourceDescriptorHeap[v5180];
                                                     v5183 = _h.Load(int4(v2047, v2044, 0x0u, 0x0u)); }
                                                 v5184 = v5183.x;
@@ -15314,9 +15316,9 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v7579 = asuint(v7578);
                                                     v7580 = v7579 >> 0x1Fu;
                                                     v7581 = (v7580 != 0x0u);
-                                                    v7582 = v7581 ? 0x9423Fu : v7579;
+                                                    v7582 = v7581 ? HEAP_VIEW_SLOT : v7579;
                                                     v7583 = v7579 << 0x4u;
-                                                    v7584 = min(v7582, 0xF423Fu);
+                                                    v7584 = min(v7582, NULL_SLOT);
                                                     v7587 = min(v7579, 0x1FFFFFu);
                                                     v7588 = v7587 << 0x2u;
                                                     {
@@ -15441,8 +15443,8 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v7727 = mad(v7696, v7726, v7662);
                                                         v7728 = mad(v7717, v5305, v7665);
                                                         v7729 = v7644 >> 0x5u;
-                                                        v7730 = min(v7729, 0x9423Eu);
-                                                        v7731 = min(v7730, 0xF423Fu);
+                                                        v7730 = min(v7729, TITLE_LIMIT);
+                                                        v7731 = min(v7730, NULL_SLOT);
                                                         { Texture2D<float4> _h = ResourceDescriptorHeap[v7731];
                                                             v7736 = float4(_h.SampleCmpLevelZero(cmp1, float2(v7715, v7718), v7725), 0.0f, 0.0f, 0.0f); }
                                                         v7737 = v7736.x;
@@ -15801,8 +15803,8 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v7674 = -v7661;
                                                         v7675 = mad(v7674, v7668, v7662);
                                                         v7676 = v7644 >> 0x5u;
-                                                        v7677 = min(v7676, 0x9423Eu);
-                                                        v7678 = min(v7677, 0xF423Fu);
+                                                        v7677 = min(v7676, TITLE_LIMIT);
+                                                        v7678 = min(v7677, NULL_SLOT);
                                                         { Texture2D<float4> _h = ResourceDescriptorHeap[v7678];
                                                             v7683 = float4(_h.SampleCmpLevelZero(cmp1, float2(v7670, v7673), v7665), 0.0f, 0.0f, 0.0f); }
                                                         v7684 = v7683.x;
@@ -15841,9 +15843,9 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v5335 = asuint(v5334);
                                                     v5336 = v5335 >> 0x1Fu;
                                                     v5337 = (v5336 != 0x0u);
-                                                    v5338 = v5337 ? 0x9423Fu : v5335;
+                                                    v5338 = v5337 ? HEAP_VIEW_SLOT : v5335;
                                                     v5339 = v5335 << 0x4u;
-                                                    v5340 = min(v5338, 0xF423Fu);
+                                                    v5340 = min(v5338, NULL_SLOT);
                                                     v5343 = min(v5335, 0x1FFFFFu);
                                                     v5344 = v5343 << 0x2u;
                                                     {
@@ -16197,8 +16199,8 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v5897 = sqrt(v5875);
                                                         v5898 = mad(v5887, v5881, asfloat(0x3F000000u));
                                                         v5899 = v5768 >> 0x5u;
-                                                        v5900 = min(v5899, 0x9423Eu);
-                                                        v5901 = min(v5900, 0xF423Fu);
+                                                        v5900 = min(v5899, TITLE_LIMIT);
+                                                        v5901 = min(v5900, NULL_SLOT);
                                                         { Texture2DArray<float4> _h = ResourceDescriptorHeap[v5901];
                                                             v5906 = float4(_h.SampleCmpLevelZero(cmp1, float3(v5893, v5894, v5888), v5889), 0.0f, 0.0f, 0.0f); }
                                                         v5907 = v5906.x;
@@ -18130,8 +18132,8 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v5626 = mad(v5605, v5601, asfloat(0x3F000000u));
                                                         v5627 = mad(v5605, v5596, asfloat(0x3F000000u));
                                                         v5628 = v5515 >> 0x5u;
-                                                        v5629 = min(v5628, 0x9423Eu);
-                                                        v5630 = min(v5629, 0xF423Fu);
+                                                        v5629 = min(v5628, TITLE_LIMIT);
+                                                        v5630 = min(v5629, NULL_SLOT);
                                                         { Texture2DArray<float4> _h = ResourceDescriptorHeap[v5630];
                                                             v5635 = float4(_h.SampleCmpLevelZero(cmp1, float3(v5626, v5627, v5622), v5556), 0.0f, 0.0f, 0.0f); }
                                                         v5636 = v5635.x;
@@ -18213,7 +18215,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v8115 = asfloat(uint4(bt252_1.Load(v8114), 0u, 0u, 0u)); }
                                                     v8116 = v8115.x;
                                                     v8117 = asuint(v8116);
-                                                    v8118 = min(v8117, 0xF423Fu);
+                                                    v8118 = min(v8117, NULL_SLOT);
                                                     { Texture2DArray<float4> _h = ResourceDescriptorHeap[v8118];
                                                         v8121 = _h.Load(int4(v8107, v8108, 0x0u, 0x0u)); }
                                                     v8122 = v8121.x;
@@ -18361,7 +18363,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v8251 = asuint(v8250);
                                                         v8252 = v8251 >> 0x1Fu;
                                                         v8253 = (v8252 != 0x0u);
-                                                        v8254 = v8253 ? 0x9423Fu : v8251;
+                                                        v8254 = v8253 ? HEAP_VIEW_SLOT : v8251;
                                                         v8255 = v8251 << 0x4u;
                                                         v8256 = min(v8251, 0x1FFFFFu);
                                                         v8257 = v8256 << 0x2u;
@@ -18373,7 +18375,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v8262 = v8245 + v8261;
                                                         v8263 = (asint(v8245) < asint(0x0u));
                                                         v8264 = v8263 ? v8245 : v8262;
-                                                        v8265 = min(v8254, 0xF423Fu);
+                                                        v8265 = min(v8254, NULL_SLOT);
                                                         { ByteAddressBuffer _h = ResourceDescriptorHeap[v8265];
                                                             v8268 = asfloat(uint4(_h.Load(v8264), 0u, 0u, 0u)); }
                                                         v8269 = v8268.x;
@@ -18390,7 +18392,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v8279 = asuint(v8278);
                                                         v8280 = v8279 >> 0x1Fu;
                                                         v8281 = (v8280 != 0x0u);
-                                                        v8282 = v8281 ? 0x9423Fu : v8279;
+                                                        v8282 = v8281 ? HEAP_VIEW_SLOT : v8279;
                                                         v8283 = v8279 << 0x4u;
                                                         v8284 = min(v8279, 0x1FFFFFu);
                                                         v8285 = v8284 << 0x2u;
@@ -18402,7 +18404,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v8290 = v8273 + v8289;
                                                         v8291 = (asint(v8273) < asint(0x0u));
                                                         v8292 = v8291 ? v8273 : v8290;
-                                                        v8293 = min(v8282, 0xF423Fu);
+                                                        v8293 = min(v8282, NULL_SLOT);
                                                         { ByteAddressBuffer _h = ResourceDescriptorHeap[v8293];
                                                             v8296 = asfloat(uint4(_h.Load(v8292), 0u, 0u, 0u)); }
                                                         v8297 = v8296.x;
@@ -18531,10 +18533,10 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v8411 = asuint(v8410);
                                                         v8412 = v8411 >> 0x1Fu;
                                                         v8413 = (v8412 != 0x0u);
-                                                        v8414 = v8413 ? 0x9423Fu : v8411;
+                                                        v8414 = v8413 ? HEAP_VIEW_SLOT : v8411;
                                                         v8415 = v8411 << 0x4u;
                                                         v8416 = v8413 ? v8415 : 0x0u;
-                                                        v8417 = min(v8414, 0xF423Fu);
+                                                        v8417 = min(v8414, NULL_SLOT);
                                                         v8420 = v8416 + 0x160u;
                                                         { ByteAddressBuffer _h = ResourceDescriptorHeap[v8417];
                                                             v8421 = asfloat(_h.Load4(v8420)); }
@@ -18665,8 +18667,8 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                         v8540 = -v8531;
                                                         v8541 = mad(v8491, v8476, v8540);
                                                         v8542 = v8449 >> 0x5u;
-                                                        v8543 = min(v8542, 0x9423Eu);
-                                                        v8544 = min(v8543, 0xF423Fu);
+                                                        v8543 = min(v8542, TITLE_LIMIT);
+                                                        v8544 = min(v8543, NULL_SLOT);
                                                         { Texture2D<float4> _h = ResourceDescriptorHeap[v8544];
                                                             v8549 = _h.SampleLevel(smp3, float2(v8536, v8537), asfloat(0x00000000u)); }
                                                         v8550 = v8549.x;
@@ -19031,10 +19033,10 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                 v8891 = asuint(v8890);
                                                 v8892 = v8891 >> 0x1Fu;
                                                 v8893 = (v8892 != 0x0u);
-                                                v8894 = v8893 ? 0x9423Fu : v8891;
+                                                v8894 = v8893 ? HEAP_VIEW_SLOT : v8891;
                                                 v8895 = v8891 << 0x4u;
                                                 v8896 = v8893 ? v8895 : 0x0u;
-                                                v8897 = min(v8894, 0xF423Fu);
+                                                v8897 = min(v8894, NULL_SLOT);
                                                 v8900 = v8896 + 0xC0u;
                                                 { ByteAddressBuffer _h = ResourceDescriptorHeap[v8897];
                                                     v8901 = asfloat(_h.Load4(v8900)); }
@@ -19140,7 +19142,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                             v8994 = asuint(v8993);
                                                             v8995 = v8994 >> 0x1Fu;
                                                             v8996 = (v8995 != 0x0u);
-                                                            v8997 = v8996 ? 0x9423Fu : v8994;
+                                                            v8997 = v8996 ? HEAP_VIEW_SLOT : v8994;
                                                             v8998 = v8994 << 0x4u;
                                                             v8999 = min(v8994, 0x1FFFFFu);
                                                             v9000 = v8999 << 0x2u;
@@ -19152,7 +19154,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                             v9005 = v8988 + v9004;
                                                             v9006 = (asint(v8988) < asint(0x0u));
                                                             v9007 = v9006 ? v8988 : v9005;
-                                                            v9008 = min(v8997, 0xF423Fu);
+                                                            v9008 = min(v8997, NULL_SLOT);
                                                             { ByteAddressBuffer _h = ResourceDescriptorHeap[v9008];
                                                                 v9011 = asfloat(uint4(_h.Load3(v9007), 0u)); }
                                                             v9012 = v9011.x;
@@ -19359,7 +19361,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                             v9178 = asfloat(uint4(bt252_1.Load(v9177), 0u, 0u, 0u)); }
                                         v9179 = v9178.x;
                                         v9180 = asuint(v9179);
-                                        v9181 = min(v9180, 0xF423Fu);
+                                        v9181 = min(v9180, NULL_SLOT);
                                         { RWBuffer<float4> _h = ResourceDescriptorHeap[v9181];
                                             v9184 = (_h.Load(0x3u)); }
                                         v9185 = v9184.x;
@@ -19376,9 +19378,9 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                         v9195 = asuint(v9194);
                                         v9196 = v9195 >> 0x1Fu;
                                         v9197 = (v9196 != 0x0u);
-                                        v9198 = v9197 ? 0x9423Fu : v9195;
+                                        v9198 = v9197 ? HEAP_VIEW_SLOT : v9195;
                                         v9199 = v9195 << 0x4u;
-                                        v9200 = min(v9198, 0xF423Fu);
+                                        v9200 = min(v9198, NULL_SLOT);
                                         v9203 = min(v9195, 0x1FFFFFu);
                                         v9204 = v9203 << 0x2u;
                                         {
@@ -19545,7 +19547,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                     v9360 = v9344 + v9359;
                                                     v9361 = (asint(v9344) < asint(0x0u));
                                                     v9362 = v9361 ? v9344 : v9360;
-                                                    v9363 = min(v9350, 0xF423Fu);
+                                                    v9363 = min(v9350, NULL_SLOT);
                                                     { RWByteAddressBuffer _h = ResourceDescriptorHeap[v9363];
                                                         _h.Store3(v9362, uint3(v9341, v9249, 0x0u)); }
                                                     v9368 = v9343;
@@ -19580,7 +19582,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                             v9391 = asfloat(uint4(bt252_1.Load(v9390), 0u, 0u, 0u)); }
                                         v9392 = v9391.x;
                                         v9393 = asuint(v9392);
-                                        v9394 = min(v9393, 0xF423Fu);
+                                        v9394 = min(v9393, NULL_SLOT);
                                         { RWTexture2D<float4> _h = ResourceDescriptorHeap[v9394];
                                             _h[uint2(v9231, v9232)] = float4(v9387, v9387, v9387, v9387); }
                                         v9398 = (0xFFFFFFFFu == v9117);
@@ -19652,7 +19654,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                             v9461 = v9445 + v9460;
                                             v9462 = (asint(v9445) < asint(0x0u));
                                             v9463 = v9462 ? v9445 : v9461;
-                                            v9464 = min(v9451, 0xF423Fu);
+                                            v9464 = min(v9451, NULL_SLOT);
                                             { RWByteAddressBuffer _h = ResourceDescriptorHeap[v9464];
                                                 _h.Store2(v9463, uint2(v9384, v9444)); }
                                         }
@@ -19740,7 +19742,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                 v9865 = asfloat(uint4(bt252_1.Load(v9864), 0u, 0u, 0u)); }
                                             v9866 = v9865.x;
                                             v9867 = asuint(v9866);
-                                            v9868 = min(v9867, 0xF423Fu);
+                                            v9868 = min(v9867, NULL_SLOT);
                                             { RWTexture2D<float4> _h = ResourceDescriptorHeap[v9868];
                                                 _h[uint2(v9856, v9851)] = float4(v9861, v9861, v9861, v9861); }
                                             v9871 = v14 + 0x1A0u;
@@ -19750,7 +19752,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                 v9874 = asfloat(uint4(bt252_1.Load(v9873), 0u, 0u, 0u)); }
                                             v9875 = v9874.x;
                                             v9876 = asuint(v9875);
-                                            v9877 = min(v9876, 0xF423Fu);
+                                            v9877 = min(v9876, NULL_SLOT);
                                             { RWTexture2D<float4> _h = ResourceDescriptorHeap[v9877];
                                                 _h[uint2(v9856, v9851)] = float4(v9861, v9861, v9861, v9861); }
                                             v9880 = asfloat(v9859);
@@ -20081,7 +20083,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                 v9814 = asfloat(uint4(bt252_1.Load(v9813), 0u, 0u, 0u)); }
                                             v9815 = v9814.x;
                                             v9816 = asuint(v9815);
-                                            v9817 = min(v9816, 0xF423Fu);
+                                            v9817 = min(v9816, NULL_SLOT);
                                             { RWTexture2D<float4> _h = ResourceDescriptorHeap[v9817];
                                                 _h[uint2(v9807, v9808)] = float4(v9810, v9810, v9810, v9810); }
                                             v9820 = v14 + 0x1A0u;
@@ -20091,7 +20093,7 @@ void main(uint3 gid : SV_GroupID, uint gindex : SV_GroupIndex)
                                                 v9823 = asfloat(uint4(bt252_1.Load(v9822), 0u, 0u, 0u)); }
                                             v9824 = v9823.x;
                                             v9825 = asuint(v9824);
-                                            v9826 = min(v9825, 0xF423Fu);
+                                            v9826 = min(v9825, NULL_SLOT);
                                             { RWTexture2D<float4> _h = ResourceDescriptorHeap[v9826];
                                                 _h[uint2(v9807, v9808)] = float4(v9810, v9810, v9810, v9810); }
                                         }
