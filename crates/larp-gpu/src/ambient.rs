@@ -834,6 +834,8 @@ void keep(uint3 at : SV_DispatchThreadID) {
 }
 groupshared float3 sh_mean[64];
 groupshared float4 sh_around[64];
+groupshared float3 sh_light[64];
+groupshared uint sh_part[64];
 
 // Which of the 64 parts of the sphere a cell of the picture is seen in.
 uint part_of(uint i) {
@@ -851,9 +853,18 @@ uint part_of(uint i) {
 void remember(uint tid) {
     float3 acc = 0;
     float seen_cells = 0;
+    // CELLS = 2304 = 36 * 64: cooperate across the 64-thread group so `part_of`
+    // (`normalize + atan2`) runs 2304 times total instead of 64 * 2304 = 147,456,
+    // preserving the exact ascending cell summation order.
     [loop]
-    for (uint i = 0; i < CELLS; i++) {
-        if (part_of(i) == tid) { acc += cells[i].rgb; seen_cells += 1.0; }
+    for (uint tile = 0; tile < CELLS; tile += 64) {
+        sh_light[tid] = cells[tile + tid].rgb;
+        sh_part[tid] = part_of(tile + tid);
+        GroupMemoryBarrierWithGroupSync();
+        for (uint k = 0; k < 64; k++) {
+            if (sh_part[k] == tid) { acc += sh_light[k]; seen_cells += 1.0; }
+        }
+        GroupMemoryBarrierWithGroupSync();
     }
     float4 at = cells[AROUND_AT];
     bool same_place = at.w == 1.0 && length(at.xyz - camera_at.xyz) < 15.0;
