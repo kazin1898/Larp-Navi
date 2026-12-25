@@ -2380,6 +2380,17 @@ impl Module {
         }
     }
 
+    fn is_trivially_u24(&self, x: V) -> bool {
+        match self.op_of(x) {
+            Some(&Op::Bin(Bin::And, a, b)) => self
+                .int_k(a)
+                .or_else(|| self.int_k(b))
+                .is_some_and(|(_, k)| k <= 0x00FF_FFFF),
+            Some(&Op::Bin(Bin::LShr, _, s)) => self.int_k(s).is_some_and(|(_, k)| k >= 8),
+            _ => self.int_k(x).is_some_and(|(_, k)| k <= 0x00FF_FFFF),
+        }
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
@@ -2608,7 +2619,12 @@ impl Module {
                                 }
                             }
                             if self.u32_upper_bound(inner, 4) <= m32 {
-                                return Some(inner);
+                                let keep_u24_mask = m32 == 0x00FF_FFFF
+                                    && mul_operand.get(i as usize).copied().unwrap_or(false)
+                                    && !self.is_trivially_u24(inner);
+                                if !keep_u24_mask {
+                                    return Some(inner);
+                                }
                             }
                             if let V::Inst(ai) = inner
                                 && let Op::Bin(Bin::Add, x, y) = self.insts[ai as usize].op
@@ -2880,16 +2896,7 @@ impl Module {
                             // RDNA 1 emits full-rate `v_mul_u32_u24` instead of quarter-rate `v_mul_lo_u32`.
                             let keep_u24_mask = ka == 8
                                 && mul_operand.get(i as usize).copied().unwrap_or(false)
-                                && !match self.op_of(x) {
-                                    Some(&Op::Bin(Bin::And, a, b)) => self
-                                        .int_k(a)
-                                        .or_else(|| self.int_k(b))
-                                        .is_some_and(|(_, k)| k <= 0x00FF_FFFF),
-                                    Some(&Op::Bin(Bin::LShr, _, s)) => {
-                                        self.int_k(s).is_some_and(|(_, k)| k >= 8)
-                                    }
-                                    _ => self.int_k(x).is_some_and(|(_, k)| k <= 0x00FF_FFFF),
-                                };
+                                && !self.is_trivially_u24(x);
                             if !keep_u24_mask {
                                 return Some(x);
                             }
@@ -5440,14 +5447,27 @@ impl Module {
             Enter(usize),
             Leave(usize, usize, usize, usize, usize, usize),
         }
+        let reached = self.reached();
         let mut mul_operand = vec![false; self.insts.len()];
-        for inst in &self.insts {
-            if let Op::Bin(Bin::Mul, a, b) = inst.op {
-                if let V::Inst(idx) = a {
-                    mul_operand[idx as usize] = true;
-                }
-                if let V::Inst(idx) = b {
-                    mul_operand[idx as usize] = true;
+        for (b, blk) in self.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &id in &blk.body {
+                if let Op::Bin(Bin::Mul, a, b) = self.insts[id as usize].op {
+                    let trivial = |v: V| {
+                        self.int_k(v)
+                            .is_some_and(|(_, k)| k == 0 || k == 1 || k.is_power_of_two())
+                    };
+                    if trivial(a) || trivial(b) {
+                        continue;
+                    }
+                    if let V::Inst(idx) = a {
+                        mul_operand[idx as usize] = true;
+                    }
+                    if let V::Inst(idx) = b {
+                        mul_operand[idx as usize] = true;
+                    }
                 }
             }
         }
