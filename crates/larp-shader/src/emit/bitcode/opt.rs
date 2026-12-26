@@ -793,8 +793,9 @@ impl Module {
                         None
                     };
                     changed |= self.simplify_cfg(reached);
-                    if super::super::lower::host_is_amd() {
-                        changed |= self.thread_constant_phi_branches();
+                    if super::super::lower::host_is_amd() && self.thread_constant_phi_branches() {
+                        changed = true;
+                        self.simplify_cfg(None);
                     }
                 }
                 if passes & WIDE != 0 {
@@ -4590,9 +4591,10 @@ impl Module {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
         };
-        if !self.funcs[*f as usize]
-            .name
-            .starts_with("dx.op.rawBufferLoad.")
+        if !self
+            .funcs
+            .get(*f as usize)
+            .is_some_and(|func| func.name.starts_with("dx.op.rawBufferLoad."))
         {
             return None;
         }
@@ -4602,7 +4604,11 @@ impl Module {
         let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
             return None;
         };
-        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+        if !self
+            .funcs
+            .get(*annotate as usize)
+            .is_some_and(|func| func.name == "dx.op.annotateHandle")
+        {
             return None;
         }
         let V::Const(props) = *a.get(2)? else {
@@ -4626,7 +4632,11 @@ impl Module {
         let Op::Call(annotate, a) = &self.insts[handle as usize].op else {
             return false;
         };
-        if self.funcs[*annotate as usize].name != "dx.op.annotateHandle" {
+        if !self
+            .funcs
+            .get(*annotate as usize)
+            .is_some_and(|func| func.name == "dx.op.annotateHandle")
+        {
             return false;
         }
         let Some(V::Const(props)) = a.get(2).copied() else {
@@ -4651,7 +4661,11 @@ impl Module {
         let Op::Call(f, args) = &self.insts[create as usize].op else {
             return false;
         };
-        if self.funcs[*f as usize].name != "dx.op.createHandleFromBinding" {
+        if !self
+            .funcs
+            .get(*f as usize)
+            .is_some_and(|func| func.name == "dx.op.createHandleFromBinding")
+        {
             return false;
         }
         let Some(V::Const(bind)) = args.get(1) else {
@@ -9270,9 +9284,10 @@ impl Module {
         let Op::Call(f, args) = &self.insts[id as usize].op else {
             return None;
         };
-        if !self.funcs[*f as usize]
-            .name
-            .starts_with("dx.op.textureLoad.")
+        if !self
+            .funcs
+            .get(*f as usize)
+            .is_some_and(|func| func.name.starts_with("dx.op.textureLoad."))
         {
             return None;
         }
@@ -9299,7 +9314,9 @@ impl Module {
         let Op::Call(cf, cargs) = &self.insts[inner_id as usize].op else {
             return false;
         };
-        self.funcs[*cf as usize].name == "dx.op.createHandleFromHeap"
+        self.funcs
+            .get(*cf as usize)
+            .is_some_and(|func| func.name == "dx.op.createHandleFromHeap")
             && cargs.get(3).is_some_and(|&nu| self.int_k(nu) == Some((1, 0)))
     }
 
@@ -9342,9 +9359,9 @@ impl Module {
                 }
             }
             // For each phi in block `m`, track whether it is used outside `m` in
-            // any non-phi instruction (or in a phi of a block other than its
-            // immediate branch targets).
-            let mut phi_used_in_body_or_term = vec![false; self.insts.len()];
+            // any non-phi instruction or in a phi edge whose `from != def_block[u]`
+            // (which would lose SSA dominance if an incoming edge bypasses `m`).
+            let mut phi_used_invalidly = vec![false; self.insts.len()];
             let mut body_used_outside = vec![false; self.insts.len()];
             for (b, blk) in self.blocks.iter().enumerate() {
                 if !reached[b] {
@@ -9352,9 +9369,12 @@ impl Module {
                 }
                 for &p in &blk.phis {
                     if let Op::Phi(inc) = &self.insts[p as usize].op {
-                        for &(v, _) in inc {
+                        for &(v, from) in inc {
                             if let V::Inst(u) = v && def_block[u as usize] != b {
                                 body_used_outside[u as usize] = true;
+                                if from != def_block[u as usize] {
+                                    phi_used_invalidly[u as usize] = true;
+                                }
                             }
                         }
                     }
@@ -9362,7 +9382,7 @@ impl Module {
                 for &id in &blk.body {
                     for_each_operand(&self.insts[id as usize].op, |v| {
                         if let V::Inst(u) = v && def_block[u as usize] != b {
-                            phi_used_in_body_or_term[u as usize] = true;
+                            phi_used_invalidly[u as usize] = true;
                             body_used_outside[u as usize] = true;
                         }
                     });
@@ -9370,7 +9390,7 @@ impl Module {
                 if let Some(Term::CondBr(V::Inst(u), _, _)) = blk.term
                     && def_block[u as usize] != b
                 {
-                    phi_used_in_body_or_term[u as usize] = true;
+                    phi_used_invalidly[u as usize] = true;
                     body_used_outside[u as usize] = true;
                 }
             }
@@ -9399,8 +9419,9 @@ impl Module {
                     m += 1;
                     continue;
                 }
-                // Check that no phi of `m` is used directly in any non-phi outside `m`.
-                if self.blocks[m].phis.iter().any(|&p| phi_used_in_body_or_term[p as usize]) {
+                // Check that no phi of `m` is used outside `m` except on a direct
+                // phi incoming edge from `m` in `then_bb`/`else_bb`.
+                if self.blocks[m].phis.iter().any(|&p| phi_used_invalidly[p as usize]) {
                     m += 1;
                     continue;
                 }
@@ -9570,6 +9591,20 @@ impl Module {
             if !round {
                 break;
             }
+            // Strip incoming entries from blocks that became unreachable
+            // (including dead cycles) after threading edges away from `m`.
+            let now_reached = self.reached();
+            let (blocks, insts) = (&self.blocks, &mut self.insts);
+            for (b, blk) in blocks.iter().enumerate() {
+                if !now_reached[b] {
+                    continue;
+                }
+                for &p in &blk.phis {
+                    if let Op::Phi(incoming) = &mut insts[p as usize].op {
+                        incoming.retain(|&(_, from)| now_reached[from]);
+                    }
+                }
+            }
         }
         any_changed
     }
@@ -9670,31 +9705,11 @@ impl Module {
             }
         }
         let effects = self.effects();
-        let sinkable: Vec<bool> = (0..self.insts.len() as u32)
-            .map(|id| {
-                if self.class(&effects, id) != Effect::Pure {
-                    return false;
-                }
-                match &self.insts[id as usize].op {
-                    Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) | Op::Extract(..) => true,
-                    Op::Call(f, _) => {
-                        let short = self.funcs[*f as usize]
-                            .name
-                            .strip_prefix("dx.op.")
-                            .unwrap_or(&self.funcs[*f as usize].name);
-                        short.starts_with("unary.")
-                            || short.starts_with("unaryBits.")
-                            || short.starts_with("binary.")
-                            || short.starts_with("tertiary.")
-                            || short.starts_with("dot")
-                            || short.starts_with("cbufferLoadLegacy.")
-                    }
-                    _ => false,
-                }
-            })
-            .collect();
         // Process blocks in reverse dominator order, instructions back-to-front
         // so sinking a consumer lets its producer cascade into `dst` too.
+        // Only inspect live instructions in reachable blocks (dead instructions
+        // left in `self.insts` may carry stale function indices after
+        // `drop_unused_functions`).
         let mut prepend: Vec<Vec<u32>> = vec![Vec::new(); n];
         let mut any_changed = false;
         for &b in tree.order.iter().rev() {
@@ -9715,8 +9730,8 @@ impl Module {
                     && Self::dominates(&tree.idom, b, dst)
                     && loop_headers
                         .iter()
-                        .any(|&h| h != b && Self::dominates(&tree.idom, b, h) && !Self::dominates(&tree.idom, h, dst));
-                if crosses_loop && sinkable[id as usize] {
+                        .any(|&h| h != b && Self::dominates(&tree.idom, b, h) && !Self::dominates(&tree.idom, dst, h));
+                if crosses_loop && self.is_sinkable_past_loop(&effects, id) {
                     prepend[dst].push(id);
                     // Only cascade a single-use producer whose sole consumer just moved to `dst`.
                     for_each_operand(&self.insts[id as usize].op, |v| {
@@ -9747,6 +9762,28 @@ impl Module {
         any_changed
     }
 
+    fn is_sinkable_past_loop(&self, effects: &[Effect], id: u32) -> bool {
+        if self.class(effects, id) != Effect::Pure {
+            return false;
+        }
+        match &self.insts[id as usize].op {
+            Op::Bin(..) | Op::Cmp(..) | Op::Cast(..) | Op::Select(..) | Op::Extract(..) => true,
+            Op::Call(f, _) => {
+                let Some(func) = self.funcs.get(*f as usize) else {
+                    return false;
+                };
+                let short = func.name.strip_prefix("dx.op.").unwrap_or(&func.name);
+                short.starts_with("unary.")
+                    || short.starts_with("unaryBits.")
+                    || short.starts_with("binary.")
+                    || short.starts_with("tertiary.")
+                    || short.starts_with("dot")
+                    || short.starts_with("cbufferLoadLegacy.")
+            }
+            _ => false,
+        }
+    }
+
     /// T3: For exposure histogram `fd46520032208bed` (`@lds` `[2048 x i32]`,
     /// 64 threads × 32 bins), applies the bijective bank-conflict-free XOR
     /// swizzle `idx ^ ((idx >> 5) & 31)` to EVERY GEP into `@lds`.
@@ -9764,40 +9801,47 @@ impl Module {
             return false;
         };
         let g_val = V::Global(g_idx as u32);
-        // Safety check: EVERY use of `g_val` must be a 2-index `Op::Gep(_, g_val, [0, idx])`
-        // whose pointer only feeds `Load`, `Store`, or `AtomicRmw` (no pointer escape).
+        // Safety check: EVERY live use of `g_val` must be a 2-index
+        // `Op::Gep(_, g_val, [0, idx])` whose pointer only feeds `Load`,
+        // `Store`, or `AtomicRmw` (no pointer escape).
         let mut geps: Vec<u32> = Vec::new();
-        for (id, inst) in self.insts.iter().enumerate() {
-            let mut uses_g = false;
-            for_each_operand(&inst.op, |v| {
-                if v == g_val {
-                    uses_g = true;
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                let inst = &self.insts[id as usize];
+                let mut uses_g = false;
+                for_each_operand(&inst.op, |v| {
+                    if v == g_val {
+                        uses_g = true;
+                    }
+                });
+                if !uses_g {
+                    continue;
                 }
-            });
-            if !uses_g {
-                continue;
+                let Op::Gep(_, ptr, indices) = &inst.op else {
+                    return false;
+                };
+                if *ptr != g_val || indices.len() != 2 || self.int_k(indices[0]) != Some((32, 0)) {
+                    return false;
+                }
+                geps.push(id);
             }
-            let Op::Gep(_, ptr, indices) = &inst.op else {
-                return false;
-            };
-            if *ptr != g_val || indices.len() != 2 || self.int_k(indices[0]) != Some((32, 0)) {
-                return false;
-            }
-            geps.push(id as u32);
         }
         if geps.is_empty() {
             return false;
         }
         let gep_set: FxHashSet<u32> = geps.iter().copied().collect();
-        for inst in &self.insts {
-            let mut uses_gep = false;
-            for_each_operand(&inst.op, |v| {
-                if let V::Inst(u) = v && gep_set.contains(&u) {
-                    uses_gep = true;
+        for blk in &self.blocks {
+            for &id in blk.phis.iter().chain(&blk.body) {
+                let inst = &self.insts[id as usize];
+                let mut uses_gep = false;
+                for_each_operand(&inst.op, |v| {
+                    if let V::Inst(u) = v && gep_set.contains(&u) {
+                        uses_gep = true;
+                    }
+                });
+                if uses_gep && !matches!(inst.op, Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..)) {
+                    return false;
                 }
-            });
-            if uses_gep && !matches!(inst.op, Op::Load(..) | Op::Store(..) | Op::AtomicRmw(..)) {
-                return false;
             }
         }
         let i32_ty = self.int(32);
@@ -20326,5 +20370,35 @@ mod pr3145_tests {
         let V::Inst(i) = p else { panic!() };
         let m = s.m.guarded_legacy_mul(i).expect("`Inf * 0` still needs its guard");
         assert_eq!(m.only, Some(x[1]));
+    }
+
+    #[test]
+    fn sink_past_loops_ignores_dead_calls_after_drop_unused_functions() {
+        let (mut s, entry, ptr, x) = with_unknowns(2);
+        let f32t = s.t.f32;
+        let i32t = s.t.i32;
+        // Dead call to an extra intrinsic so `drop_dead()` drops its function
+        // declaration and leaves a stale out-of-bounds func index in `insts`.
+        let _dead = s.op(entry, "unary.f32", Attr::ReadNone, f32t, 6, &[x[0]]);
+        let sunk_val = s.m.bin(entry, Bin::Add, x[0], x[1]);
+        let loop_bb = s.m.new_block();
+        let exit = s.m.new_block();
+        s.m.terminate(entry, Term::Br(loop_bb));
+        let idx = s.m.phi(loop_bb, i32t);
+        let one = s.m.i32(1);
+        let next = s.m.bin(loop_bb, Bin::Add, idx, one);
+        let lim = s.m.i32(8);
+        let again = s.m.cmp(loop_bb, pred::ULT, next, lim);
+        s.m.terminate(loop_bb, Term::CondBr(again, loop_bb, exit));
+        let zero = s.m.i32(0);
+        s.m.set_phi(idx, vec![(zero, entry), (next, loop_bb)]);
+        s.m.store(exit, ptr, sunk_val);
+        s.m.terminate(exit, Term::Ret);
+
+        s.m.drop_dead();
+        assert!(s.m.sink_past_loops(), "pure pre-loop add should sink to exit");
+        let V::Inst(sunk_id) = sunk_val else { panic!() };
+        assert!(!s.m.blocks[entry].body.contains(&sunk_id));
+        assert!(s.m.blocks[exit].body.contains(&sunk_id));
     }
 }
