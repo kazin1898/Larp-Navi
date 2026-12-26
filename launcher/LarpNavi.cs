@@ -6,9 +6,9 @@ using System.Reflection;
 
 [assembly: AssemblyTitle("Larp-Navi")]
 [assembly: AssemblyProduct("Larp-Navi")]
-[assembly: AssemblyDescription("GTA VI Larp-Navi v17.3: launcher rapido (usa sua ultima escolha do Seletor)")]
-[assembly: AssemblyVersion("17.3.0.0")]
-[assembly: AssemblyFileVersion("17.3.0.0")]
+[assembly: AssemblyDescription("GTA VI Larp-Navi v17.4: launcher rapido (usa sua ultima escolha do Seletor)")]
+[assembly: AssemblyVersion("17.4.0.0")]
+[assembly: AssemblyFileVersion("17.4.0.0")]
 
 static class LarpNavi
 {

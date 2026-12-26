@@ -12,9 +12,35 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 
 ---
 
-## Versão atual: v17.3
+## Versão atual: v17.4
 
-[**Baixar Larp-Navi-v17.3-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.3/Larp-Navi-v17.3-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.3) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+[**Baixar Larp-Navi-v17.4-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.4/Larp-Navi-v17.4-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.4) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+
+> **Nota de progresso:** a v17.4 já é a melhor build que produzimos até agora em estabilidade e fluidez, mas **ainda não contém todas as otimizações planejadas**. Publicamos esta atualização para não deixar o projeto muito tempo parado enquanto avançamos na próxima leva de melhorias.
+
+### v17.4 — Compilador RDNA 1, Memória/Streaming, Depth Twins 1-Pass, FastMesh 1024-Draw & Correções da Comunidade
+
+- **Compilador de Shaders RDNA 1 (zero cortes gráficos):**
+  - **Caminho rápido NaN-checked para `legacy_mul` + destravamento em `SV_Position` e fusão `FMad`:** reduz drasticamente o custo de multiplicações em cadeia e transformações `mat4*vec4` na RDNA 1 (mais de **50%–70%** mais rápido em microbenchmarks de shader).
+  - **Colapso de divisão IEEE RDNA 2 (`v_div_scale`/`fmas`/`fixup`) → `fdiv` preciso nativo:** troca ~123 operações emuladas por 1 divisão precisa de hardware.
+  - **Instruções nativas RDNA 1:** hint `WaveSize(32)` em compute, preservação de `v_mul_u24/i24`, `Ubfe`/`Ibfe` e `IMin`/`IMax`/`UMin`/`UMax` em hardware, cadeia nativa `f16` `pkrtz`, `norm_quotient` com FMA e eliminação de clamps `UMin` redundantes em buffers AMD nativos e `MESH_EMU_SPACE`.
+  - **Otimizações de leitura e FastMesh VS:** SRV hoisting em laços respeitando limite de SGPRs, coalescência ampliada de raw loads (incluindo handles `Select` e view-heap), resgate pós-DCE de FastMesh VS sem uso real de LDS e `v_readfirstlane_b32`.
+- **GPU, FastMesh & Depth Twins:**
+  - **Depth Twins em 1 passe único (`TwinOut::OnePass` via `SV_StencilRef`):** escreve profundidade e stencil juntos com barreiras agrupadas (`own_use_pair`), reduzindo o tempo do passe em **~25%–30%**.
+  - **Arena FastMesh ampliada (`512 → 1024` draws/batch) + Half-Ring Jumbo Refill + `PREP_ARENA_BATCH` em 2 barreiras:** reduz `mesh emulation compute` em mais de **30%** e praticamente zera estouros `ring_full` na arena (**−85%+**).
+  - **Ambient GI em tiles com LDS:** reduz o custo do passe de radiância ambiente em quase **40%**.
+- **CPU, Memória, Copy Queue & Streaming:**
+  - **Cópia esparsa por hash de página 4 KiB (AES-NI) + `LARP_OWNED_MAPPED=0` padrão:** pula **~86%–96%** dos bytes inalterados de `bufobj` sem sobrecarregar cache L3, com envio antecipado da Copy Queue no início do `submit`.
+  - **Cache reciclador de 32 MiB no `pager`:** corta **até ~50%** dos page faults durante navegação limpa e reduz travamentos de `VirtualFree`/`VirtualAlloc` no streaming.
+  - **Compactação de texturas (`LARP_COMPACT_TEXTURES`) assíncrona em background:** tira picos de `CreatePlacedResource` da thread de envio.
+  - **Gravação e descritores muito mais leves:** `flush_mesh_emu` lock-free, `LocalScratch`, tabelas transientes in-place sem seqlock, eliminação de dezenas de milhares de chamadas COM `GetGPUVirtualAddress()` por frame, `Host::sweep` assíncrono, `sparse.rs` sem waits falsos em unmaps (**−22%** waits de fila) e fila `pieces` separada do lock principal.
+- **Correções da Comunidade (Issues #4 e #5):**
+  - Patches da Issue #4 (race de dispatch de malha, ghosting de carro em FSR FG, `ambient` steady/memory, fechamento limpo de janela e luz de câmera opcional) e heap de views 2M sem teto + shaders LumeGX parametrizados (Issue #5).
+- **Problemas conhecidos (já em andamento):**
+  - Pequenos glitches pontuais de iluminação, artefatos leves em pneus de veículos e algumas sombras que ainda não estão 100%.
+  - **Compilação inicial de shaders demorada:** como esta versão traz otimizações profundas no tradutor DXIL (`larp-shader`), o cache anterior é invalidado e os primeiros shaders pesados de compute/RT exigem recompilação completa no driver AMD (por padrão com limite conservador de threads). Já estamos trabalhando para acelerar bastante esse processo nas próximas versões.
+
+## Histórico
 
 ### v17.3 — Wave Bit-Count FastMesh, Async Compute Pre-Flush, `Saturate`/`med3` + `f16` Safe FMad & Ports Upstream
 
@@ -30,8 +56,6 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
   - **Dobras exatas de `Saturate` e `v_med3_f32` / `f16`:** desbloqueia `FMin(FMax(x, 0), 1) → Saturate(x)` e colapso `med3` 100% bit-exatos no caminho `allow_fmad_contract` (padrão AMD sem `fast_fp`), acelerando o compute shader `#1` do jogo (`39f0e9aeb156a61c`) de `1,99–2,05 ms → 1,75–1,92 ms`.
 - **Ports de Performance do Upstream (`#5573`, `#5664`, `#2264`, `#4169`, `#5602`):**
   - Pool de command allocators com afinidade por thread (`#5573`) + flag atômica `recording` lock-free; `HeapPass` atômico lock-free antes de `WHOLE_PASS` (`#5664`); convolução particionada de áudio DSP com AVX2+FMA em runtime (`#2264`); batching de cópias lineares de texturas `≤ 64 KiB` (`#4169`); e timeout de `fence_wait_detour` elevado de `1 ms → 25 ms` (`#5602`).
-
-## Histórico
 
 ### v17.2 — Arena Linear FastMesh, Deferred Close + Absorção de Listas, Safe FMad & Ambient 3× Mais Rápido
 

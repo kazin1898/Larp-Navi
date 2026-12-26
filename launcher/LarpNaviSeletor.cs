@@ -24,9 +24,9 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("Larp-Navi Seletor")]
 [assembly: AssemblyProduct("Larp-Navi")]
-[assembly: AssemblyDescription("GTA VI Larp-Navi v17.3: launcher RDNA 1 moderno bilingue com F10 ao vivo e update via GitHub")]
-[assembly: AssemblyVersion("17.3.0.0")]
-[assembly: AssemblyFileVersion("17.3.0.0")]
+[assembly: AssemblyDescription("GTA VI Larp-Navi v17.4: launcher RDNA 1 moderno bilingue com F10 ao vivo e update via GitHub")]
+[assembly: AssemblyVersion("17.4.0.0")]
+[assembly: AssemblyFileVersion("17.4.0.0")]
 
 static class Seletor
 {
@@ -85,22 +85,22 @@ static class Seletor
             if (GitHubUpdater.CompareVersions("v17.0.1", "v17.0") <= 0) throw new Exception("v17.0.1 > v17.0 failed");
             if (GitHubUpdater.CompareVersions("v17.0", "v17.0.0") != 0) throw new Exception("v17.0 == v17.0.0 failed");
             if (GitHubUpdater.CompareVersions("v16.9.1", "v17.0") >= 0) throw new Exception("v16.9.1 < v17.0 failed");
-            if (GitHubUpdater.CompareVersions("v17.3", "v17.3") != 0) throw new Exception("v17.3 == v17.3 failed");
+            if (GitHubUpdater.CompareVersions("v17.4", "v17.4") != 0) throw new Exception("v17.4 == v17.4 failed");
 
-            if (LarpCore.ParseBuildTxtVersion("Larp-Navi v17.3 (LarpCity v1.3.1-amd-rc.4 + rdna1/v17.3)") != "v17.3")
-                throw new Exception("BUILD.txt parse v17.3 failed");
+            if (LarpCore.ParseBuildTxtVersion("Larp-Navi v17.4 (LarpCity v1.3.1-amd-rc.4 + rdna1/v17.4)") != "v17.4")
+                throw new Exception("BUILD.txt parse v17.4 failed");
             if (LarpCore.ParseBuildTxtVersion("Larp-Navi v17.4.1 (custom)") != "v17.4.1")
                 throw new Exception("BUILD.txt parse v17.4.1 failed");
             if (LarpCore.ParseBuildTxtVersion("") != null)
                 throw new Exception("BUILD.txt parse empty failed");
 
-            string sample = "{\"tag_name\":\"v17.3\",\"html_url\":\"https://github.com/kazin1898/Larp-Navi/releases/tag/v17.3\"," +
+            string sample = "{\"tag_name\":\"v17.4\",\"html_url\":\"https://github.com/kazin1898/Larp-Navi/releases/tag/v17.4\"," +
                 "\"body\":\"SHA-256: `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`\"," +
-                "\"assets\":[{\"browser_download_url\":\"https://github.com/kazin1898/Larp-Navi/releases/download/v17.3/Larp-Navi-v17.3-RDNA1.zip\"}]}";
-            ReleaseInfo info = GitHubUpdater.ParseReleaseJson(sample, "v17.0");
-            if (!info.IsNewer || info.Tag != "v17.3" || info.AssetName != "Larp-Navi-v17.3-RDNA1.zip")
+                "\"assets\":[{\"browser_download_url\":\"https://github.com/kazin1898/Larp-Navi/releases/download/v17.4/Larp-Navi-v17.4-RDNA1.zip\"}]}";
+            ReleaseInfo info = GitHubUpdater.ParseReleaseJson(sample, "v17.3");
+            if (!info.IsNewer || info.Tag != "v17.4" || info.AssetName != "Larp-Navi-v17.4-RDNA1.zip")
                 throw new Exception("parse mismatch");
-            ReleaseInfo same = GitHubUpdater.ParseReleaseJson(sample, "v17.3");
+            ReleaseInfo same = GitHubUpdater.ParseReleaseJson(sample, "v17.4");
             if (same.IsNewer)
                 throw new Exception("same version flagged as newer");
             if (info.ExpectedSha256 != "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
