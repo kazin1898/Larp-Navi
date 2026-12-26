@@ -25,18 +25,6 @@ the entire `target/shader-replace/` tree, including the subdirectory and the bin
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
-## Opt-in replacements (LumeGX-RDNA1)
-
-Eight files here are ported from LumeGX-RDNA1 (https://github.com/gabztoo/LumeGX-RDNA1, `d9b9e5e`,
-GPL-3.0-or-later) with their includes `tl_pbr_*.hlsli`: `6318f669e4f17d65.pixel` (composite),
-`fd46520032208bed.compute` (exposure histogram), `48e74d16cbfa45e3.pixel` and `1cd9bc634417a981.pixel`
-(deferred lighting), `21e71a8255a23fba.pixel` and `78a7a69c077ecfdc.pixel` (cloth lighting),
-`5cf00dc39042edaf.compute` and `0a5ecfee6b79e13b.compute` (local-light shadow masks). The build compiles
-them like any other, but the layer leaves their files out unless `LARP_LUMEGX_REPLACE` names them: `1`
-(or `on`, `all`) every one, or a list of their hashes separated by commas. The list is
-`crates/larp-gpu/src/shader_replace.rs` `LUMEGX`. The two shadow-mask files are generated with the
-1,000,000-slot heap's slots written in, so on the wide heap those two programs stay translated.
-
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and

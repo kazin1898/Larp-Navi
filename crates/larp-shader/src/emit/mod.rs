@@ -1482,14 +1482,24 @@ fn widen_with(
         None
     };
     // (a first round with no branch wide is `structure(p)`: the caller's, when it has it)
+    let first_io = first.map(|(_, io, _)| io);
     let mut first = first.filter(|_| !per_lane_resources && wide.is_empty());
+    // S3: `io::raise(p, native)` does not depend on `wide` or `st`: reuse the caller's `Io`
+    // across all widening rounds, or compute it once on the first round that needs it.
+    let mut raised_io: Option<io::Io> = None;
     loop {
-        let (made_st, made_io, tracked);
+        let (made_st, tracked);
         let (st, io, res) = match first.take() {
             Some(f) => f,
             None => {
                 made_st = structure::structure_wide(p, &wide)?;
-                made_io = io::raise(p, native)?;
+                let io: &io::Io = match first_io {
+                    Some(io) => io,
+                    None => match &mut raised_io {
+                        Some(io) => io,
+                        None => raised_io.insert(io::raise(p, native)?),
+                    },
+                };
                 let res = match &per_lane {
                     Some(res) => res,
                     None => {
@@ -1497,7 +1507,7 @@ fn widen_with(
                         &tracked
                     }
                 };
-                (&made_st, &made_io, res)
+                (&made_st, io, res)
             }
         };
         lower::take_needs();

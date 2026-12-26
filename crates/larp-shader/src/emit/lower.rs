@@ -5404,10 +5404,14 @@ fn coherent_views_for_current(p: &Program, resources: &crate::resource::Resource
 /// off on non-RT GPUs (e.g. RDNA 1 where BVH builders never run) and NVIDIA,
 /// overrideable via `LARP_BVH_FENCES=0|1`.
 pub fn bvh_fences_enabled() -> bool {
-    match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
-        Some("1") => true,
-        Some("0") => false,
-        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) && !super::sites::missed(),
+    static OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    match *OVERRIDE.get_or_init(|| match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    }) {
+        Some(v) => v,
+        None => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) && !super::sites::missed(),
     }
 }
 
@@ -5425,11 +5429,9 @@ pub fn bvh_fences_enabled() -> bool {
 /// (`0x887A0006`). Limited to pixel shaders (ported from iceboerg00/larp-amd
 /// `5d7f95f`) so compute shaders keep per-lane indices intact.
 pub fn heap_first_lane_enabled() -> bool {
-    heap_first_lane_for(
-        host_is_amd(),
-        super::on_wine(),
-        std::env::var("LARP_HEAP_FIRST_LANE").ok().as_deref(),
-    )
+    static OVERRIDE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let val = OVERRIDE.get_or_init(|| std::env::var("LARP_HEAP_FIRST_LANE").ok());
+    heap_first_lane_for(host_is_amd(), super::on_wine(), val.as_deref())
 }
 
 pub(super) fn heap_first_lane_for(

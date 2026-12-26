@@ -261,6 +261,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
+    let mut expected_outputs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
@@ -289,6 +290,7 @@ fn replacements() {
                 continue;
             }
             let to = out.join(format!("{name}.{kind}"));
+            expected_outputs.insert(to.clone());
             if modified(&to) < from
                 && let Err(e) = std::fs::copy(path, &to)
             {
@@ -317,6 +319,7 @@ fn replacements() {
         for (dir, heap_size, opt_flag, no_ray) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
+            expected_outputs.insert(to.clone());
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
@@ -348,6 +351,23 @@ fn replacements() {
         let mut compile_failed = compile_failed.into_inner().unwrap();
         compile_failed.sort_by_key(|(index, _)| *index);
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
+    }
+    // Prune orphan `.dxil`/`.views`/`.interface` files whose sources were removed
+    // from `shaders/replace`, across the root and all variant subdirectories.
+    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "no-ray", "no-ray/heap-2097152"] {
+        let dir = if sub.is_empty() { out.clone() } else { out.join(sub) };
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e, "dxil" | "views" | "interface"))
+                && !expected_outputs.contains(&p)
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

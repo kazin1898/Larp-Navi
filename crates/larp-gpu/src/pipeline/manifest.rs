@@ -49,9 +49,8 @@ const HEADER: usize = MAGIC.len() + IDENTITY;
 const RECORD: usize = 48;
 /// Replacement selection env vars tracked per pipeline entry via `replace_digest`
 /// instead of globally invalidating all 89k manifest entries.
-const PER_ENTRY_REPLACEMENT_ENV: [&str; 3] = [
+const PER_ENTRY_REPLACEMENT_ENV: [&str; 2] = [
     "LARP_SHADER_REPLACE",
-    "LARP_LUMEGX_REPLACE",
     "LARP_NATIVE_SHADERS",
 ];
 /// [`load`]'s word for a manifest of another identity.
@@ -907,25 +906,22 @@ mod tests {
         assert_eq!(entries.get(&name(1)), Some(&(name(2), [0u8; 16])));
     }
 
-    /// Toggling `LARP_LUMEGX_REPLACE` or changing a replacement folder keeps the
-    /// global manifest valid and invalidates only entries whose per-pipeline
+    /// Changing a replacement folder or `LARP_NATIVE_SHADERS` keeps the global
+    /// manifest valid and invalidates only entries whose per-pipeline
     /// `replace_digest` changed.
     #[test]
     fn granular_replacement_invalidation_only_invalidates_matching_entries() {
         let base = parts();
-        let digest_lumegx = name(0x77);
+        let digest_replaced = name(0x77);
         let digest_native = [0u8; 16];
         let bytes = encode(
             &base.identity(),
             vec![
                 (name(1), name(0x11), digest_native),
-                (name(2), name(0x22), digest_lumegx),
+                (name(2), name(0x22), digest_replaced),
             ],
         );
-        // Changing LARP_LUMEGX_REPLACE / LARP_SHADER_REPLACE keeps the global manifest readable.
         for (k, v) in [
-            ("LARP_LUMEGX_REPLACE", "0"),
-            ("LARP_LUMEGX_REPLACE", "6318f669e4f17d65"),
             ("LARP_SHADER_REPLACE", "D:\\alt-replace"),
             ("LARP_NATIVE_SHADERS", "6318f669e4f17d65"),
         ] {
@@ -940,7 +936,7 @@ mod tests {
             // Affected pipeline (name(2)) fails per-entry digest match when switched to native.
             let &(_, rep2) = entries.get(&name(2)).unwrap();
             assert_ne!(rep2, digest_native);
-            assert_eq!(rep2, digest_lumegx);
+            assert_eq!(rep2, digest_replaced);
         }
     }
 
