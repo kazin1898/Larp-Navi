@@ -592,6 +592,37 @@ fn mesh_fast_refused(why: &str, hash: &str) {
     }
 }
 
+fn is_depth_only_commutative(
+    g: &GraphicsState,
+    stages: &[(&Arc<Shader>, D3D12_SHADER_VISIBILITY, bool)],
+) -> bool {
+    if g.targets.NumRenderTargets != 0 || g.depth.StencilEnable.as_bool() {
+        return false;
+    }
+    let depth_ok = !g.depth.DepthEnable.as_bool()
+        || g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
+        || matches!(
+            g.depth.DepthFunc,
+            D3D12_COMPARISON_FUNC_LESS
+                | D3D12_COMPARISON_FUNC_LESS_EQUAL
+                | D3D12_COMPARISON_FUNC_GREATER
+                | D3D12_COMPARISON_FUNC_GREATER_EQUAL
+                | D3D12_COMPARISON_FUNC_NEVER
+        );
+    if !depth_ok {
+        return false;
+    }
+    stages.iter().all(|&(s, _, sq)| {
+        let t = if sq { s.quad_translated() } else { s.translated() };
+        t.is_some_and(|t| {
+            !t.stores
+                && !t.stores_by_address
+                && !t.stores_images
+                && t.host.root_uavs.is_empty()
+        })
+    })
+}
+
 fn mesh_fast_interface_matches(a: &larp_shader::emit::HostShader, b: &larp_shader::emit::HostShader) -> bool {
     a.user_data == b.user_data
         && a.root_cbvs == b.root_cbvs
@@ -653,6 +684,11 @@ pub(crate) struct HostPipeline {
     /// A quad mask variant (`super::quad_pipeline`) of a title pipeline with
     /// no pixel stage, which it was given (`super::quad_mask_stage`).
     pub(crate) quad_stage: bool,
+    /// True when this graphics pipeline writes no RTV, has stencil disabled,
+    /// has no shader UAV/memory stores, and uses a commutative depth test
+    /// (depth-write off or `LESS`/`LESS_EQUAL`/`GREATER`/`GREATER_EQUAL`/`NEVER`).
+    /// Safe to sort by `(gfx_root, gfx_pso)` within contiguous Phase-3 runs.
+    pub(crate) depth_only_commutative: bool,
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
@@ -1450,6 +1486,7 @@ impl HostPipeline {
                 }
             };
             crate::host::name(&gfx_pso, || format!("mesh-emu-gfx {shaders:?}"));
+            let depth_only_commutative = is_depth_only_commutative(g, &stages);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
@@ -1464,6 +1501,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                depth_only_commutative,
                 card_name: std::sync::OnceLock::new(),
                 mesh_emu: Some(EmulatedMeshPipeline {
                     info: emu_meta,
@@ -1690,6 +1728,7 @@ impl HostPipeline {
                 samples: 1,
                 sample_mask: u32::MAX,
                 quad_stage: false,
+                depth_only_commutative: false,
                 card_name: std::sync::OnceLock::new(),
                 mesh_emu: None,
             });
@@ -1748,6 +1787,7 @@ impl HostPipeline {
                 samples: g.samples.Count.max(1),
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
+                depth_only_commutative: is_depth_only_commutative(g, &stages),
                 card_name: std::sync::OnceLock::new(),
                 mesh_emu: None,
             });
@@ -1893,6 +1933,7 @@ impl HostPipeline {
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
+            depth_only_commutative: is_depth_only_commutative(g, &stages),
             card_name: std::sync::OnceLock::new(),
             mesh_emu: None,
             state: {

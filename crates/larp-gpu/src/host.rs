@@ -595,6 +595,19 @@ fn split_pieces_copy_parse(raw: Option<&str>) -> bool {
     !matches!(raw.map(str::trim), Some("0" | "false" | "FALSE" | "off" | "OFF"))
 }
 
+/// Whether `object_send` (`SEND_OBJECT_TEXTURES`) forces an unconditional
+/// `WHY_UNTOLD` GPU wait on live compute flights even when `Touch` is known
+/// and disjoint (`LARP_OBJECT_SEND_WAIT=1`, off by default).
+fn object_send_unconditional_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_OBJECT_SEND_WAIT").ok().as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "on" | "ON")
+        )
+    })
+}
+
 /// Whether sparse `pieces` uploads run on their own D3D12 COPY queue
 /// (`LARP_SPLIT_PIECES_COPY`, default on; set `0` to share `copy_queue`).
 fn split_pieces_copy_enabled() -> bool {
@@ -10358,7 +10371,17 @@ impl Host {
         if uploads.is_empty() {
             return;
         }
-        self.graphics_send(crate::queues::SEND_OBJECT_TEXTURES, |t| uploads.iter().any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize))));
+        // B3: Video-plane / object texture uploads (`SEND_OBJECT_TEXTURES`) are
+        // consumed by graphics passes, not async compute heap-indexed walks.
+        // Only stall GRAPHICS behind COMPUTE if an in-flight compute submission
+        // has unknown `Touch` or explicitly touches one of these textures
+        // (`LARP_OBJECT_SEND_WAIT=1` restores the unconditional `WHY_UNTOLD` wait).
+        let wait_if_untold = object_send_unconditional_wait();
+        self.graphics_send_checked(crate::queues::SEND_OBJECT_TEXTURES, wait_if_untold, |t| {
+            uploads
+                .iter()
+                .any(|u| t.textures.contains_key(&(std::sync::Arc::as_ptr(&u.host) as usize)))
+        });
         // Each texture is taken once to the copy layout and once out of it.
         let mut seen = std::collections::BTreeSet::new();
         let mut to_copy = Vec::new();
@@ -12006,6 +12029,10 @@ impl Host {
     /// send's `kind` (a `SEND_` place of `crate::queues`). The send is
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
+        self.graphics_send_checked(kind, true, touches);
+    }
+
+    fn graphics_send_checked(&self, kind: usize, wait_if_untold: bool, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
             let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
@@ -12013,6 +12040,9 @@ impl Host {
             Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
         });
         if let Some(Some((latest, named))) = decided {
+            if !named && !wait_if_untold {
+                return;
+            }
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
             if self.order(crate::queues::GRAPHICS, latest, why) && !named {
                 crate::queues::untold_send(kind);
@@ -12599,9 +12629,14 @@ impl Host {
         // flush the batched `pre` upload lists ahead of `lists` and signal
         // `sends_at` immediately behind them so `COMPUTE` overlaps with the
         // graphics pass instead of stalling until the end of `lists`.
+        // B2: Coalesce pre-submission graphics layer upload lists (`PreGraphics`)
+        // directly into the submission's `ExecuteCommandLists` call to eliminate
+        // extra WDDM submission bubbles (`no_wait` / `after layer: mip handles' copies`).
+        // Also enabled on AMD GPUs with `LARP_ASYNC_COMPUTE=1`, where extra WDDM
+        // graphics submissions cost ~1.5-2.5 ms/frame (`LARP_COALESCE_LAYER_LISTS=0` disables).
         let coalesce_layer = late
             && queue == crate::queues::GRAPHICS
-            && !crate::queues::async_compute()
+            && (!crate::queues::async_compute() || self.is_amd())
             && crate::perf_flags::opt_coalesce_layer_lists();
         let mut pre = PreGraphics::new(coalesce_layer);
         self.object_send(this_submission, Some(&mut pre));

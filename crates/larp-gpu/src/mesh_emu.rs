@@ -913,6 +913,49 @@ fn apply_om(list: &crate::host::HostList, changes: &[OmChange]) {
     }
 }
 
+/// B4: Stably sorts contiguous Phase-3 sub-runs where every draw is
+/// `depth_only_commutative && pre_om.is_empty()` by `(gfx_root, gfx_pso)` to
+/// reduce PSO/root-signature state switches in depth-prepass and shadow passes
+/// without altering any non-commutative or OM-separated draw order.
+fn sort_depth_only_runs<K: Ord>(
+    order: &mut [usize],
+    eligible: impl Fn(usize) -> bool,
+    key: impl Fn(usize) -> K,
+) {
+    let mut i = 0;
+    while i < order.len() {
+        if !eligible(order[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += 1;
+        while i < order.len() && eligible(order[i]) {
+            i += 1;
+        }
+        if i - start >= 2 {
+            order[start..i].sort_by_key(|&idx| key(idx));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sort_depth_only_runs_only_sorts_contiguous_eligible_segments() {
+    // (eligible, key)
+    let items = [
+        (true, (2usize, 10usize)),  // 0
+        (true, (1, 20)),            // 1
+        (true, (2, 5)),             // 2
+        (false, (0, 0)),            // 3: barrier (e.g. color/blend or pre_om)
+        (true, (3, 9)),             // 4
+        (true, (1, 1)),             // 5
+    ];
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    sort_depth_only_runs(&mut order, |i| items[i].0, |i| items[i].1);
+    assert_eq!(order, [1, 2, 0, 3, 5, 4]);
+}
+
 /// Creates a non-owning COM handle for `PendingMeshDraw` without `AddRef` or
 /// `Release` on drop.
 ///
@@ -971,6 +1014,9 @@ pub(crate) struct PendingMeshDraw {
     /// Multi-record or counted indirect mesh dispatch (`safe_max > 1` or `has_count != 0`)
     /// prepared via `prep_root`/`prep_pso` and indexed through `slot.slot_map`.
     pub(crate) multi: Option<MultiIndirect>,
+    /// True when the graphics pipeline writes no RTV, has stencil off, has no
+    /// shader stores/UAVs, and uses a commutative depth test (`HostPipeline::depth_only_commutative`).
+    pub(crate) depth_only_commutative: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2149,6 +2195,26 @@ pub(crate) fn flush_batch(
 
     // Phase 3: All unpack-VS + PS graphics draws back-to-back.
     crate::cardzones::own(list, "mesh emulation raster");
+    // B4: In non-jumbo-refill batches, stably sort contiguous depth-only
+    // commutative runs (no RTV, no stencil, no UAV/stores, no `pre_om`) by
+    // `(gfx_root, gfx_pso)` to cut redundant graphics state transitions.
+    let mut phase3_order = [0usize; MAX_BATCH_ITEMS];
+    let phase3_len = items.len().min(MAX_BATCH_ITEMS);
+    for (slot, idx) in phase3_order[..phase3_len].iter_mut().enumerate() {
+        *idx = slot;
+    }
+    if !has_jumbo_refill && phase3_len >= 2 && items.len() <= MAX_BATCH_ITEMS {
+        sort_depth_only_runs(
+            &mut phase3_order[..phase3_len],
+            |i| items[i].depth_only_commutative && items[i].pre_om.is_empty(),
+            |i| {
+                (
+                    windows::core::Interface::as_raw(&*items[i].gfx_root) as usize,
+                    windows::core::Interface::as_raw(&*items[i].gfx_pso) as usize,
+                )
+            },
+        );
+    }
     let mut cur_gfx_root = 0usize;
     let mut cur_gfx_pso = 0usize;
     let mut prev_gfx: Option<&PendingMeshDraw> = None;
@@ -2164,7 +2230,8 @@ pub(crate) fn flush_batch(
         l.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         );
-        for item in items {
+        for item_pos in 0..items.len() {
+            let item = &items[if items.len() <= MAX_BATCH_ITEMS { phase3_order[item_pos] } else { item_pos }];
             if has_jumbo_refill && item.jumbo_ord != u16::MAX {
                 let ord = usize::from(item.jumbo_ord);
                 let next_chunk = (jumbo_items.len() - jumbo_dispatched).min(half_jumbo);

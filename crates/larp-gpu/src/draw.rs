@@ -7136,6 +7136,7 @@ impl State {
                     dred_label: crate::host::dred_on().then(|| p.name.clone()),
                     fast: None,
                     multi: None,
+                    depth_only_commutative: p.depth_only_commutative,
                 });
             } else {
                 let mut base = 0u32;
@@ -7174,6 +7175,7 @@ impl State {
                         dred_label: crate::host::dred_on().then(|| p.name.clone()),
                         fast: None,
                         multi: None,
+                        depth_only_commutative: p.depth_only_commutative,
                     });
                     base += count;
                 }
@@ -7455,6 +7457,7 @@ impl State {
                 dred_label: crate::host::dred_on().then(|| p.name.clone()),
                 fast: Some(draw),
                 multi,
+                depth_only_commutative: p.depth_only_commutative,
             }
         };
         let use_arena = fast.indices_only && multi.is_none() && bufs.has_fast_arena();
@@ -7819,6 +7822,7 @@ impl State {
                 dred_label: crate::host::dred_on().then(|| p.name.clone()),
                 fast: None,
                 multi,
+                depth_only_commutative: p.depth_only_commutative,
             });
             if batching {
                 self.counts.indirect_batch += 1;
