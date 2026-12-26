@@ -5,10 +5,14 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 [![Base: LarpCity v1.3.1-amd-rc.4](https://img.shields.io/badge/base-LarpCity%20v1.3.1--amd--rc.4-informational)](https://github.com/larpcity/larp)
 [![Target: AMD RDNA 1 (Navi 10 / 14)](https://img.shields.io/badge/target-AMD%20RDNA%201%20(RX%205000)-red)](CREDITS.md)
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Support%20this%20project-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/kazin1898)
 
 **Larp-Navi** is a community fork of [LarpCity](https://github.com/larpcity/larp) focused on **AMD RDNA 1 GPUs** (RX 5500 XT, 5600 XT, 5700, and 5700 XT), which lack hardware Mesh Shaders and hardware Ray Tracing. It is built on **LarpCity v1.3.1-amd-rc.4** with **`larp-nomesh-patch`**.
 
 > **Disclaimer:** This repository and its release packages contain **no game files**. You must supply your own legal copy of the game. This project is not affiliated with or endorsed by the game's developer or publisher.
+
+> [!NOTE]
+> **About this project:** I work on **Larp-Navi** purely for fun and have no obligations toward the project. The original goal was just to make a private build so I could play on my own weaker GPU, and it ended up growing far beyond what I initially intended. Thank you so much to everyone for the support!
 
 ---
 
@@ -256,6 +260,14 @@ Additional documentation in `docs/`:
 ## Building from Source
 
 See [BUILD.en.md](BUILD.en.md) for prerequisites, offline/online runtime builds, and launcher oracle tests.
+
+---
+
+## Support the Project
+
+**Larp-Navi** is made purely for fun with no obligations or commitments — it started as a private build for my own GPU and ended up growing far beyond what I expected. If it helped you on your AMD RDNA 1 GPU and you'd like to leave a completely optional tip, thank you so much to everyone for the support:
+
+[![Support on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/kazin1898)
 
 ---
 
