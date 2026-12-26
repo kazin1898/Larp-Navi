@@ -7137,6 +7137,7 @@ impl State {
                     fast: None,
                     multi: None,
                     depth_only_commutative: p.depth_only_commutative,
+                    phase3_class: p.phase3_class,
                 });
             } else {
                 let mut base = 0u32;
@@ -7176,6 +7177,7 @@ impl State {
                         fast: None,
                         multi: None,
                         depth_only_commutative: p.depth_only_commutative,
+                        phase3_class: p.phase3_class,
                     });
                     base += count;
                 }
@@ -7458,6 +7460,7 @@ impl State {
                 fast: Some(draw),
                 multi,
                 depth_only_commutative: p.depth_only_commutative,
+                phase3_class: p.phase3_class,
             }
         };
         let use_arena = fast.indices_only && multi.is_none() && bufs.has_fast_arena();
@@ -7823,6 +7826,7 @@ impl State {
                 fast: None,
                 multi,
                 depth_only_commutative: p.depth_only_commutative,
+                phase3_class: p.phase3_class,
             });
             if batching {
                 self.counts.indirect_batch += 1;

@@ -10,7 +10,7 @@
 //!    dispatches).
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// Lightweight per-interval counters for `LARP_LOG=info` profiling.
 pub(crate) static STAT_DIRECT_BATCH: AtomicU64 = AtomicU64::new(0);
@@ -32,6 +32,13 @@ pub(crate) static STAT_FAST_COMPACTED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_ARENA: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_IND_NO_PIPE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_IND_CAP_SKIP: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_P3_DRAWS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_P3_PSO_SWITCH: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_P3_ROOT_SWITCH: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_P3_CLASS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static LAST_CLIP_RB_EPOCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static LAST_CLIP_SEEN: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+static CLIP_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// Logs per-frame mesh emulation breakdown alongside `host.rs`'s 5s FPS summary.
 pub(crate) fn report(frames: f64) {
@@ -85,6 +92,132 @@ pub(crate) fn report(frames: f64) {
         fi_nopipe as f64 / frames,
         fi_capskip as f64 / frames,
     );
+    let p3_draws = STAT_P3_DRAWS.swap(0, Ordering::Relaxed);
+    let p3_pso = STAT_P3_PSO_SWITCH.swap(0, Ordering::Relaxed);
+    let p3_root = STAT_P3_ROOT_SWITCH.swap(0, Ordering::Relaxed);
+    let p3_c0 = STAT_P3_CLASS[0].swap(0, Ordering::Relaxed);
+    let p3_c1 = STAT_P3_CLASS[1].swap(0, Ordering::Relaxed);
+    let p3_c2 = STAT_P3_CLASS[2].swap(0, Ordering::Relaxed);
+    let p3_c3 = STAT_P3_CLASS[3].swap(0, Ordering::Relaxed);
+    let p3_c4 = STAT_P3_CLASS[4].swap(0, Ordering::Relaxed);
+    if p3_draws > 0 {
+        tracing::info!(
+            "mesh_emu phase3/frame: draws={:.0} (pso_sw={:.0}, root_sw={:.0}) classes=[other {:.0}, depth_only {:.0}, opaque_eq {:.0}, opaque_dw {:.0}, opaque_other {:.0}]",
+            p3_draws as f64 / frames,
+            p3_pso as f64 / frames,
+            p3_root as f64 / frames,
+            p3_c0 as f64 / frames,
+            p3_c1 as f64 / frames,
+            p3_c2 as f64 / frames,
+            p3_c3 as f64 / frames,
+            p3_c4 as f64 / frames,
+        );
+    }
+    // C2: Lagged non-stalling readback of arena overflow & group_cap counters.
+    if let Some(bufs) = buffers()
+        && let Some(rb) = bufs.arena_clip_rb.as_ref()
+    {
+        let mut lost_groups = 0u64;
+        let mut hit_draws = 0u64;
+        let mut cap_lost = 0u64;
+        for bank in 0..2 {
+            // SAFETY: `rb` is a persistently mapped 64-byte readback buffer (8 u32s).
+            let (g, d, c) = unsafe {
+                let base = rb.ptr.add(bank * 4);
+                (
+                    std::ptr::read_volatile(base.add(1)),
+                    std::ptr::read_volatile(base.add(2)),
+                    std::ptr::read_volatile(base.add(3)),
+                )
+            };
+            let idx = bank * 3;
+            let pg = LAST_CLIP_SEEN[idx].swap(g, Ordering::Relaxed);
+            let pd = LAST_CLIP_SEEN[idx + 1].swap(d, Ordering::Relaxed);
+            let pc = LAST_CLIP_SEEN[idx + 2].swap(c, Ordering::Relaxed);
+            lost_groups += u64::from(g.wrapping_sub(pg));
+            hit_draws += u64::from(d.wrapping_sub(pd));
+            cap_lost += u64::from(c.wrapping_sub(pc));
+        }
+        if lost_groups + hit_draws + cap_lost > 0 {
+            if !CLIP_WARNED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    arena_lost_groups = lost_groups,
+                    arena_hit_draws = hit_draws,
+                    cap_lost_groups = cap_lost,
+                    "mesh_emu clip: FIRST arena/cap overflow detected (consider LARP_MESH_ARENA_BATCH_LIMIT=256)"
+                );
+            } else {
+                tracing::info!(
+                    "mesh_emu clip: arena lost {} groups in {} draws, cap lost {} groups",
+                    lost_groups,
+                    hit_draws,
+                    cap_lost,
+                );
+            }
+        }
+    }
+}
+
+/// Persistently mapped 64-byte readback buffer for non-stalling lagged C2 arena
+/// overflow counters (`[bank0: cursor, lost_groups, hit_draws, cap_lost; bank1: ...]`).
+pub(crate) struct MappedReadback {
+    pub(crate) buf: ID3D12Resource,
+    pub(crate) ptr: *const u32,
+}
+
+// SAFETY: GPU writes via `CopyBufferRegion`, CPU performs volatile reads of aligned `u32` words.
+unsafe impl Send for MappedReadback {}
+unsafe impl Sync for MappedReadback {}
+
+/// Copies `fast_hdr[bank]` tail counters (`ARENA_CURSOR_OFFSET..+16`) to the
+/// lagged readback buffer at most once per present epoch per bank, preserving
+/// `INDIRECT_ARGUMENT` state so subsequent release barriers stay exact.
+pub(crate) fn record_arena_clip_readback(
+    list: &crate::host::HostList,
+    bufs: &Buffers,
+    arena_hdr_mask: u8,
+) {
+    let (Some(hdrs), Some(rb)) = (bufs.fast_hdr.as_ref(), bufs.arena_clip_rb.as_ref()) else {
+        return;
+    };
+    let epoch = crate::queue::presented();
+    let mut banks = [false; 2];
+    let mut any = false;
+    for bank in 0..2 {
+        if (arena_hdr_mask & (1u8 << bank)) != 0
+            && LAST_CLIP_RB_EPOCH[bank].load(Ordering::Relaxed) != epoch
+            && LAST_CLIP_RB_EPOCH[bank].swap(epoch, Ordering::Relaxed) != epoch
+        {
+            banks[bank] = true;
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    let l = &list.list;
+    // SAFETY: `hdrs[bank]` is in `INDIRECT_ARGUMENT` on entry to `mesh_emu_common`
+    // and is transitioned cleanly back to `INDIRECT_ARGUMENT` before returning.
+    unsafe {
+        for bank in 0..2 {
+            if !banks[bank] {
+                continue;
+            }
+            transition(
+                l,
+                &hdrs[bank],
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            );
+            l.CopyBufferRegion(&rb.buf, (bank as u64) * 16, &hdrs[bank], ARENA_CURSOR_OFFSET, 16);
+            transition(
+                l,
+                &hdrs[bank],
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
+        }
+    }
 }
 
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -539,6 +672,7 @@ pub(crate) struct Buffers {
     pub(crate) fast_arena_bytes: u64,
     pub(crate) fast_hdr: Option<[ID3D12Resource; 2]>,
     pub(crate) fast_hdr_va: [u64; 2],
+    pub(crate) arena_clip_rb: Option<MappedReadback>,
     pub(crate) arena_dispatch: Option<[ID3D12Resource; 2]>,
     pub(crate) arena_dispatch_va: [u64; 2],
     pub(crate) next: AtomicUsize,
@@ -1017,6 +1151,8 @@ pub(crate) struct PendingMeshDraw {
     /// True when the graphics pipeline writes no RTV, has stencil off, has no
     /// shader stores/UAVs, and uses a commutative depth test (`HostPipeline::depth_only_commutative`).
     pub(crate) depth_only_commutative: bool,
+    /// Phase-3 draw class (`HostPipeline::phase3_class`).
+    pub(crate) phase3_class: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -2226,12 +2362,16 @@ pub(crate) fn flush_batch(
     let mut jumbo_in_srv = jumbo_slots;
     let mut jumbo_dispatched = jumbo_slots;
     let mut jumbo_drawn = 0usize;
+    let mut p3_pso_sw = 0u64;
+    let mut p3_root_sw = 0u64;
+    let mut p3_cls = [0u64; 5];
     unsafe {
         l.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         );
         for item_pos in 0..items.len() {
             let item = &items[if items.len() <= MAX_BATCH_ITEMS { phase3_order[item_pos] } else { item_pos }];
+            p3_cls[usize::from(item.phase3_class).min(4)] += 1;
             if has_jumbo_refill && item.jumbo_ord != u16::MAX {
                 let ord = usize::from(item.jumbo_ord);
                 let next_chunk = (jumbo_items.len() - jumbo_dispatched).min(half_jumbo);
@@ -2300,6 +2440,7 @@ pub(crate) fn flush_batch(
             if !same_root {
                 l.SetGraphicsRootSignature(&*item.gfx_root);
                 cur_gfx_root = root_raw;
+                p3_root_sw += 1;
                 prev_gfx = None;
                 prev_gfx_output = None;
                 prev_gfx_address = None;
@@ -2307,6 +2448,7 @@ pub(crate) fn flush_batch(
             if cur_gfx_pso != pso_raw {
                 l.SetPipelineState(&*item.gfx_pso);
                 cur_gfx_pso = pso_raw;
+                p3_pso_sw += 1;
             }
             let stages = item.gfx_bindings.as_slice();
             let same = same_root && prev_gfx.is_some_and(|p| same_gfx_bindings(&p.gfx_bindings, &item.gfx_bindings));
@@ -2523,6 +2665,14 @@ pub(crate) fn flush_batch(
                     0,
                 );
             }
+        }
+    }
+    STAT_P3_DRAWS.fetch_add(items.len() as u64, Ordering::Relaxed);
+    STAT_P3_PSO_SWITCH.fetch_add(p3_pso_sw, Ordering::Relaxed);
+    STAT_P3_ROOT_SWITCH.fetch_add(p3_root_sw, Ordering::Relaxed);
+    for (slot, &cnt) in STAT_P3_CLASS.iter().zip(&p3_cls) {
+        if cnt > 0 {
+            slot.fetch_add(cnt, Ordering::Relaxed);
         }
     }
     if !tail_om.is_empty() {
@@ -3154,6 +3304,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             uint order_preserving = packed >> 31u;
             uint gx = args_buf.Load(args_offset);
             uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+            uint want = emitted;
             uint stride = max_primitives * 3u;
             uint need = emitted * stride;
             uint start_idx = 0u;
@@ -3177,6 +3328,15 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                     emitted = 0u;
                 }
             }
+            if (want != emitted) {
+                uint o = 0u;
+                out_hdr.InterlockedAdd(cursor_off + 4u, want - emitted, o);
+                out_hdr.InterlockedAdd(cursor_off + 8u, 1u, o);
+            }
+            if (gx > group_cap && gx <= 65535u) {
+                uint o = 0u;
+                out_hdr.InterlockedAdd(cursor_off + 12u, gx - group_cap, o);
+            }
             uint init_count = (order_preserving != 0u) ? (emitted * stride) : 0u;
             out_dispatch.Store3(draw_idx * 16u, uint3(emitted, 1u, 1u));
             uint hoff = draw_idx * 32u;
@@ -3185,6 +3345,8 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         }
     } else {
         uint draw_idx = 0u;
+        uint gx = 0u;
+        uint group_cap = 0u;
         uint emitted = 0u;
         uint stride = 0u;
         uint need = 0u;
@@ -3200,9 +3362,9 @@ void main(uint3 dtid : SV_DispatchThreadID) {
             draw_idx = (packed & 511u) | ((raw_off & 1u) << 9u);
             uint args_offset = raw_off & ~3u;
             uint max_primitives = (packed >> 9u) & 511u;
-            uint group_cap = (packed >> 18u) & 8191u;
+            group_cap = (packed >> 18u) & 8191u;
             order_preserving = packed >> 31u;
-            uint gx = args_buf.Load(args_offset);
+            gx = args_buf.Load(args_offset);
             emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
             stride = max_primitives * 3u;
             need = emitted * stride;
@@ -3230,6 +3392,7 @@ void main(uint3 dtid : SV_DispatchThreadID) {
         GroupMemoryBarrierWithGroupSync();
 
         if (i < count) {
+            uint want = emitted;
             uint rel = gs_need[i];
             uint start_idx = 0u;
             if (need > 0u) {
@@ -3242,6 +3405,15 @@ void main(uint3 dtid : SV_DispatchThreadID) {
                         if (emitted == 0u) start_idx = 0u;
                     }
                 }
+            }
+            if (want != emitted) {
+                uint o = 0u;
+                out_hdr.InterlockedAdd(cursor_off + 4u, want - emitted, o);
+                out_hdr.InterlockedAdd(cursor_off + 8u, 1u, o);
+            }
+            if (gx > group_cap && gx <= 65535u) {
+                uint o = 0u;
+                out_hdr.InterlockedAdd(cursor_off + 12u, gx - group_cap, o);
             }
             uint init_count = (order_preserving != 0u) ? (emitted * stride) : 0u;
             out_dispatch.Store3(draw_idx * 16u, uint3(emitted, 1u, 1u));
@@ -3643,6 +3815,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let mut fast_arena_bytes = 0u64;
     let mut fast_hdr: Option<[ID3D12Resource; 2]> = None;
     let mut fast_hdr_va = [0u64; 2];
+    let mut arena_clip_rb: Option<MappedReadback> = None;
     let mut arena_dispatch: Option<[ID3D12Resource; 2]> = None;
     let mut arena_dispatch_va = [0u64; 2];
     if planned_arena_bank >= ARENA_MIN_BANK_BYTES {
@@ -3659,6 +3832,13 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 fast_arena_va = [a0.GetGPUVirtualAddress(), a1.GetGPUVirtualAddress()];
                 fast_hdr_va = [h0.GetGPUVirtualAddress(), h1.GetGPUVirtualAddress()];
                 arena_dispatch_va = [d0.GetGPUVirtualAddress(), d1.GetGPUVirtualAddress()];
+            }
+            if let Some(rb) = h.readback_buffer_now(64) {
+                let mut mapped = std::ptr::null_mut();
+                // SAFETY: persistently mapped 64-byte readback buffer (read-only on CPU).
+                if unsafe { rb.Map(0, None, Some(&mut mapped)) }.is_ok() && !mapped.is_null() {
+                    arena_clip_rb = Some(MappedReadback { buf: rb, ptr: mapped.cast::<u32>() });
+                }
             }
             fast_arena = Some([a0, a1]);
             fast_hdr = Some([h0, h1]);
@@ -3815,6 +3995,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         fast_arena_bytes,
         fast_hdr,
         fast_hdr_va,
+        arena_clip_rb,
         arena_dispatch,
         arena_dispatch_va,
         next: AtomicUsize::new(0),
@@ -6101,6 +6282,15 @@ mod tests {
         }
         check_indirect(510);
         check_indirect(511);
+
+        // C2 overflow counters in `fast_hdr` tail (`ARENA_CURSOR_OFFSET + 4/8/12`):
+        // - draw 510: want=20, emitted=5 -> +15 arena lost, +1 draw hit
+        // - draw 511: want=10, emitted=0 -> +10 arena lost, +1 draw hit
+        // - multi k=7: gx=8, cap=3 -> +5 cap lost
+        let cw = (ARENA_CURSOR_OFFSET / 4) as usize;
+        assert_eq!(hdrs[cw + 1], 25, "C2 arena lost groups counter mismatch");
+        assert_eq!(hdrs[cw + 2], 2, "C2 arena hit draws counter mismatch");
+        assert_eq!(hdrs[cw + 3], 5, "C2 group_cap lost groups counter mismatch");
 
         unsafe {
             rb_hdr.Unmap(0, None);

@@ -10399,14 +10399,45 @@ impl Host {
         };
         let coalesced = batch.as_ref().is_some_and(|b| b.is_coalesced());
         crate::cardzones::layer(&list, !coalesced, "layer: uploads into texture objects");
+        // Deduplicate exact same-batch full-subresource overwrites (`CopyTextureRegion`
+        // with `pSrcBox = None` overwrites the entire subresource): skip any earlier copy
+        // superseded by a later upload to the same `(host, subresource)` in this batch.
+        let mut last_copy: std::collections::HashMap<(usize, u32), (usize, usize)> =
+            std::collections::HashMap::with_capacity(uploads.len());
+        let mut total_copies = 0usize;
+        for (ui, u) in uploads.iter().enumerate() {
+            let key_host = std::sync::Arc::as_ptr(&u.host) as usize;
+            for (ci, &(subresource, _)) in u.copies.iter().enumerate() {
+                last_copy.insert((key_host, subresource), (ui, ci));
+                total_copies += 1;
+            }
+        }
+        let skipped_copies = total_copies.saturating_sub(last_copy.len());
+        if skipped_copies > 0 {
+            static OBJ_DEDUP_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let acc = OBJ_DEDUP_SKIPPED.fetch_add(skipped_copies as u64, Ordering::Relaxed)
+                + skipped_copies as u64;
+            if acc == skipped_copies as u64 || acc.is_multiple_of(256) {
+                tracing::info!(
+                    batch_skipped = skipped_copies,
+                    batch_total = total_copies,
+                    total_skipped = acc,
+                    "object_send: skipped superseded same-batch texture subresource uploads"
+                );
+            }
+        }
         // SAFETY: the list's last submission finished; live textures and
         // upload buffers (retired below, held until then), footprints
         // inside them.
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
                 crate::barriers::record_textures(&list, &to_copy);
-                for u in &uploads {
-                    for &(subresource, footprint) in &u.copies {
+                for (ui, u) in uploads.iter().enumerate() {
+                    let key_host = std::sync::Arc::as_ptr(&u.host) as usize;
+                    for (ci, &(subresource, footprint)) in u.copies.iter().enumerate() {
+                        if last_copy.get(&(key_host, subresource)) != Some(&(ui, ci)) {
+                            continue;
+                        }
                         let to = D3D12_TEXTURE_COPY_LOCATION {
                             pResource: std::mem::transmute_copy(&u.host.texture),
                             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -12934,6 +12965,15 @@ impl Host {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
+        // Start already-queued copy queue work (`pieces`, `owned_sends`, `heapfeed`)
+        // ahead of `texture_send` so GPU copy transfers overlap CPU texture-event
+        // preparation and descriptor remakes. The call below `texture_send` stays to
+        // catch any stragglers that arrive while `texture_send` runs.
+        if crate::perf_flags::opt_copy_batch() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            self.small_and_heap_send(this_submission, Some(&mut pre));
+            self.signal_copies();
+        }
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
@@ -14293,6 +14333,11 @@ impl HostList {
         let Some(bufs) = crate::mesh_emu::buffers() else {
             return;
         };
+        // C2: Non-stalling once-per-epoch readback of `fast_hdr` arena overflow
+        // counters before releasing `fast_hdr` out of `INDIRECT_ARGUMENT`.
+        if arena_hdr != 0 {
+            crate::mesh_emu::record_arena_clip_readback(self, bufs, arena_hdr);
+        }
         if crate::mesh_emu::precise_sync() {
             let mut rel: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>; crate::mesh_emu::BARRIER_CAP] =
                 [None; crate::mesh_emu::BARRIER_CAP];
@@ -21140,6 +21185,41 @@ impl Host {
     #[track_caller]
     pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
         self.uav_buffer(Pool::Geometry, size)
+    }
+
+    /// A small readback-heap buffer of `size` bytes (`COPY_DEST`), for
+    /// non-stalling lagged diagnostic readbacks (e.g. C2 arena clip counters).
+    pub(crate) fn readback_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain readback buffer creation.
+        unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut buffer,
+                )
+                .ok()?;
+        }
+        buffer
     }
 
     /// A device-local buffer shaders may write (unordered access) and indirect
