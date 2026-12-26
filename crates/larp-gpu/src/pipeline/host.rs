@@ -559,6 +559,11 @@ pub(crate) struct FastMeshPipeline {
     pub(crate) gfx_pso: ID3D12PipelineState,
     pub(crate) gfx_root: ID3D12RootSignature,
     pub(crate) gfx_stages: Vec<Stage>,
+    /// True when `gfx_stages[0]` (FastMesh VS) shares the exact same shader,
+    /// quad flag, user-data slot, and root CBV/SRV parameter indices as
+    /// `EmulatedMeshPipeline::cs_stage` (lets `push_mesh_fast` reuse the
+    /// resolved CS stage directly without resolving the mesh program twice).
+    pub(crate) vs_matches_cs: bool,
     pub(crate) gfx_srv_param: u32,
     pub(crate) gfx_base_param: u32,
     pub(crate) gfx_map_param: u32,
@@ -1013,19 +1018,52 @@ impl HostPipeline {
                     }
                 }
                 use larp_shader::emit;
-                let (mut vs, indexed) = match emit::translate_mesh_vertex_indexed(&ms_shader.container, &emu_meta, ps_dxil) {
-                    Ok(vs) => (vs, true),
-                    Err(_) => match emit::translate_mesh_vertex(&ms_shader.container, &emu_meta, ps_dxil) {
-                        Ok(vs) => (vs, false),
-                        Err(e) => return no(&format!("vertex form: {e}")),
-                    },
-                };
-                if !mesh_fast_interface_matches(&ms_translated.host, &vs) {
-                    return no("vertex form's interface differs");
-                }
                 let compatible = |cs: &larp_shader::emit::HostShader| {
                     mesh_fast_interface_matches(&ms_translated.host, cs)
                         && cs.mesh_emu.as_ref() == Some(&emu_meta)
+                };
+                // S2: cache validated FastMesh VS and CS DXIL blobs on disk so
+                // multiple pipelines sharing the same mesh shader skip ~73% of
+                // redundant translations and `dxil.dll` validator mutex hits.
+                let vs_indexed = super::fast_cache::get_or_translate(
+                    "mesh-fast-vs-indexed",
+                    &ms_shader.container,
+                    &emu_meta,
+                    ps_dxil,
+                    || {
+                        let mut vs = emit::translate_mesh_vertex_indexed(&ms_shader.container, &emu_meta, ps_dxil)
+                            .map_err(|e| format!("vertex form: {e}"))?;
+                        if !mesh_fast_interface_matches(&ms_translated.host, &vs) {
+                            return Err("vertex form's interface differs".to_owned());
+                        }
+                        validate_mesh_dxil(&mut vs.dxil)
+                            .map_err(|e| format!("vertex form invalid: {e}"))?;
+                        Ok(vs.dxil)
+                    },
+                );
+                let (vs_dxil, indexed) = match vs_indexed {
+                    Ok(dxil) => (dxil, true),
+                    Err(_) => {
+                        match super::fast_cache::get_or_translate(
+                            "mesh-fast-vs-plain",
+                            &ms_shader.container,
+                            &emu_meta,
+                            ps_dxil,
+                            || {
+                                let mut vs = emit::translate_mesh_vertex(&ms_shader.container, &emu_meta, ps_dxil)
+                                    .map_err(|e| format!("vertex form: {e}"))?;
+                                if !mesh_fast_interface_matches(&ms_translated.host, &vs) {
+                                    return Err("vertex form's interface differs".to_owned());
+                                }
+                                validate_mesh_dxil(&mut vs.dxil)
+                                    .map_err(|e| format!("vertex form invalid: {e}"))?;
+                                Ok(vs.dxil)
+                            },
+                        ) {
+                            Ok(dxil) => (dxil, false),
+                            Err(e) => return no(&e),
+                        }
+                    }
                 };
                 let blend_enabled = (0..g.targets.NumRenderTargets.min(8) as usize).any(|i| {
                     let rt_idx = if g.blend.IndependentBlendEnable.as_bool() { i } else { 0 };
@@ -1038,13 +1076,23 @@ impl HostPipeline {
                     && crate::mesh_emu::batch_enabled()
                     && crate::mesh_emu::split_pool_enabled();
                 let compacted_cs = if want_compacted {
-                    emit::translate_mesh_indices_compacted(&ms_shader.container)
-                        .ok()
-                        .filter(compatible)
-                        .and_then(|mut cs| {
-                            validate_mesh_dxil(&mut cs.dxil).ok()?;
-                            Some(cs)
-                        })
+                    super::fast_cache::get_or_translate(
+                        "mesh-fast-cs-compacted",
+                        &ms_shader.container,
+                        &emu_meta,
+                        None,
+                        || {
+                            let mut cs = emit::translate_mesh_indices_compacted(&ms_shader.container)
+                                .map_err(|e| format!("compacted index form: {e}"))?;
+                            if !compatible(&cs) {
+                                return Err("compacted index form's interface differs".to_owned());
+                            }
+                            validate_mesh_dxil(&mut cs.dxil)
+                                .map_err(|e| format!("compacted index form invalid: {e}"))?;
+                            Ok(cs.dxil)
+                        },
+                    )
+                    .ok()
                 } else {
                     None
                 };
@@ -1052,27 +1100,51 @@ impl HostPipeline {
                 let minimal = if compacted {
                     compacted_cs
                 } else if indexed {
-                    emit::translate_mesh_indices_indexed(&ms_shader.container).ok()
-                        .filter(compatible)
-                        .and_then(|mut cs| {
-                            validate_mesh_dxil(&mut cs.dxil).ok()?;
-                            Some(cs)
-                        })
-                } else { None };
+                    super::fast_cache::get_or_translate(
+                        "mesh-fast-cs-indexed",
+                        &ms_shader.container,
+                        &emu_meta,
+                        None,
+                        || {
+                            let mut cs = emit::translate_mesh_indices_indexed(&ms_shader.container)
+                                .map_err(|e| format!("indexed index form: {e}"))?;
+                            if !compatible(&cs) {
+                                return Err("indexed index form's interface differs".to_owned());
+                            }
+                            validate_mesh_dxil(&mut cs.dxil)
+                                .map_err(|e| format!("indexed index form invalid: {e}"))?;
+                            Ok(cs.dxil)
+                        },
+                    )
+                    .ok()
+                } else {
+                    None
+                };
                 let indices_only = minimal.is_some();
-                let cs = match minimal {
-                    Some(cs) => cs,
+                let cs_dxil = match minimal {
+                    Some(dxil) => dxil,
                     None => {
-                        let mut cs = match emit::translate_mesh_index_only(&ms_shader.container) {
-                            Ok(cs) => cs,
-                            Err(e) => return no(&format!("index form: {e}")),
-                        };
-                        if !compatible(&cs) { return no("index form's interface differs"); }
-                        if let Err(e) = validate_mesh_dxil(&mut cs.dxil) { return no(&format!("index form invalid: {e}")); }
-                        cs
+                        match super::fast_cache::get_or_translate(
+                            "mesh-fast-cs-index-only",
+                            &ms_shader.container,
+                            &emu_meta,
+                            None,
+                            || {
+                                let mut cs = emit::translate_mesh_index_only(&ms_shader.container)
+                                    .map_err(|e| format!("index form: {e}"))?;
+                                if !compatible(&cs) {
+                                    return Err("index form's interface differs".to_owned());
+                                }
+                                validate_mesh_dxil(&mut cs.dxil)
+                                    .map_err(|e| format!("index form invalid: {e}"))?;
+                                Ok(cs.dxil)
+                            },
+                        ) {
+                            Ok(dxil) => dxil,
+                            Err(e) => return no(&e),
+                        }
                     }
                 };
-                if let Err(e) = validate_mesh_dxil(&mut vs.dxil) { return no(&format!("vertex form invalid: {e}")); }
                 let descriptor = |kind, register, visibility| D3D12_ROOT_PARAMETER1 {
                     ParameterType: kind,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1100,12 +1172,12 @@ impl HostPipeline {
                 let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: unsafe { std::mem::transmute_copy(&cs_root) },
                     CS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: cs.dxil.as_ptr().cast(),
-                        BytecodeLength: cs.dxil.len(),
+                        pShaderBytecode: cs_dxil.as_ptr().cast(),
+                        BytecodeLength: cs_dxil.len(),
                     },
                     ..Default::default()
                 };
-                let name = super::blobs::name("mesh-fast-cs", &cs_blob, &[&cs.dxil], "");
+                let name = super::blobs::name("mesh-fast-cs", &cs_blob, &[&cs_dxil], "");
                 let mut warmed_abort = false;
                 let cs_pso = match super::blobs::pipeline(&name, "mesh-fast-cs", |cached| unsafe {
                     host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
@@ -1157,8 +1229,8 @@ impl HostPipeline {
                 let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                     pRootSignature: unsafe { std::mem::transmute_copy(&gfx_root) },
                     VS: D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: vs.dxil.as_ptr().cast(),
-                        BytecodeLength: vs.dxil.len(),
+                        pShaderBytecode: vs_dxil.as_ptr().cast(),
+                        BytecodeLength: vs_dxil.len(),
                     },
                     PS: ps_code,
                     BlendState: host_blend(&g.blend, &g.targets),
@@ -1173,7 +1245,7 @@ impl HostPipeline {
                     SampleDesc: g.samples,
                     ..Default::default()
                 };
-                let name = super::blobs::name("mesh-fast-gfx", &gfx_blob, &[&vs.dxil, ps_dxil.unwrap_or(&[])], &state);
+                let name = super::blobs::name("mesh-fast-gfx", &gfx_blob, &[&vs_dxil, ps_dxil.unwrap_or(&[])], &state);
                 let gfx_pso = match super::blobs::pipeline(&name, "mesh-fast-gfx", |cached| unsafe {
                     host.device.CreateGraphicsPipelineState(&*with_cached(&gfx_desc, cached, |d, c| d.CachedPSO = c))
                 }) {
@@ -1189,10 +1261,17 @@ impl HostPipeline {
                     return None;
                 }
                 let (cs_pso, gfx_pso) = (cs_pso?, gfx_pso?);
-                tracing::info!(shader = %ms_shader.hash, indexed, indices_only, compacted, "mesh fast pipeline accepted");
+                let vs_matches_cs = bound.first().is_some_and(|vs_stage| {
+                    Arc::ptr_eq(&cs_stage.shader, &vs_stage.shader)
+                        && cs_stage.quad == vs_stage.quad
+                        && cs_stage.user_data == vs_stage.user_data
+                        && cs_stage.root_cbvs == vs_stage.root_cbvs
+                        && cs_stage.root_srvs == vs_stage.root_srvs
+                });
+                tracing::info!(shader = %ms_shader.hash, indexed, indices_only, compacted, vs_matches_cs, "mesh fast pipeline accepted");
                 Some(FastMeshPipeline {
                     cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
-                    gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed, indices_only, compacted,
+                    gfx_stages: bound, vs_matches_cs, gfx_srv_param, gfx_base_param, gfx_map_param, indexed, indices_only, compacted,
                     used: std::sync::atomic::AtomicBool::new(false),
                 })
             })();

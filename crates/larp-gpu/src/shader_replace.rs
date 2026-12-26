@@ -167,6 +167,57 @@ struct File {
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
     no_ray: Option<Box<File>>,
+    /// Precomputed BLAKE3 digest of this variant's bytes, views, heap flag and interface.
+    content_digest: [u8; 32],
+}
+
+impl File {
+    /// Computes `content_digest` for this file and all attached variants once at folder load.
+    fn compute_digests(&mut self) {
+        let mut h = blake3::Hasher::new();
+        h.update(&(self.bytes.len() as u64).to_le_bytes());
+        h.update(&self.bytes);
+        h.update(&[u8::from(self.heap)]);
+        h.update(&(self.views.len() as u64).to_le_bytes());
+        for v in &self.views {
+            h.update(&[v.k, v.slot, u8::from(v.positions)]);
+            h.update(&v.dword.to_le_bytes());
+        }
+        match &self.interface {
+            None => {
+                h.update(&[0]);
+            }
+            Some(iface) => {
+                h.update(&[1, u8::from(iface.strides)]);
+                match iface.group_base {
+                    None => {
+                        h.update(&[0]);
+                    }
+                    Some(g) => {
+                        h.update(&[1]);
+                        h.update(&g.to_le_bytes());
+                    }
+                }
+                h.update(&(iface.samplers.len() as u64).to_le_bytes());
+                for (words, compare) in &iface.samplers {
+                    for w in words {
+                        h.update(&w.to_le_bytes());
+                    }
+                    h.update(&[u8::from(*compare)]);
+                }
+            }
+        }
+        self.content_digest = *h.finalize().as_bytes();
+        if let Some(w) = self.wide.as_deref_mut() {
+            w.compute_digests();
+        }
+        if let Some(o) = self.od.as_deref_mut() {
+            o.compute_digests();
+        }
+        if let Some(nr) = self.no_ray.as_deref_mut() {
+            nr.compute_digests();
+        }
+    }
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -186,9 +237,11 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 /// ([`folder_identity`]).
 static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 
-/// What identifies the replacements this run uses, for the pipelines' warm
-/// manifest (`pipeline::manifest`): whether they are switched off, whether
-/// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
+/// What identifies the replacements this run uses, for diagnostics or legacy
+/// callers: whether they are switched off, whether and why the folder was not
+/// read, and what it holds ([`READ_IDENTITY`]). The warm manifest now tracks
+/// replacements per pipeline via [`pipeline_digest`].
+#[allow(dead_code)]
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&[u8::from(switched_off())]);
@@ -409,6 +462,61 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage)
         .and_then(|file| pick_rt_variant(file, larp_shader::emit::sites::missed()))
         .and_then(|f| pick_heap_variant(hash, stage, f))
+}
+
+/// 16-byte digest of the active shader replacements for a pipeline's `(stage, hash)`
+/// pairs, for per-entry warm manifest validation (`pipeline::manifest`).
+/// Returns `[0u8; 16]` in O(1) without hashing when none of the pipeline's shaders
+/// has an active replacement (the ~99% common case).
+pub(crate) fn pipeline_digest<'a>(shaders: impl IntoIterator<Item = (&'a str, &'a str)>) -> [u8; 16] {
+    let Some(Ok(map)) = FOLDER.get() else {
+        return [0u8; 16];
+    };
+    if map.is_empty() {
+        return [0u8; 16];
+    }
+    let missed = larp_shader::emit::sites::missed();
+    let mut hasher: Option<blake3::Hasher> = None;
+    for (stage, hash) in shaders {
+        let Some(stage_name) = STAGES.iter().find(|s| s.0 == stage).map(|s| s.0) else {
+            continue;
+        };
+        let Some(rhash) = ReplacementHash::parse(hash) else {
+            continue;
+        };
+        let Some(base) = map.get(&(rhash, stage_name)) else {
+            continue;
+        };
+        let Some(active) = pick_rt_variant(base, missed).and_then(|f| pick_heap_variant(hash, stage_name, f)) else {
+            continue;
+        };
+        let h = hasher.get_or_insert_with(blake3::Hasher::new);
+        h.update(stage_name.as_bytes());
+        h.update(&[0]);
+        h.update(hash.as_bytes());
+        h.update(&[0]);
+        h.update(&active.content_digest);
+        // Include any `-Od` sidecar digest (active selection also depends on driver/blackwell
+        // in the manifest's global identity).
+        if let Some(od) = active.od.as_deref() {
+            h.update(&[1]);
+            h.update(&od.content_digest);
+        } else {
+            h.update(&[0]);
+        }
+    }
+    match hasher {
+        None => [0u8; 16],
+        Some(h) => {
+            let mut out = [0u8; 16];
+            out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+            // Avoid colliding with the all-zero "no replacement active" sentinel.
+            if out == [0u8; 16] {
+                out[0] = 1;
+            }
+            out
+        }
+    }
 }
 
 /// Reads the folder, once. Called at the start of `larp run` and
@@ -734,6 +842,7 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             .map(Box::new);
             file.od = Some(Box::new(od));
         }
+        file.compute_digests();
     }
 }
 
@@ -948,6 +1057,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         no_ray: None,
+        content_digest: [0u8; 32],
     };
     Ok(((hash, stage), file))
 }
@@ -1545,6 +1655,7 @@ mod tests {
             wide: None,
             od: None,
             no_ray: None,
+            content_digest: [0u8; 32],
         };
         let mut base = make(true);
         assert!(std::ptr::eq(pick_rt_variant(&base, false).unwrap(), &base));

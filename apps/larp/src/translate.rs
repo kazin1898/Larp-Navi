@@ -182,11 +182,28 @@ pub fn run(
     if let Some(n) = host_max_wave_from_env(std::env::var("LARP_HOST_MAX_WAVE").ok().as_deref()) {
         larp_shader::emit::set_host_max_wave(n);
     }
-    let nvidia = std::env::var("LARP_HOST_NVIDIA").ok().is_some_and(|v| {
-        let s = v.trim();
-        s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
-    });
+    let env_on = |name: &str| {
+        std::env::var(name).ok().is_some_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true")
+        })
+    };
+    let nvidia = env_on("LARP_HOST_NVIDIA");
     larp_shader::emit::set_host_nvidia(nvidia);
+    if env_on("LARP_HOST_AMD") {
+        larp_shader::emit::set_host_amd(true);
+    }
+    if env_on("LARP_HOST_NO_RT") {
+        larp_shader::emit::sites::set_host_no_rt(true);
+    }
+    if std::env::var("LARP_VIEW_HEAP").ok().is_some_and(|v| {
+        let s = v.trim();
+        s.eq_ignore_ascii_case("uncapped")
+            || s.eq_ignore_ascii_case("wide")
+            || s == "2097152"
+    }) {
+        larp_shader::emit::set_view_heap_limit((1 << 21) - 1);
+    }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
         Validator::load(dll.as_deref()).map_err(anyhow::Error::msg)?;

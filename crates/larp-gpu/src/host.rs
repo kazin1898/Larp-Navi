@@ -13863,6 +13863,7 @@ impl HostList {
     /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
     /// would collide, the arena draw/direct budget is full, or the batch
     /// reached its limit.
+    #[inline]
     pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
         let is_arena = item.arena_draw.is_some();
         let direct_need = if is_arena && item.direct_groups != 0 {

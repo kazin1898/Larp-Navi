@@ -851,19 +851,23 @@ fn same_gfx_bindings(a: &GfxBindings, b: &GfxBindings) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(a, b)| same_stage_bindings(a, b))
 }
 
-/// Inline container for the 0..2 graphics stages (usually 1 PS) of a batched mesh draw.
+/// Inline container for the 0..2 graphics stages (VS, or VS + PS) of a batched mesh draw.
+/// Keeping 2 stages inline avoids a heap `Vec` allocation on every FastMesh draw with a PS.
 #[derive(Clone)]
 pub(crate) enum GfxBindings {
     Zero,
     One(ResolvedStage),
+    Two([ResolvedStage; 2]),
     Many(Vec<ResolvedStage>),
 }
 
 impl GfxBindings {
+    #[inline]
     pub(crate) fn push(&mut self, stage: ResolvedStage) {
         match std::mem::replace(self, Self::Zero) {
             Self::Zero => *self = Self::One(stage),
-            Self::One(first) => *self = Self::Many(vec![first, stage]),
+            Self::One(first) => *self = Self::Two([first, stage]),
+            Self::Two([a, b]) => *self = Self::Many(vec![a, b, stage]),
             Self::Many(mut v) => {
                 v.push(stage);
                 *self = Self::Many(v);
@@ -871,10 +875,12 @@ impl GfxBindings {
         }
     }
 
+    #[inline]
     pub(crate) fn as_slice(&self) -> &[ResolvedStage] {
         match self {
             Self::Zero => &[],
             Self::One(s) => std::slice::from_ref(s),
+            Self::Two(pair) => pair.as_slice(),
             Self::Many(v) => v.as_slice(),
         }
     }

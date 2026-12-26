@@ -219,10 +219,12 @@ impl Pending {
         let guarded = keep_drawn || keep_quad || world;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
+        let replace_digest = self.replace_digest();
         // A pipeline made only for its blob, whose blob the warm manifest
-        // names and is on disk, is passed over without being described
-        // (`super::manifest`): no translation, no root signature.
-        let expected = if warming { super::manifest::expected(&self.key) } else { None };
+        // names (matching its per-pipeline replacement digest) and is on disk,
+        // is passed over without being described (`super::manifest`): no
+        // translation, no root signature.
+        let expected = if warming { super::manifest::expected(&self.key, &replace_digest) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
@@ -243,7 +245,7 @@ impl Pending {
                     _ => true,
                 };
                 if made.is_some() || passed {
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(&self.key, name, replace_digest, super::samplers::take_run_own());
                 } else if !checked {
                     super::manifest::forget(&self.key);
                 }
@@ -255,7 +257,7 @@ impl Pending {
                 let made = host();
                 if made.is_some() {
                     let name = super::blobs::take_last_name();
-                    super::manifest::note(&self.key, name, super::samplers::take_run_own());
+                    super::manifest::note(&self.key, name, replace_digest, super::samplers::take_run_own());
                 }
                 made
             },
@@ -324,6 +326,16 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Whether this compute pipeline is a `CS_RaytracingResolve` variant.
+    fn is_raytracing_resolve(&self) -> bool {
+        self.computes() && self.shaders.iter().any(|s| s.raytracing_resolve)
+    }
+
+    /// Per-pipeline active replacement digest for granular warm manifest validation.
+    fn replace_digest(&self) -> [u8; 16] {
+        crate::shader_replace::pipeline_digest(self.shaders.iter().map(|s| (s.stage, s.hash.as_str())))
     }
 
     /// What the host driver compiles for it, one key per shader ([`Queue::pop`]):
@@ -1019,9 +1031,24 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
         }
-        if !p.computes() {
-            // The next start keeps it resident once made ([`drawn_before`]).
-            super::created::note_drawn(&p.key);
+        // Record both graphics and compute pipelines asked at runtime so
+        // future startups prioritize previously-dispatched compute shaders
+        // and keep drawn graphics resident (`drawn_before`).
+        super::created::note_drawn(&p.key);
+        if p.computes() {
+            COMPUTE_ASKED.fetch_add(1, Ordering::Relaxed);
+            if p.is_raytracing_resolve() {
+                let n = RR_ASKED.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 {
+                    tracing::info!(
+                        count = n,
+                        frame,
+                        pipeline = %p.key,
+                        shaders = ?p.shaders,
+                        "pipelines: CS_RaytracingResolve compute pipeline requested at runtime"
+                    );
+                }
+            }
         }
     }
     if p.made.get().is_none() {
@@ -2176,6 +2203,9 @@ fn progress() {
                         shader_cache_hits,
                         shader_cache_misses,
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
+                        compute_asked = COMPUTE_ASKED.load(Ordering::Relaxed),
+                        rr_asked = RR_ASKED.load(Ordering::Relaxed),
+                        rr_deferred = RR_DEFERRED.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
                     if quad_prewarm() {
@@ -2326,13 +2356,33 @@ const MAKING: u8 = 3;
 /// 22,882 pipelines left 441 such starts at 64, 4 at 256).
 const GRAPHICS_SCAN: usize = 256;
 
+/// Compute pipelines asked at runtime (first ask per pipeline),
+/// `CS_RaytracingResolve` pipelines asked at runtime, and `CS_RaytracingResolve`
+/// pipelines deferred behind graphics on non-RT AMD hosts.
+static COMPUTE_ASKED: AtomicU64 = AtomicU64::new(0);
+static RR_ASKED: AtomicU64 = AtomicU64::new(0);
+static RR_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+/// Whether never-requested `CS_RaytracingResolve` compute pipelines are placed
+/// behind graphics in the preload queue (AMD without hardware RT: lets graphics
+/// begin in ~2-3 min instead of stalling ~17 min behind 1,000 RR compiles).
+fn defer_unasked_rr() -> bool {
+    amd_host() && larp_shader::emit::sites::missed()
+}
+
 struct Queue {
+    /// Previously-dispatched compute pipelines (ahead of unasked compute).
+    used_compute_queued: VecDeque<Arc<Pending>>,
     /// Compute pipelines, made ahead of the graphics variants: the slowest
     /// to make start with every worker free, not as the last few. (Each
     /// lane in the order queued: largest shaders first took a quarter
     /// longer, 2,164 s against 1,731 s for the whole set made anew.)
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
+    /// Never-requested `CS_RaytracingResolve` compute pipelines on AMD non-RT
+    /// hosts, compiled after graphics so live play & graphics warmup do not
+    /// stall ~17 min behind them (any live request still jumps to `requested`).
+    deferred_rr: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
@@ -2345,8 +2395,10 @@ struct Queue {
 impl Queue {
     const fn new() -> Self {
         Self {
+            used_compute_queued: VecDeque::new(),
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
+            deferred_rr: VecDeque::new(),
             requested: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
@@ -2361,6 +2413,16 @@ impl Queue {
     /// Queues a pipeline, or puts a queued one among those asked for.
     /// Returns whether it is new to the queue, or `None` if nothing changed.
     fn push(&mut self, p: &Arc<Pending>, priority: u8) -> Option<bool> {
+        self.push_with(p, priority, defer_unasked_rr(), drawn_before(&p.key))
+    }
+
+    fn push_with(
+        &mut self,
+        p: &Arc<Pending>,
+        priority: u8,
+        defer_rr: bool,
+        used_before: bool,
+    ) -> Option<bool> {
         let prev = p.queue_state.load(Ordering::Relaxed);
         if prev >= priority {
             return None;
@@ -2369,7 +2431,14 @@ impl Queue {
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
         } else if p.computes() {
-            self.compute_queued.push_back(p.clone());
+            if used_before {
+                self.used_compute_queued.push_back(p.clone());
+            } else if defer_rr && p.is_raytracing_resolve() {
+                RR_DEFERRED.fetch_add(1, Ordering::Relaxed);
+                self.deferred_rr.push_back(p.clone());
+            } else {
+                self.compute_queued.push_back(p.clone());
+            }
         } else {
             self.queued.push_back(p.clone());
         }
@@ -2386,10 +2455,18 @@ impl Queue {
         // A queued entry can have been asked for since, and claimed.
         let p = requested
             .or_else(|| {
+                std::iter::from_fn(|| self.used_compute_queued.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })
+            .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
             })
-            .or_else(|| self.pop_graphics())?;
+            .or_else(|| self.pop_graphics())
+            .or_else(|| {
+                std::iter::from_fn(|| self.deferred_rr.pop_front())
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
+            })?;
         for key in p.stage_keys() {
             if self.started.insert(key) {
                 self.compiling.push((worker, key));
@@ -3870,10 +3947,15 @@ mod tests {
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {
+        pending_rr(stage, name, false)
+    }
+
+    fn pending_rr(stage: &'static str, name: &str, raytracing_resolve: bool) -> Arc<Pending> {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
             ambient: None,
+            raytracing_resolve,
             cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
@@ -3901,12 +3983,40 @@ mod tests {
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
     }
 
+    #[test]
+    fn queue_defers_unasked_raytracing_resolve_behind_graphics_and_prioritizes_used_compute() {
+        let mut queue = Queue::new();
+        let rr_unasked = pending_rr("compute", "rr_unasked", true);
+        let rr_asked = pending_rr("compute", "rr_asked", true);
+        let rr_used = pending_rr("compute", "rr_used", true);
+        let c_normal = pending("compute", "c_normal");
+        let c_used = pending("compute", "c_used");
+        let gfx = pending("vertex", "gfx");
+
+        // Defer unasked RR (AMD non-RT): order must be
+        // requested -> used_compute -> normal_compute -> graphics -> deferred_rr.
+        assert_eq!(queue.push_with(&rr_unasked, QUEUED, true, false), Some(true));
+        assert_eq!(queue.push_with(&rr_asked, QUEUED, true, false), Some(true));
+        assert_eq!(queue.push_with(&gfx, QUEUED, true, false), Some(true));
+        assert_eq!(queue.push_with(&c_normal, QUEUED, true, false), Some(true));
+        assert_eq!(queue.push_with(&c_used, QUEUED, true, true), Some(true));
+        assert_eq!(queue.push_with(&rr_used, QUEUED, true, true), Some(true));
+        // A live request on a previously deferred RR must jump to the front.
+        assert_eq!(queue.push_with(&rr_asked, REQUESTED, true, false), Some(false));
+
+        assert_eq!(
+            drained(&mut queue),
+            ["rr_asked", "c_used", "rr_used", "c_normal", "gfx", "rr_unasked"]
+        );
+    }
+
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {
         Arc::new(Shader {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
             ambient: None,
+            raytracing_resolve: false,
             cull: false,
             translated: OnceLock::new(),
             quad: OnceLock::new(),

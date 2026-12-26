@@ -63,6 +63,8 @@ pub(crate) struct Shader {
     /// Role of this compute shader in the non-RT ambient lighting fallback
     /// (`crate::ambient`), detected via its embedded debug PDB name.
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// True for `CS_RaytracingResolve` compute shaders (detected via embedded PDB name).
+    pub(crate) raytracing_resolve: bool,
     /// True for culling/depth-pyramid shaders that must never be skipped or dropped.
     pub(crate) cull: bool,
     container: Arc<[u8]>,
@@ -115,6 +117,10 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                raytracing_resolve: stage == "compute"
+                    && bytes
+                        .windows(b"CS_RaytracingResolve".len())
+                        .any(|w| w == b"CS_RaytracingResolve"),
                 cull: crate::cullfirst::on() && crate::cullfirst::of_container(stage, bytes),
                 container: Arc::from(bytes),
                 translated: OnceLock::new(),
@@ -495,6 +501,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         ambient: None,
+        raytracing_resolve: false,
         cull: false,
         container: Arc::from([]),
         translated,
@@ -1140,6 +1147,7 @@ static FUNCTIONS: Table<24> = {
 mod blobs;
 pub(crate) use blobs::{WindowsIdentity, set_windows_identity};
 mod created;
+mod fast_cache;
 pub(crate) mod host;
 mod known;
 mod make;

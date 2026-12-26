@@ -628,6 +628,9 @@ pub(crate) struct State {
     /// Last `(list.id(), cs_pso_raw, gfx_pso_raw)` whose emulated mesh PSO/roots
     /// were registered with `list.keep(...)` and `list.used_pipeline(...)`.
     mesh_emu_kept: (u64, usize, usize),
+    /// Last `list.id()` for which the fed-heap `Shadow` has already been held via
+    /// `heapfeed::copy_holding` + `refresh` (avoids ~40-43k redundant holds/frame).
+    fed_heap_held_list: u64,
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -3110,6 +3113,7 @@ impl State {
             host_heaps,
             mesh_emu_flush_gen,
             mesh_emu_kept,
+            fed_heap_held_list,
             heap_tables,
             dynamic,
             held,
@@ -3188,6 +3192,7 @@ impl State {
         *host_heaps = [0; 2];
         *mesh_emu_flush_gen = (0, 0);
         *mesh_emu_kept = (0, 0, 0);
+        *fed_heap_held_list = 0;
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -7386,7 +7391,16 @@ impl State {
             return false;
         };
         let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
-        for stage in &fast.gfx_stages {
+        // A1: FastMesh VS and CS run the exact same mesh program with identical
+        // root parameter layout (`fast.vs_matches_cs`): reuse `cs_binding` for
+        // `gfx_stages[0]` instead of resolving the mesh program twice per draw.
+        let gfx_stages_to_resolve = if fast.vs_matches_cs && !fast.gfx_stages.is_empty() {
+            gfx_bindings.push(cs_binding.clone());
+            &fast.gfx_stages[1..]
+        } else {
+            &fast.gfx_stages[..]
+        };
+        for stage in gfx_stages_to_resolve {
             let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
                 return false;
             };
@@ -8613,7 +8627,7 @@ impl State {
                 };
                 let entry = match decoded {
                     Some(crate::descriptor::DecodedRecord::Staged(ref r))
-                        if let Some(word) = bytes_word_of(list, host, r) =>
+                        if let Some(word) = bytes_word_of_cached(list, &mut self.fed_heap_held_list, host, r) =>
                     {
                         built.bytes.push(slot);
                         Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
@@ -8732,12 +8746,14 @@ impl State {
         }
         // The work owed by the entries this stage reads: those it names,
         // then those the bind selects beside them.
+        let is_transient_table = matches!(described, Described::Transient(_));
         let mut worked = 0;
         let mut work = |state: &mut Self, built: &mut Built, k: u32| {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
+            let cached_raw = if is_transient_table { built.records[i] } else { None };
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), cached_raw, entry_kind(e)) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.owed -= 1;
                 built.owing[k as usize / 64] &= !(1 << (k % 64));
@@ -8838,6 +8854,7 @@ impl State {
         title: Option<u32>,
         word: u32,
         handle: u64,
+        cached_raw: Option<[u64; 4]>,
         kind: ResourceType,
     ) -> Option<Lasts> {
         use crate::descriptor::stage;
@@ -8849,7 +8866,13 @@ impl State {
         } else {
             None
         };
-        let (_, decoded) = crate::descriptor::read_entry_record(handle);
+        // A4: transient tables are immutable once filled on this thread, so
+        // decode directly from `built.records[i]` without re-reading via seqlock.
+        // Persistent tables pass `None` and keep the seqlock read.
+        let decoded = match cached_raw {
+            Some(raw) => crate::descriptor::decode_entry_words(raw),
+            None => crate::descriptor::read_entry_record(handle).1,
+        };
         if let Some(slot) = slot
             && let Some(crate::descriptor::DecodedRecord::Staged(ref r)) = decoded
             && let Some(n) = stage::numbered(slot)
@@ -10528,6 +10551,31 @@ fn entry_kind(entry: u32) -> ResourceType {
 /// stands while the list does. None for any other record, and for bytes the
 /// heap view does not show on 16 bytes (or with no heap view): that entry
 /// is a view like any other.
+#[inline]
+fn bytes_word_of_cached(
+    list: &HostList,
+    fed_heap_held_list: &mut u64,
+    host: &crate::descriptor::host::HostHeap,
+    r: &crate::descriptor::Record,
+) -> Option<u32> {
+    let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
+    let units = host.heap_view(at, len)?;
+    let list_id = list.id();
+    #[cfg(feature = "diagnostics")]
+    let need_hold = *fed_heap_held_list != list_id || crate::heapfeed::check_on();
+    #[cfg(not(feature = "diagnostics"))]
+    let need_hold = *fed_heap_held_list != list_id;
+    if need_hold {
+        let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
+        copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
+        *fed_heap_held_list = list_id;
+    } else if !crate::heapfeed::holds(at, u64::from(len)) {
+        return None;
+    }
+    Some(larp_shader::emit::BYTES_IN_HEAP | units)
+}
+
+#[cfg(feature = "diagnostics")]
 #[inline]
 fn bytes_word_of(list: &HostList, host: &crate::descriptor::host::HostHeap, r: &crate::descriptor::Record) -> Option<u32> {
     let (at, len) = crate::descriptor::stage::carried_bytes(r)?;
