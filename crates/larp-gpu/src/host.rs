@@ -74,6 +74,9 @@ pub(crate) struct Host {
     /// The last value signalled on each queue's fence, behind the
     /// submission lock.
     submitted: Mutex<[u64; 2]>,
+    /// Per host heap, the last present epoch and span generation attached by
+    /// `attach_heap_views` (`A2+C1`), keyed by `HostHeap` address.
+    heap_gates: Mutex<FastMap<usize, HeapGate>>,
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
     signalled: [std::sync::atomic::AtomicU64; 2],
@@ -3516,6 +3519,7 @@ fn create() -> windows::core::Result<Host> {
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
+            heap_gates: Mutex::new(FastMap::default()),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             mesh_emu_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             ambient_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -5806,6 +5810,62 @@ enum Step {
     Exact(std::sync::Arc<crate::shadow::Shadow>, usize, usize, Ask),
 }
 
+/// Per-host-heap submit gate for `A2+C1` (`attach_heap_views`).
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct HeapGate {
+    epoch: u64,
+    attached_gen: u64,
+}
+
+/// Pure epoch/delta attachment rule for `A2+C1`: returns `Some(min_gen)` when
+/// spans with `span.gen > min_gen` must be attached (`min_gen == 0` = full set),
+/// or `None` when nothing new is owed for this list.
+fn plan_heap_attach(gate: &mut HeapGate, epoch: u64, claimant: bool, ready_newest: u64) -> Option<u64> {
+    let stamp = epoch.saturating_add(1);
+    let first_of_epoch = gate.epoch < stamp;
+    let prev_gen = gate.attached_gen;
+    gate.epoch = gate.epoch.max(stamp);
+    gate.attached_gen = gate.attached_gen.max(ready_newest);
+    if first_of_epoch || claimant {
+        Some(0)
+    } else if ready_newest > prev_gen {
+        Some(prev_gen)
+    } else {
+        None
+    }
+}
+
+/// Recording-time placeholder for `A2+C1` heap buffer view refreshes on a `HostList`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeapMark {
+    host: usize,
+    at: usize,
+    claimant: bool,
+    spliced: usize,
+}
+
+/// Applies a splice of `new_steps` at `marks[idx]` inside `copies`, updating
+/// `marks[idx].spliced` and shifting `at` on any later marks on the same list.
+fn splice_heap_mark<T>(copies: &mut Vec<T>, marks: &mut [HeapMark], idx: usize, new_steps: Vec<T>) {
+    let mark = marks[idx];
+    let start = mark.at.min(copies.len());
+    let end = (start + mark.spliced).min(copies.len());
+    let new_len = new_steps.len();
+    copies.splice(start..end, new_steps);
+    let delta = new_len as isize - (end - start) as isize;
+    marks[idx].spliced = new_len;
+    for later in &mut marks[idx + 1..] {
+        later.at = later.at.saturating_add_signed(delta);
+    }
+}
+
+/// Removes any submit-side epoch gate for a destroyed `HostHeap` (`draw::forget_heap_at`).
+pub(crate) fn forget_heap_gate(host_ptr: usize) {
+    if let Some(h) = host() {
+        h.heap_gates.lock().unwrap_or_else(|e| e.into_inner()).remove(&host_ptr);
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -5813,6 +5873,8 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Submit-time heap-view refresh splice points (`A2+C1`).
+    heap_marks: Vec<HeapMark>,
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
@@ -5928,6 +5990,7 @@ impl Deferred {
     fn clear(&mut self) {
         let Deferred {
             copies,
+            heap_marks,
             uploads,
             upload_bytes,
             kept,
@@ -5979,6 +6042,7 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
+        heap_marks.clear();
         uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
@@ -12544,6 +12608,69 @@ impl Host {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
 
+    /// Attaches resolved `A2+C1` heap-view refresh steps to marked lists under
+    /// `submitted`, ahead of `plan_card_order` and `late_blocked`.
+    fn attach_heap_views(&self, runs: &[&HostList], ready: &[crate::draw::HeapReady], epoch: u64) {
+        let mut gates = self.heap_gates.lock().unwrap_or_else(|e| e.into_inner());
+        for &run in runs {
+            let marks: Vec<HeapMark> = run.deferred().heap_marks.clone();
+            if marks.is_empty() {
+                continue;
+            }
+            let mut replacements: Vec<(
+                usize,
+                Option<Vec<Step>>,
+                Option<std::sync::Arc<[(std::sync::Arc<crate::shadow::Shadow>, u64, u64, u64)]>>,
+            )> = Vec::with_capacity(marks.len());
+            for (idx, mark) in marks.iter().enumerate() {
+                let Some(r) = ready.iter().find(|r| r.host == mark.host) else {
+                    continue;
+                };
+                let gate = gates.entry(mark.host).or_default();
+                let min_gen = plan_heap_attach(gate, epoch, mark.claimant, r.newest);
+                if let Some(min_gen) = min_gen {
+                    let mut steps = Vec::new();
+                    for (shadow, from, to, span_gen) in r.spans.iter() {
+                        if min_gen != 0 && *span_gen <= min_gen {
+                            continue;
+                        }
+                        let len = to.saturating_sub(*from);
+                        if shadow.only_held() {
+                            shadow.owned_use(run, *from, len, Ask::sized(Who::HeapViews, len));
+                        } else {
+                            let clamped = shadow.clamp_len(*from, len) as usize;
+                            steps.push(Step::Refresh(
+                                shadow.clone(),
+                                *from as usize,
+                                clamped,
+                                Ask::sized(Who::HeapViews, clamped as u64),
+                            ));
+                        }
+                    }
+                    replacements.push((idx, Some(steps), Some(r.spans.clone())));
+                } else {
+                    replacements.push((idx, None, Some(r.spans.clone())));
+                }
+            }
+            let mut deferred = run.deferred();
+            let mut held_any = false;
+            for (idx, maybe_steps, maybe_spans) in replacements {
+                if let Some(spans) = maybe_spans && !held_any {
+                    deferred.held.push(Box::new(spans));
+                    held_any = true;
+                }
+                let Some(steps) = maybe_steps else {
+                    continue;
+                };
+                if idx >= deferred.heap_marks.len() {
+                    continue;
+                }
+                let Deferred { copies, heap_marks, .. } = &mut *deferred;
+                splice_heap_mark(copies, heap_marks, idx, steps);
+            }
+        }
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
@@ -12566,6 +12693,14 @@ impl Host {
         let _zones = crate::submitzones::submission();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(late);
+        // A2+C1: Resolve incremental heap-view changes *before* entering the
+        // submit guard or acquiring `submitted` (invariant #1: never take
+        // `HEAP_PICKS` under `submitted`).
+        let heap_ready = if crate::draw::heap_views_submit() {
+            crate::draw::heap_views_ready(runs)
+        } else {
+            Vec::new()
+        };
         crate::submitzones::to(crate::submitzones::Place::Lock);
         let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
@@ -12577,6 +12712,9 @@ impl Host {
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        if !heap_ready.is_empty() {
+            self.attach_heap_views(runs, &heap_ready, crate::queue::presented());
+        }
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
@@ -16241,6 +16379,29 @@ impl HostList {
     /// ([`HostList::hold`]), among the objects' own ([`HostList::keep`]).
     pub(crate) fn first(&self, id: usize) -> bool {
         self.deferred().kept_ids.insert(id)
+    }
+
+    /// Marks this list as reading heap-indexed buffer views from `host` (`A2+C1`),
+    /// recording the current position in `copies` so submit-time refresh steps
+    /// splice in ahead of later title copies.
+    pub(crate) fn mark_heap_views(&self, host: usize, claimant: bool) {
+        let mut deferred = self.deferred();
+        if let Some(existing) = deferred.heap_marks.iter_mut().find(|m| m.host == host) {
+            existing.claimant |= claimant;
+            return;
+        }
+        let at = deferred.copies.len();
+        deferred.heap_marks.push(HeapMark { host, at, claimant, spliced: 0 });
+    }
+
+    /// Appends any distinct marked `HostHeap` pointers on this list into `out`.
+    pub(crate) fn marked_heap_hosts(&self, out: &mut Vec<usize>) {
+        let deferred = self.deferred();
+        for m in &deferred.heap_marks {
+            if !out.contains(&m.host) {
+                out.push(m.host);
+            }
+        }
     }
 
     /// Keeps `thing` until the list is reset (after it has run, or without
@@ -23116,5 +23277,70 @@ mod mips_retire_batch_tests {
         let (empty, empty_bytes) = dedup_buffers_by_key(Vec::<Buf>::new(), |b| b.ptr, |b| b.bytes);
         assert!(empty.is_empty());
         assert_eq!(empty_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod heap_views_submit_tests {
+    use super::{HeapGate, HeapMark, plan_heap_attach, splice_heap_mark};
+
+    #[test]
+    fn first_marked_submission_gets_spans_even_when_claimant_is_later() {
+        let mut gate = HeapGate::default();
+        // Non-claimant list A submits first in epoch 10: must attach full set (`Some(0)`).
+        assert_eq!(plan_heap_attach(&mut gate, 10, false, 5), Some(0));
+        // Second non-claimant list with no newer gen: nothing owed (`None`).
+        assert_eq!(plan_heap_attach(&mut gate, 10, false, 5), None);
+    }
+
+    #[test]
+    fn claimant_in_later_submission_refreshes_again() {
+        let mut gate = HeapGate::default();
+        assert_eq!(plan_heap_attach(&mut gate, 10, false, 5), Some(0));
+        // Later claimant list B in the same epoch refreshes full set again (`Some(0)`).
+        assert_eq!(plan_heap_attach(&mut gate, 10, true, 5), Some(0));
+    }
+
+    #[test]
+    fn slot_written_after_prewarm_attaches_only_delta_on_non_claimant() {
+        let mut gate = HeapGate::default();
+        assert_eq!(plan_heap_attach(&mut gate, 10, false, 5), Some(0));
+        // New span resolved at gen 7 before a later non-claimant list submits:
+        // returns `Some(5)` so only spans with `gen > 5` attach.
+        assert_eq!(plan_heap_attach(&mut gate, 10, false, 7), Some(5));
+        assert_eq!(plan_heap_attach(&mut gate, 10, false, 7), None);
+    }
+
+    #[test]
+    fn discarded_claimant_does_not_consume_epoch() {
+        // Claimant list recorded for epoch 10 is reset/never submitted; `gate` is
+        // untouched until actual submission, so the next marked list in epoch 10
+        // still sees `first_of_epoch == true` and refreshes the full set.
+        let mut gate = HeapGate::default();
+        assert_eq!(plan_heap_attach(&mut gate, 10, false, 3), Some(0));
+        // Next epoch 11 also triggers full attach.
+        assert_eq!(plan_heap_attach(&mut gate, 11, false, 3), Some(0));
+    }
+
+    #[test]
+    fn mark_keeps_position_between_title_copies_and_resubmit_does_not_grow() {
+        let mut copies = vec!["before", "after1", "after2"];
+        let mut marks = vec![
+            HeapMark { host: 1, at: 1, claimant: false, spliced: 0 },
+            HeapMark { host: 2, at: 2, claimant: false, spliced: 0 },
+        ];
+        splice_heap_mark(&mut copies, &mut marks, 0, vec!["h1_a", "h1_b"]);
+        assert_eq!(copies, vec!["before", "h1_a", "h1_b", "after1", "after2"]);
+        assert_eq!(marks[0].spliced, 2);
+        assert_eq!(marks[1].at, 4);
+
+        splice_heap_mark(&mut copies, &mut marks, 1, vec!["h2_a"]);
+        assert_eq!(copies, vec!["before", "h1_a", "h1_b", "after1", "h2_a", "after2"]);
+
+        // Resubmitting without reset replaces the previous slice cleanly (no growth).
+        splice_heap_mark(&mut copies, &mut marks, 0, vec!["h1_new"]);
+        assert_eq!(copies, vec!["before", "h1_new", "after1", "h2_a", "after2"]);
+        assert_eq!(marks[0].spliced, 1);
+        assert_eq!(marks[1].at, 3);
     }
 }
