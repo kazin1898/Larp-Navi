@@ -515,11 +515,6 @@ struct Op {
     heap: Option<(ID3D12Heap, u32)>,
 }
 
-/// Whether any new chunk mappings or dead reserved buffers await [`send`] right now.
-pub(crate) fn has_immediate() -> bool {
-    HAS_IMMEDIATE.load(Ordering::Acquire)
-}
-
 /// Whether any reserved-buffer chunk mappings, dead buffers, or due idle
 /// unmappings await [`send`]. Lock-free so callers do not flush `PreGraphics`
 /// or lock `SPARSE` when idle chunks have not reached their timeout yet.

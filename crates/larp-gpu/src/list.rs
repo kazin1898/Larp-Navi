@@ -1518,14 +1518,12 @@ extern "system" fn close(this: This) -> HRESULT {
             && !host.ends_at_write()
             && !host.released()
             && crate::host::late()
-            && !host.mesh_emu_used()
-            && host.draw_count() < 64
         {
             // Defer `ID3D12GraphicsCommandList::Close()` until submission-time
-            // coalescing (`list::merged::coalesce_queued`) only for small
-            // graphics lists; heavy / mesh-emulated lists close directly on
-            // the parallel recording workers so the serial submit thread does
-            // not shoulder their AMD PM4 command-buffer finalization.
+            // coalescing (`list::merged::coalesce_queued`) so trailing light
+            // barrier/clear/copy lists are absorbed straight into this heavy
+            // list instead of becoming separate command lists (and so AMD
+            // `Close()` does not extend the subrender workers' critical path).
             host.prepare_close();
         } else {
             host.close();

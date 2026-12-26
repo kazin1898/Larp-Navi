@@ -331,11 +331,6 @@ fn copies_queue() -> std::sync::MutexGuard<'static, CopyQueue> {
     COPIES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Lock-free check for whether any piece uploads are waiting in [`COPIES`].
-pub(crate) fn has_copies() -> bool {
-    HAS_COPIES.load(Ordering::Acquire)
-}
-
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<Arc<Shadow>>>> = RwLock::new(Vec::new());
