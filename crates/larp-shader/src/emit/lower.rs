@@ -14101,12 +14101,14 @@ impl<'a> Lower<'a> {
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
-                    let q = if (host_nvidia() || rdna_float_bits() != 0) && (2..=17).contains(&w) {
-                        // On fused-FMA hosts (NVIDIA FFMA / AMD RDNA v_fma_f32),
-                        // IEEE FMA is odd-symmetric: `fma(float(s), hi, float(s) * lo)`
+                    let q = if host_nvidia() && (2..=17).contains(&w) {
+                        // On NVIDIA (fused FFMA for DXIL `FMad`), IEEE FMA is
+                        // odd-symmetric: `fma(float(s), hi, float(s) * lo)`
                         // gives the exact nearest-even quotient for every `|s| < top`
-                        // in 3 ops with no abs/sign bit-twiddling (`at_top`/`at_bottom`
-                        // clamp `s >= top` to `+1.0` and `s <= -top` to `-1.0` below).
+                        // in 3 ops. Do NOT enable on AMD: `amdxc64` either folds
+                        // `fa*hi + fa*lo -> fa*hi` or emits unfused mul+add even
+                        // with `!dx.precise`, breaking 8/16-bit normalized codes
+                        // (RX 5500 XT hardware verified; GitHub #13 white tires).
                         let d = f64::from(top);
                         let inv = 1.0f64 / d;
                         let hi = inv as f32;
@@ -14202,12 +14204,15 @@ impl<'a> Lower<'a> {
     /// integer is not relied on: WARP rounds those above 2^31 otherwise.
     fn norm_quotient(&mut self, a: V, w: u32) -> V {
         let c = self.cur;
-        // On fused-FMA hosts (NVIDIA FFMA and AMD RDNA v_fma_f32 — RDNA has no
-        // unfused v_mad_f32), exact double-word FMA `fma(float(a), hi, float(a) * lo)`
-        // matches nearest-even IEEE-754 for every code `0 <= a < 2^w - 1` of every
-        // width `1 <= w <= 16` in 3 ops (verified exhaustively in `buffer_tests`;
-        // unfused hosts stay integer).
-        if (host_nvidia() || rdna_float_bits() != 0) && (1..=16).contains(&w) {
+        // On NVIDIA (fused FFMA for DXIL `FMad`), exact double-word FMA
+        // `fma(float(a), hi, float(a) * lo)` matches nearest-even IEEE-754 for
+        // every code `0 <= a < 2^w - 1` of every width `1 <= w <= 16` in 3 ops.
+        // Do NOT enable on AMD: `amdxc64` does not guarantee fused FMA for DXIL
+        // `FMad` (unprecise folds `fa*hi + fa*lo -> fa*hi`, failing 16-bit code
+        // 257 -> 256; precise emits unfused mul+add, failing 8-bit code 5 -> 4,
+        // verified on RX 5500 XT hardware — root cause of GitHub #13 white tires).
+        // AMD stays on the exact integer shift path below.
+        if host_nvidia() && (1..=16).contains(&w) {
             let d = f64::from((1u32 << w) - 1);
             let inv = 1.0f64 / d;
             let hi = inv as f32;
