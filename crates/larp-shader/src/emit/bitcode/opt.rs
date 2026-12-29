@@ -8002,7 +8002,7 @@ impl Module {
                 // `positive_finite * [-Inf, h2_finite]` (e.g. `p * log2(x)` for `x >= 0`)
                 // -> `[-Inf, max(l1 * h2, h1 * h2)]`, which `exp2` maps to a finite `[0, 2^hi]`.
                 (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
-                    if l1.is_finite() && h1.is_finite() && l1 > 0.0 && l2 == f64::NEG_INFINITY && h2.is_finite() =>
+                    if l1.is_finite() && h1.is_finite() && l1 >= MIN_NONZERO && l2 == f64::NEG_INFINITY && h2.is_finite() =>
                 {
                     let hi = (l1 * h2).max(h1 * h2);
                     if hi.is_finite() && hi.abs() <= MAX_BOUND {
@@ -8012,7 +8012,7 @@ impl Module {
                     }
                 }
                 (Fiv::Range(l1, h1), Fiv::Range(l2, h2))
-                    if l2.is_finite() && h2.is_finite() && l2 > 0.0 && l1 == f64::NEG_INFINITY && h1.is_finite() =>
+                    if l2.is_finite() && h2.is_finite() && l2 >= MIN_NONZERO && l1 == f64::NEG_INFINITY && h1.is_finite() =>
                 {
                     let hi = (l2 * h1).max(h2 * h1);
                     if hi.is_finite() && hi.abs() <= MAX_BOUND {
