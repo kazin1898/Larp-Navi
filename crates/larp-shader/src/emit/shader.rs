@@ -380,6 +380,9 @@ pub(crate) struct Shader {
     pub vertex_lanes: bool,
 }
 
+/// The program that sums up the exposure histogram (`fd46520032208bed`).
+const EXPOSURE_HISTOGRAM: u64 = 0xfd46_5200_3220_8bed;
+
 impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
@@ -1102,8 +1105,23 @@ impl Shader {
         self.m
             .set_rdna_legacy_mul(super::lower::rdna_float_bits() & 2 != 0);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
+        // The exposure histogram's outer loop as threads (`Module::expand_outer_loop`):
+        // one console wave, in one host wave of the same size.
+        let one_wave = self.mesh.is_none()
+            && self.host_threads() == Some([64, 1, 1])
+            && self.wave_size == Some(64)
+            && !self.wave_size_hint;
+        self.m.set_expand_outer_loop(
+            (super::lower::host_is_amd()
+                && super::by_hash::current_hash() == EXPOSURE_HISTOGRAM
+                && one_wave)
+                .then_some(64),
+        );
         if passes != 0 {
             self.m.optimise(passes);
+            if let Some(threads) = self.m.expanded_threads() {
+                self.threads = Some([threads, 1, 1]);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

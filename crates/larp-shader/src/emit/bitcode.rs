@@ -322,6 +322,10 @@ pub(crate) struct Module {
     precise: Option<(Md, HashSet<u32>)>,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
+    /// The lanes of the one wave whose outer loop [`Module::expand_outer_loop`]
+    /// is to make threads, and the threads of the group it made.
+    expand_lanes: Option<u32>,
+    expanded_threads: Option<u32>,
 }
 
 impl Module {
@@ -523,11 +527,17 @@ impl Module {
     /// a non-finite constant), traced up to `depth` hops through selects, phis,
     /// bitcasts, negations, and `fabs`.
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
+        self.may_be_non_finite_but(v, depth, &|_| false)
+    }
+
+    /// [`Self::may_be_non_finite`], leaving out the instructions `but` names.
+    pub(super) fn may_be_non_finite_but(&self, v: V, depth: u32, but: &dyn Fn(u32) -> bool) -> bool {
         match v {
             V::Const(_) => {
                 self.f32_value(v).is_some_and(|x| !x.is_finite())
                     || self.f16_bits(v).is_some_and(|b| (b & 0x7c00) == 0x7c00)
             }
+            V::Inst(idx) if but(idx) => false,
             V::Inst(idx) => {
                 let inst = &self.insts[idx as usize];
                 match &inst.op {
@@ -542,7 +552,7 @@ impl Module {
                                 Some(21 | 23 | 25) => true,
                                 // 6 = FAbs
                                 Some(6) if depth > 0 => {
-                                    args.get(1).is_some_and(|&a| self.may_be_non_finite(a, depth - 1))
+                                    args.get(1).is_some_and(|&a| self.may_be_non_finite_but(a, depth - 1, but))
                                 }
                                 _ => false,
                             }
@@ -555,17 +565,17 @@ impl Module {
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && self.f32_value(*a) == Some(0.0) =>
                     {
-                        self.may_be_non_finite(*b, depth - 1)
+                        self.may_be_non_finite_but(*b, depth - 1, but)
                     }
                     Op::Select(_, t, f) if depth > 0 => {
-                        self.may_be_non_finite(*t, depth - 1)
-                            || self.may_be_non_finite(*f, depth - 1)
+                        self.may_be_non_finite_but(*t, depth - 1, but)
+                            || self.may_be_non_finite_but(*f, depth - 1, but)
                     }
                     Op::Phi(arms) if depth > 0 => {
-                        arms.iter().any(|&(a, _)| self.may_be_non_finite(a, depth - 1))
+                        arms.iter().any(|&(a, _)| self.may_be_non_finite_but(a, depth - 1, but))
                     }
                     Op::Cast(Cast::Bitcast, x) if depth > 0 => {
-                        self.may_be_non_finite(*x, depth - 1)
+                        self.may_be_non_finite_but(*x, depth - 1, but)
                     }
                     _ => false,
                 }
