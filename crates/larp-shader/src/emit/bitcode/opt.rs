@@ -8373,7 +8373,158 @@ impl Module {
             }
         }
 
-        // 2. Rewrite provably safe `legacy_mul` selects to plain `fmul` or 1-compare half-guards.
+        // 1b. Backward sign-of-zero observer analysis (GitHub #13):
+        // Console `v_mul_legacy_f32(+0.0, -0.5)` returns `+0.0` (`0x00000000`),
+        // whereas bare IEEE `fmul(+0.0, -0.5)` returns `-0.0` (`0x80000000`).
+        // Downstream `rcp(-0.0)` produces `-Inf` instead of `+Inf`, inverting
+        // `saturate` masks (e.g. solid white vehicle tires in v17.4).
+        // Track instructions whose `-0.0` vs `+0.0` sign bit can be observed
+        // (~2% of guarded muls); those emit 1-cycle `precise FMad(a, b, +0.0)`
+        // instead of bare `fmul`, keeping the other ~98% as plain fusible `fmul`.
+        let mut sz_obs = vec![false; n_insts];
+        let mark_sz = |v: V, sz: &mut [bool], grew: &mut bool| {
+            if let V::Inst(idx) = v
+                && !sz[idx as usize]
+            {
+                sz[idx as usize] = true;
+                *grew = true;
+            }
+        };
+        for _ in 0..3u32 {
+            let mut grew = false;
+            for &b in rpo.iter().rev() {
+                let blk = &self.blocks[b];
+                for &id in blk.body.iter().rev() {
+                    let obs_out = sz_obs[id as usize];
+                    let inst = &self.insts[id as usize];
+                    let ty_is_fp = matches!(
+                        self.types[inst.ty.0 as usize],
+                        TypeDef::Float | TypeDef::Half
+                    );
+                    match &inst.op {
+                        // Division denominator directly observes sign of zero (`1 / +-0 = +-Inf`);
+                        // numerator propagates sign of zero if quotient is observed.
+                        Op::Bin(Bin::SDiv, a, b) if ty_is_fp => {
+                            mark_sz(*b, &mut sz_obs, &mut grew);
+                            if obs_out {
+                                mark_sz(*a, &mut sz_obs, &mut grew);
+                            }
+                        }
+                        // Bitcast from float to int directly exposes sign bit 31.
+                        Op::Cast(Cast::Bitcast, x)
+                            if matches!(
+                                self.types[self.type_of(*x).0 as usize],
+                                TypeDef::Float | TypeDef::Half
+                            ) =>
+                        {
+                            mark_sz(*x, &mut sz_obs, &mut grew);
+                        }
+                        Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if ty_is_fp && obs_out => {
+                            mark_sz(*a, &mut sz_obs, &mut grew);
+                            mark_sz(*b, &mut sz_obs, &mut grew);
+                        }
+                        Op::Select(_, t, f) if ty_is_fp && obs_out => {
+                            mark_sz(*t, &mut sz_obs, &mut grew);
+                            mark_sz(*f, &mut sz_obs, &mut grew);
+                        }
+                        Op::Cast(Cast::FpTrunc | Cast::FpExt, x) if obs_out => {
+                            mark_sz(*x, &mut sz_obs, &mut grew);
+                        }
+                        Op::Call(func, args) => {
+                            let fname = self
+                                .funcs
+                                .get(*func as usize)
+                                .map(|f| f.name.as_str())
+                                .unwrap_or("");
+                            let code = args.first().and_then(|&v| self.int_value(v));
+                            match (fname, code) {
+                                // `Rsqrt(+-0.0) = +-Inf` directly observes sign of zero.
+                                ("dx.op.unary.f32" | "dx.op.unary.f16", Some(25)) => {
+                                    if let Some(&x) = args.get(1) {
+                                        mark_sz(x, &mut sz_obs, &mut grew);
+                                    }
+                                }
+                                // `FAbs(6)` and `Saturate(7)` clear `-0.0` to `+0.0`.
+                                ("dx.op.unary.f32" | "dx.op.unary.f16", Some(6 | 7)) => {}
+                                // Pure float math ops propagate only when their output is observed.
+                                (
+                                    "dx.op.unary.f32"
+                                    | "dx.op.unary.f16"
+                                    | "dx.op.binary.f32"
+                                    | "dx.op.binary.f16"
+                                    | "dx.op.dot2.f32"
+                                    | "dx.op.dot3.f32"
+                                    | "dx.op.dot4.f32",
+                                    _,
+                                ) => {
+                                    if obs_out {
+                                        for &arg in args.iter().skip(1) {
+                                            mark_sz(arg, &mut sz_obs, &mut grew);
+                                        }
+                                    }
+                                }
+                                ("dx.op.tertiary.f32" | "dx.op.tertiary.f16", Some(46)) => {
+                                    if obs_out && args.len() >= 4 {
+                                        // `FMad(a, b, +0.0)` canonicalizes `-0.0` to `+0.0`.
+                                        let adds_pos_zero = self
+                                            .f32_value(args[3])
+                                            .is_some_and(|k| k.to_bits() == 0);
+                                        if !adds_pos_zero {
+                                            mark_sz(args[1], &mut sz_obs, &mut grew);
+                                            mark_sz(args[2], &mut sz_obs, &mut grew);
+                                            mark_sz(args[3], &mut sz_obs, &mut grew);
+                                        }
+                                    }
+                                }
+                                // Side-effecting UAV/raw/typed stores may expose raw sign bits.
+                                (n, _)
+                                    if n.starts_with("dx.op.bufferStore")
+                                        || n.starts_with("dx.op.rawBufferStore")
+                                        || n.starts_with("dx.op.textureStore") =>
+                                {
+                                    for &arg in args.iter().skip(1) {
+                                        if matches!(
+                                            self.types[self.type_of(arg).0 as usize],
+                                            TypeDef::Float | TypeDef::Half
+                                        ) {
+                                            mark_sz(arg, &mut sz_obs, &mut grew);
+                                        }
+                                    }
+                                }
+                                // `waveReadLane*` / `quadOp` / `deriv*` propagate when observed.
+                                _ if obs_out => {
+                                    for &arg in args.iter().skip(1) {
+                                        if matches!(
+                                            self.types[self.type_of(arg).0 as usize],
+                                            TypeDef::Float | TypeDef::Half
+                                        ) {
+                                            mark_sz(arg, &mut sz_obs, &mut grew);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                for &p in &blk.phis {
+                    if sz_obs[p as usize]
+                        && let Op::Phi(incoming) = &self.insts[p as usize].op
+                    {
+                        for &(v, _) in incoming {
+                            mark_sz(v, &mut sz_obs, &mut grew);
+                        }
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+
+        // 2. Rewrite provably safe `legacy_mul` selects to plain `fmul`,
+        // `precise FMad(a, b, +0.0)` (when sign of zero is observed), or 1-compare half-guards.
         let eq_zero_operand = |m: &Module, cond: V| -> Option<V> {
             let V::Inst(ci) = cond else { return None };
             let Op::Cmp(pred::OEQ, x, y) = m.insts[ci as usize].op else { return None };
@@ -8386,6 +8537,7 @@ impl Module {
             }
         };
 
+        let mut to_fmad: Vec<(u32, V, V)> = Vec::new();
         let mut repl: Vec<Option<V>> = vec![None; n_insts];
         let mut any_repl = false;
         for &b in &rpo {
@@ -8393,7 +8545,7 @@ impl Module {
                 let Op::Select(cond, t, f) = self.insts[id as usize].op else {
                     continue;
                 };
-                if !self.float_k(t).is_some_and(|k| k == 0.0) {
+                if self.f32_value(t).map(f32::to_bits) != Some(0) {
                     continue;
                 }
                 let V::Inst(fi) = f else { continue };
@@ -8406,13 +8558,18 @@ impl Module {
                 let iva = val_iv(self, &ivs, ma);
                 let ivb = val_iv(self, &ivs, mb);
                 let eliminate = is_nz_fin(iva) || is_nz_fin(ivb) || (is_fin(iva) && is_fin(ivb));
+                let need_pos_zero = sz_obs[id as usize] && !(is_nz(iva) && is_nz(ivb));
 
                 if let Some(z_arg) = eq_zero_operand(self, cond)
                     && (z_arg == ma || z_arg == mb)
                 {
                     if eliminate {
-                        repl[id as usize] = Some(f);
-                        any_repl = true;
+                        if need_pos_zero {
+                            to_fmad.push((id, ma, mb));
+                        } else {
+                            repl[id as usize] = Some(f);
+                            any_repl = true;
+                        }
                     }
                 } else if let V::Inst(oi) = cond
                     && let Op::Bin(Bin::Or, c1, c2) = self.insts[oi as usize].op
@@ -8420,24 +8577,36 @@ impl Module {
                     && ((z1 == ma && z2 == mb) || (z1 == mb && z2 == ma))
                 {
                     if eliminate {
-                        repl[id as usize] = Some(f);
-                        any_repl = true;
+                        if need_pos_zero {
+                            to_fmad.push((id, ma, mb));
+                        } else {
+                            repl[id as usize] = Some(f);
+                            any_repl = true;
+                        }
                     } else {
                         let (c_ma, c_mb) = if z1 == ma { (c1, c2) } else { (c2, c1) };
                         if is_nz(iva) {
                             // `ma == 0` never holds: only `mb == 0` is left to ask
-                            // (`Inf * 0`).
+                            // (`Inf * 0`), bit-exact even for `-0.0`.
                             self.insts[id as usize].op = Op::Select(c_mb, t, f);
                         } else if is_nz(ivb) {
                             self.insts[id as usize].op = Op::Select(c_ma, t, f);
-                        } else if is_fin(iva) {
+                        } else if !sz_obs[id as usize] && is_fin(iva) {
                             // `ma` is finite -> `mb == 0` can never produce NaN; only guard `ma == 0`.
                             self.insts[id as usize].op = Op::Select(c_ma, t, f);
-                        } else if is_fin(ivb) {
+                        } else if !sz_obs[id as usize] && is_fin(ivb) {
                             self.insts[id as usize].op = Op::Select(c_mb, t, f);
                         }
                     }
                 }
+            }
+        }
+        if !to_fmad.is_empty() {
+            let (fmad, k46) = self.fmad_f32();
+            let zero = self.f32(0);
+            for (id, ma, mb) in to_fmad {
+                self.insts[id as usize].op = Op::Call(fmad, vec![k46, ma, mb, zero]);
+                self.mark_precise(V::Inst(id));
             }
         }
         if any_repl {
@@ -22036,5 +22205,64 @@ mod uniform_and_expansion_tests {
             }
             let _ = s.m.write();
         }
+    }
+
+    #[test]
+    fn simplify_legacy_muls_rdna_keeps_pos_zero_before_rcp() {
+        let mut s = crate::emit::shader::Shader::new(true);
+        let (b, f32t) = (s.entry, s.t.f32);
+        let in0 = s.m.global("in0", f32t, 3);
+        let in1 = s.m.global("in1", f32t, 3);
+        let out0 = s.m.global("out0", f32t, 3);
+        let out1 = s.m.global("out1", f32t, 3);
+        let x = s.m.load(b, in0);
+        let y = s.m.load(b, in1);
+        let neg_half = s.m.f32((-0.5f32).to_bits());
+        let zero = s.m.f32(0);
+        let one = s.m.f32(1.0f32.to_bits());
+
+        // Case 1: `select(x == 0, +0.0, x * -0.5)` feeding `1.0 / v` (rcp) —
+        // sign of zero is observed (`1 / -0 = -Inf` vs `1 / +0 = +Inf`), so it
+        // must become `precise FMad(x, -0.5, +0.0)`, not bare `fmul`.
+        let is_z1 = s.m.cmp(b, pred::OEQ, x, zero);
+        let prod1 = s.m.bin(b, Bin::Mul, x, neg_half);
+        let sel1 = s.m.select(b, is_z1, zero, prod1);
+        let rcp = s.m.bin(b, Bin::SDiv, one, sel1);
+        s.m.store(b, out0, rcp);
+
+        // Case 2: `select(y == 0, +0.0, y * -0.5)` feeding `saturate(v + 1.0)` —
+        // sign of zero is NOT observed, so it simplifies to plain `fmul`.
+        let is_z2 = s.m.cmp(b, pred::OEQ, y, zero);
+        let prod2 = s.m.bin(b, Bin::Mul, y, neg_half);
+        let sel2 = s.m.select(b, is_z2, zero, prod2);
+        let shifted = s.m.bin(b, Bin::Add, sel2, one);
+        let sat = s.op(b, "unary.f32", Attr::ReadNone, f32t, 7, &[shifted]);
+        s.m.store(b, out1, sat);
+
+        s.m.terminate(b, Term::Ret);
+        s.m.set_rdna_legacy_mul(true);
+        s.m.simplify_legacy_muls_rdna();
+
+        let V::Inst(rcp_id) = rcp else { unreachable!() };
+        let Op::Bin(Bin::SDiv, _, denom) = s.m.insts[rcp_id as usize].op else {
+            unreachable!()
+        };
+        let V::Inst(denom_id) = denom else { panic!("expected inst denom") };
+        let Op::Call(f, ref args) = s.m.insts[denom_id as usize].op else {
+            panic!("expected FMad(x, -0.5, +0.0) before rcp, got {:?}", s.m.insts[denom_id as usize].op);
+        };
+        assert_eq!(s.m.funcs[f as usize].name, "dx.op.tertiary.f32");
+        assert_eq!(s.m.int_value(args[0]), Some(46));
+        assert_eq!(s.m.f32_value(args[3]).map(f32::to_bits), Some(0));
+        assert!(
+            s.m.precise.as_ref().is_some_and(|(_, set)| set.contains(&denom_id)),
+            "FMad(x, -0.5, +0.0) must be marked precise"
+        );
+
+        let V::Inst(shifted_id) = shifted else { unreachable!() };
+        let Op::Bin(Bin::Add, lhs, _) = s.m.insts[shifted_id as usize].op else {
+            unreachable!()
+        };
+        assert_eq!(lhs, prod2, "unobserved legacy_mul must still fold to plain fmul");
     }
 }

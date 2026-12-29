@@ -5562,27 +5562,46 @@ thread_local! {
     pub(crate) static TEST_NATIVE_F16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether FP16 (`v_*_f16`, `v_pk_*_f16`, `v_cmp_*_f16`, `v_cvt_*_f16`) lowers to
-/// true SM 6.2+ DXIL `half` (`TypeDef::Half`, `SFI0_NATIVE_16BIT_OPS`), unlocking
-/// RDNA 1's 2x-rate packed FP16 VALU and half VGPR pressure. Opt-in via
-/// `LARP_NATIVE_F16=1`.
-pub fn native_f16_enabled() -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeF16Mode {
+    Off,
+    /// Pixel shaders only (`LARP_NATIVE_F16=1`): keeps RDNA 1's 2x packed FP16
+    /// speedup in heavy lighting/G-buffer/post pixel passes while keeping
+    /// compute/vertex/mesh geometry & facial-rig shaders on the exact f32+hw-cvt
+    /// path (fixes Jason's half-closed left eyelid in GitHub #14).
+    PixelOnly,
+    /// All stages including compute/vertex/mesh (`LARP_NATIVE_F16=all`).
+    All,
+}
+
+fn native_f16_mode() -> NativeF16Mode {
     #[cfg(test)]
     if let Some(v) = TEST_NATIVE_F16.with(|c| c.get()) {
-        return v;
+        return if v { NativeF16Mode::All } else { NativeF16Mode::Off };
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_NATIVE_F16")
-                .ok()
-                .as_deref()
-                .map(str::trim)
-                .map(str::to_ascii_lowercase)
-                .as_deref(),
-            Some("1" | "on" | "true" | "yes")
-        )
+    static MODE: std::sync::OnceLock<NativeF16Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("LARP_NATIVE_F16")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("all") => NativeF16Mode::All,
+            Some("1" | "on" | "true" | "yes" | "ps" | "pixel") => NativeF16Mode::PixelOnly,
+            _ => NativeF16Mode::Off,
+        }
     })
+}
+
+/// Whether FP16 (`v_*_f16`, `v_pk_*_f16`, `v_cmp_*_f16`, `v_cvt_*_f16`) lowers to
+/// true SM 6.2+ DXIL `half` (`TypeDef::Half`, `SFI0_NATIVE_16BIT_OPS`), unlocking
+/// RDNA 1's 2x-rate packed FP16 VALU and half VGPR pressure.
+/// `LARP_NATIVE_F16=1` enables it on pixel shaders (`HwStage::Ps`); `LARP_NATIVE_F16=all`
+/// forces all stages.
+pub fn native_f16_enabled() -> bool {
+    native_f16_mode() != NativeF16Mode::Off
 }
 
 #[cfg(test)]
@@ -7337,12 +7356,21 @@ impl<'a> Lower<'a> {
         self.s.op(c, name, Attr::NoUnwind, void, 69, &[h, past, iu, zero, zero, zero, zero, mask]);
     }
 
+    /// Whether this shader stage lowers FP16 ops to native SM 6.2 DXIL `half`.
+    fn native_f16(&self) -> bool {
+        match native_f16_mode() {
+            NativeF16Mode::Off => false,
+            NativeF16Mode::PixelOnly => self.x.native.stage == HwStage::Ps,
+            NativeF16Mode::All => true,
+        }
+    }
+
     /// The sum of two 16-bit floats (the low halves of `a` and `b`) as the console's
     /// `v_add_f16` gives it: added in f32 and rounded to 16 bits as MODE says there
     /// ([`Self::f16_narrow`]), or natively in DXIL `half` when `LARP_NATIVE_F16=1`.
     fn add_halves(&mut self, a: V, b: V) -> V {
         let c = self.cur;
-        if native_f16_enabled() {
+        if self.native_f16() {
             let ha = self.half_from_i32(a, false);
             let hb = self.half_from_i32(b, false);
             let sum = self.s.m.bin(c, Bin::Add, ha, hb);
@@ -16312,7 +16340,7 @@ impl<'a> Lower<'a> {
             "v_fma_mix_f32" | "v_fma_mixlo_f16" | "v_fma_mixhi_f16" => {
                 // Each source is f32, or with op_sel_hi the low (op_sel: high)
                 // f16 half; neg_hi is the absolute value here.
-                let native = native_f16_enabled();
+                let native = self.native_f16();
                 let mut xs = Vec::new();
                 for i in 0..3 {
                     let op = v.src.get(i).ok_or("a missing operand")?;
@@ -16386,7 +16414,7 @@ impl<'a> Lower<'a> {
                 // (toward zero whatever MODE says)
                 let mut lo = self.f16_bits(a, true);
                 let mut hi = self.f16_bits(bb, true);
-                if native_f16_enabled() {
+                if self.native_f16() {
                     // Preserve `ZExt(i16 -> i32)` form so `opt.rs` packed half-word
                     // extract cancellations keep downstream `v_pk_*_f16` in pure
                     // `i16`/`half` SSA (2x-rate packed FP16 on RDNA 1).
@@ -16409,7 +16437,7 @@ impl<'a> Lower<'a> {
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
-                if native_f16_enabled() {
+                if self.native_f16() {
                     let f16t = self.s.m.half();
                     let h = self.s.m.cast(c, Cast::FpTrunc, a, f16t);
                     let r = self.i32_from_half(h);
@@ -16445,7 +16473,7 @@ impl<'a> Lower<'a> {
                         let sign = self.s.m.i32(0x8000);
                         x = self.s.m.bin(c, Bin::Xor, x, sign);
                     }
-                    if native_f16_enabled() {
+                    if self.native_f16() {
                         let i16t = self.s.m.int(16);
                         let i32t = self.s.t.i32;
                         let h16 = self.s.m.cast(c, Cast::Trunc, x, i16t);
@@ -16459,7 +16487,7 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_cvt_f32_f16" if v.opsel == 0 => {
-                let r = if native_f16_enabled() {
+                let r = if self.native_f16() {
                     let h = self.half_fsrc_native(inst, 0)?;
                     self.s.m.cast(c, Cast::FpExt, h, self.s.t.f32)
                 } else {
@@ -17311,7 +17339,7 @@ impl<'a> Lower<'a> {
         let i32t = self.s.t.i32;
         let f32t = self.s.t.f32;
         if name == "v_cvt_f32_f16" {
-            let f = if native_f16_enabled() {
+            let f = if self.native_f16() {
                 let h = self.half_fsrc_native(inst, 0)?;
                 self.s.m.cast(c, Cast::FpExt, h, f32t)
             } else {
@@ -17319,7 +17347,7 @@ impl<'a> Lower<'a> {
             };
             return self.write_f(inst, f, guard);
         }
-        let native_f16 = native_f16_enabled();
+        let native_f16 = self.native_f16();
         let half_result = |l: &mut Self, mut h: V| -> Result<(), Why> {
             match v.omod {
                 0 => {}
@@ -17723,7 +17751,7 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         let f32t = self.s.t.f32;
-        if float && native_f16_enabled() {
+        if float && self.native_f16() {
             let mut halves = [self.s.m.i32(0); 2];
             for (lane, high) in [false, true].into_iter().enumerate() {
                 let mut xs = [self.s.m.f16(0); 3];
@@ -18281,7 +18309,7 @@ impl<'a> Lower<'a> {
                     return Ok(());
                 }
                 let (a, b) = if ty == "f16" {
-                    if native_f16_enabled() {
+                    if self.native_f16() {
                         (self.half_fsrc_native(inst, 0)?, self.half_fsrc_native(inst, 1)?)
                     } else {
                         (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?)
