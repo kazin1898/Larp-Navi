@@ -63,6 +63,9 @@ pub(crate) struct Shader {
     /// Role of this compute shader in the non-RT ambient lighting fallback
     /// (`crate::ambient`), detected via its embedded debug PDB name.
     pub(crate) ambient: Option<crate::ambient::Role>,
+    /// Role of this pixel shader in the non-RT planar mirror lighting pass
+    /// (`crate::ambient::MirrorRole`), detected via its embedded debug PDB name.
+    pub(crate) mirror: Option<crate::ambient::MirrorRole>,
     /// True for `CS_RaytracingResolve` compute shaders (detected via embedded PDB name).
     pub(crate) raytracing_resolve: bool,
     /// True for culling/depth-pyramid shaders that must never be skipped or dropped.
@@ -117,6 +120,7 @@ fn shader_hashed(stage: &'static str, bytes: &[u8], full: blake3::Hash) -> Arc<S
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                mirror: (stage == "pixel").then(|| crate::ambient::mirror_role(bytes)).flatten(),
                 raytracing_resolve: stage == "compute"
                     && bytes
                         .windows(b"CS_RaytracingResolve".len())
@@ -501,6 +505,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         // (not a program's hash: nothing is found by it)
         hash: format!("{}-quad-mask", first.hash),
         ambient: None,
+        mirror: None,
         raytracing_resolve: false,
         cull: false,
         container: Arc::from([]),

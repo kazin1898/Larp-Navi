@@ -709,6 +709,10 @@ pub(crate) struct State {
     /// small table-list writes (`State::place`) bump-allocate locally without
     /// acquiring `HostList::scratch` Mutex on every draw.
     local_scratch: LocalScratch,
+    /// Cached planar mirror G-Buffer views captured during `PS_MIRROR_PBR_MATERIAL_*`
+    /// and consumed once after `ps_mirror_volumetric_scattering_transmittance` on the
+    /// same command list (non-RT mirror lighting, `LARP_AMBIENT_MIRROR`).
+    mirror_views: Option<crate::ambient::MirrorViews>,
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
@@ -3465,6 +3469,7 @@ impl State {
             input_index,
             input_copies,
             local_scratch,
+            mirror_views,
             recycled_clean,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
@@ -3481,6 +3486,7 @@ impl State {
         targets.reuse();
         *depth = 0;
         *targets_key = 0;
+        *mirror_views = None;
         *depth_state = 0;
         *targets_noted = None;
         *topology = 0;
@@ -5828,6 +5834,9 @@ impl State {
         if role == Role::Miss && !crate::ambient::specular_on() {
             return false;
         }
+        if role == Role::LightMix {
+            return self.ambient_lightmix(list, p);
+        }
         let Some(t) = p.stages.first().map(|s| s.translated()) else {
             return false;
         };
@@ -5905,6 +5914,7 @@ impl State {
             Role::Air => AIR,
             Role::Alpha => ALPHA,
             Role::Miss => MISS_LIGHT,
+            Role::LightMix => unreachable!(),
         };
         let Some((of, image)) = entry(ResourceType::Uav, at) else {
             return false;
@@ -5971,6 +5981,7 @@ impl State {
                 found
             }
             Role::Radiance | Role::Air | Role::Alpha => Some((of, image)),
+            Role::LightMix => unreachable!(),
         };
         let Some((seen, depth)) = depth else {
             return false;
@@ -6023,6 +6034,320 @@ impl State {
             }
         }
         ok
+    }
+
+    /// Exposure-adaptive auto-brightness floor after `LightMixOutputCS_Scene_*`
+    /// when hardware ray tracing is off (fixes Issue #16: indoor phone screen
+    /// fading to black as `CS_IrradianceCache` decays to zero).
+    fn ambient_lightmix(&self, list: &HostList, p: &HostPipeline) -> bool {
+        use crate::ambient::{
+            LIGHTMIX_COUNTS, LIGHTMIX_EXPOSURE, LIGHTMIX_FLAG_IRRADIANCE_AUTO, LIGHTMIX_LIST_A_IN,
+            LIGHTMIX_LIST_A_OUT, LIGHTMIX_LIST_B_IN, LIGHTMIX_LIST_B_OUT, LIGHTMIX_PARAMS,
+            LightMixItem, LightMixParams,
+        };
+        if crate::rt::on() || crate::ambient::emitters_scale().is_none() {
+            return false;
+        }
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let Some(host_heap) = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()
+        else {
+            return false;
+        };
+        let title_view = |kind: ResourceType, (slot, offset): (u8, u32)| -> Option<(u64, View)> {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let &Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else {
+                return None;
+            };
+            let title_handle = table + u64::from(offset) * 4;
+            let view = crate::descriptor::view(title_handle)?;
+            Some((title_handle, view))
+        };
+        let gpu_slot = |(slot, offset): (u8, u32), title_handle: u64| -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, u32)> {
+            let &Root::Table(table) = self.roots_ref(true).get(usize::from(slot))? else {
+                return None;
+            };
+            let slot_idx = (offset / 8) as usize;
+            let described = self.table_slots[1]
+                .get(usize::from(slot))
+                .filter(|s| s.table == table)
+                .map_or(Described::None, |s| s.described);
+            let word = match described {
+                Described::Transient(_) => *self.built_ref(true, At::Slot(slot)).words.get(slot_idx)?,
+                Described::Persistent(i) => *self.built_ref(true, At::Persistent(i)).words.get(slot_idx)?,
+                Described::None => {
+                    let h = crate::descriptor::host_gpu_handle(title_handle)?;
+                    return Some((h, 0));
+                }
+            };
+            if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+                return None;
+            }
+            let host_slot = table_word_slot(word);
+            let shift = host_heap.shift_of(host_slot);
+            Some((host_heap.gpu_handle(host_slot), shift))
+        };
+
+        // 1. Validate 1x1 exposure SRV (`Srv s0+784`).
+        let Some((exp_handle_t, exp_view)) = title_view(ResourceType::Srv, LIGHTMIX_EXPOSURE) else {
+            return false;
+        };
+        let exp_view = crate::descriptor::host::placed_texture(&exp_view).unwrap_or(exp_view);
+        let View::Shader(exp_res, _) = exp_view else {
+            return false;
+        };
+        let Some(exp_host) = crate::resource::host_resource(exp_res as This) else {
+            return false;
+        };
+        // SAFETY: live D3D12 resource.
+        let exp_desc = unsafe { exp_host.GetDesc() };
+        if exp_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || exp_desc.Width != 1 || exp_desc.Height != 1 {
+            return false;
+        }
+        let Some((exposure, _)) = gpu_slot(LIGHTMIX_EXPOSURE, exp_handle_t) else {
+            return false;
+        };
+
+        // 2. Validate raw-rewritten structured output UAVs (`Uav s1+48` list A, `Uav s1+40` list B).
+        let uav_info = |at: (u8, u32)| -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, u32, u32)> {
+            let (th, view) = title_view(ResourceType::Uav, at)?;
+            let (_, bytes) = crate::descriptor::host::buffer_range(&view)?;
+            let max_elems = (bytes / 16) as u32;
+            if max_elems == 0 {
+                return None;
+            }
+            let (handle, shift) = gpu_slot(at, th)?;
+            if shift > 12 || (shift & 3) != 0 {
+                return None;
+            }
+            Some((handle, shift, max_elems))
+        };
+        let Some((out_a, shift_a, max_a)) = uav_info(LIGHTMIX_LIST_A_OUT) else {
+            return false;
+        };
+        let Some((out_b, shift_b, max_b)) = uav_info(LIGHTMIX_LIST_B_OUT) else {
+            return false;
+        };
+
+        // 3. Read curve constants `[s0, s1, s2, s3, s40]` from `Cbv s1+72` (32 bytes).
+        let Some((_, View::Constant(cb_addr, cb_size))) = title_view(ResourceType::Cbv, LIGHTMIX_PARAMS) else {
+            return false;
+        };
+        if cb_size < 20 {
+            return false;
+        }
+        let mut cb_bytes = [0u8; 32];
+        if !crate::host::read_into(cb_addr as *const u8, &mut cb_bytes[..20]) {
+            return false;
+        }
+        let f32_at = |buf: &[u8], off: usize| -> f32 {
+            f32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+        };
+        let u32_at = |buf: &[u8], off: usize| -> u32 {
+            u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+        };
+        let params = LightMixParams {
+            s0: f32_at(&cb_bytes, 0),
+            s1: f32_at(&cb_bytes, 4),
+            s2: f32_at(&cb_bytes, 8),
+            s3: f32_at(&cb_bytes, 12),
+            s40: f32_at(&cb_bytes, 16),
+            shift_a,
+            shift_b,
+        };
+
+        // 4. Read `[count_a, count_b]` from `Srv s1+24` (8 bytes).
+        let Some((_, counts_view)) = title_view(ResourceType::Srv, LIGHTMIX_COUNTS) else {
+            return false;
+        };
+        let Some((counts_addr, counts_len)) = crate::descriptor::host::buffer_range(&counts_view) else {
+            return false;
+        };
+        if counts_len < 8 {
+            return false;
+        }
+        let mut count_bytes = [0u8; 8];
+        if !crate::host::read_into(counts_addr as *const u8, &mut count_bytes) {
+            return false;
+        }
+        let count_a = u32_at(&count_bytes, 0).min(max_a);
+        let count_b = u32_at(&count_bytes, 4).min(max_b);
+        if count_a == 0 && count_b == 0 {
+            return false;
+        }
+
+        // 5. Collect entries from `Srv s1+16` (list A) and `Srv s1+32` (list B)
+        //    that have `LIGHTMIX_FLAG_IRRADIANCE_AUTO` (`0x100`) set at offset 64.
+        let mut items: Vec<LightMixItem> = Vec::new();
+        let mut scratch = Vec::new();
+        let mut collect = |at: (u8, u32), count: u32, list_b: bool| {
+            if count == 0 {
+                return;
+            }
+            let Some((_, view)) = title_view(ResourceType::Srv, at) else {
+                return;
+            };
+            let Some((addr, len)) = crate::descriptor::host::buffer_range(&view) else {
+                return;
+            };
+            let n = count.min((len / 128) as u32) as usize;
+            if n == 0 {
+                return;
+            }
+            let byte_len = n * 128;
+            scratch.resize(byte_len, 0u8);
+            if !crate::host::read_into(addr as *const u8, &mut scratch) {
+                return;
+            }
+            for i in 0..n {
+                let base = i * 128;
+                let flags = u32_at(&scratch, base + 64);
+                if flags & LIGHTMIX_FLAG_IRRADIANCE_AUTO == 0 {
+                    continue;
+                }
+                let base_intensity = f32_at(&scratch, base + 44);
+                if base_intensity.is_finite() && base_intensity > 0.0 {
+                    items.push(LightMixItem { index: i as u32, list_b, base_intensity });
+                }
+            }
+        };
+        collect(LIGHTMIX_LIST_A_IN, count_a, false);
+        collect(LIGHTMIX_LIST_B_IN, count_b, true);
+        if items.is_empty() {
+            return false;
+        }
+
+        crate::ambient::lightmix_floor(list, &params, &items, exposure, out_a, out_b)
+    }
+
+    /// Tracks planar mirror G-Buffer views during `PS_MIRROR_PBR_MATERIAL_*`
+    /// and runs [`crate::ambient::mirror_after`] once right after
+    /// `ps_mirror_volumetric_scattering_transmittance` when hardware RT is off.
+    fn after_mirror_draw(&mut self, list: &HostList) {
+        use crate::ambient::{MIRROR_ALBEDO, MIRROR_DEPTH, MirrorRole, MirrorViews};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R11G11B10_FLOAT;
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        let Some((ps_stage, role)) = p
+            .stages
+            .iter()
+            .find_map(|s| s.shader.mirror.map(|r| (s, r)))
+        else {
+            return;
+        };
+        match role {
+            MirrorRole::Pbr => {
+                let Some(&rt0) = self.targets.first() else {
+                    return;
+                };
+                if rt0 == 0 {
+                    return;
+                }
+                if self
+                    .mirror_views
+                    .is_some_and(|v| v.target_rt0 == rt0 && v.heap_key == self.heaps[0])
+                {
+                    return;
+                }
+                let Some(rt_host) = crate::resource::host_resource(rt0 as This) else {
+                    return;
+                };
+                // SAFETY: live render target resource.
+                let rt_desc = unsafe { rt_host.GetDesc() };
+                if rt_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    || rt_desc.Format != DXGI_FORMAT_R11G11B10_FLOAT
+                    || rt_desc.SampleDesc.Count != 1
+                    || rt_desc.Width == 0
+                    || rt_desc.Height == 0
+                {
+                    return;
+                }
+                let Some(host_heap) = (self.heaps[0] != 0)
+                    .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+                    .flatten()
+                else {
+                    return;
+                };
+                let t = ps_stage.translated();
+                let resolve_2d = |(slot, offset): (u8, u32)| -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+                    t.used.iter().find(|u| {
+                        u.kind == ResourceType::Srv
+                            && u.root == RootType::Table
+                            && (u.slot, u.table_offset_dwords) == (slot, offset)
+                    })?;
+                    let &Root::Table(table) = self.roots_ref(false).get(usize::from(slot))? else {
+                        return None;
+                    };
+                    let title_handle = table + u64::from(offset) * 4;
+                    let view = crate::descriptor::view(title_handle)?;
+                    let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+                    let View::Shader(res, _) = view else {
+                        return None;
+                    };
+                    let host = crate::resource::host_resource(res as This)?;
+                    // SAFETY: live texture resource.
+                    let desc = unsafe { host.GetDesc() };
+                    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                        || desc.Width != rt_desc.Width
+                        || desc.Height != rt_desc.Height
+                        || desc.SampleDesc.Count != 1
+                    {
+                        return None;
+                    }
+                    let slot_idx = (offset / 8) as usize;
+                    let described = self.table_slots[0]
+                        .get(usize::from(slot))
+                        .filter(|s| s.table == table)
+                        .map_or(Described::None, |s| s.described);
+                    let word = match described {
+                        Described::Transient(_) => *self.built_ref(false, At::Slot(slot)).words.get(slot_idx)?,
+                        Described::Persistent(i) => *self.built_ref(false, At::Persistent(i)).words.get(slot_idx)?,
+                        Described::None => return crate::descriptor::host_gpu_handle(title_handle),
+                    };
+                    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+                        return None;
+                    }
+                    Some(host_heap.gpu_handle(table_word_slot(word)))
+                };
+                let (Some(albedo), Some(depth)) = (resolve_2d(MIRROR_ALBEDO), resolve_2d(MIRROR_DEPTH)) else {
+                    return;
+                };
+                self.mirror_views = Some(MirrorViews {
+                    target_rt0: rt0,
+                    heap_key: self.heaps[0],
+                    albedo,
+                    depth,
+                    size: [rt_desc.Width as u32, rt_desc.Height],
+                });
+            }
+            MirrorRole::Fog => {
+                let Some(views) = self.mirror_views.take() else {
+                    return;
+                };
+                if self.targets.len() != 1
+                    || self.targets.first().copied() != Some(views.target_rt0)
+                    || self.heaps[0] != views.heap_key
+                {
+                    return;
+                }
+                if crate::ambient::mirror_after(list, &views) {
+                    self.host_roots[0] = 0;
+                    self.host_pipeline = 0;
+                    self.sent.begin(false);
+                    if self.topology_set && self.topology != 4 {
+                        let t = self.topology;
+                        self.topology_set = false;
+                        self.set_topology(list, t);
+                    }
+                }
+            }
+        }
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -9832,6 +10157,9 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
+            if count == 3 && instances == 1 && crate::ambient::mirror_on() {
+                self.after_mirror_draw(list);
+            }
             self.counts.drawn += 1;
         }
         self.queried(list, ran);

@@ -92,6 +92,35 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Evaluates auto-brightness for scene emitters and lights
+    /// (`LightMixOutputCS_Scene_Emitters`, `LightMixOutputCS_Scene_Lights`).
+    LightMix,
+}
+
+/// Pixel programs of the title's planar mirror reflection pass (`Cache: NONE`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MirrorRole {
+    /// Deferred PBR material lighting for the planar mirror G-Buffer
+    /// (`PS_MIRROR_PBR_MATERIAL_*`), which binds mirror albedo (`s0+584`) and
+    /// mirror depth (`s0+880`) while drawing into the `R11G11B10_FLOAT` mirror HDR target.
+    Pbr,
+    /// Mirror volumetric fog pass (`ps_mirror_volumetric_scattering_transmittance`),
+    /// which runs once per mirror right after all `PS_MIRROR_PBR_MATERIAL_*` and sky
+    /// passes and right before `ps_mirror_taa_default`, with the mirror HDR target,
+    /// viewport, and scissor already bound.
+    Fog,
+}
+
+/// Identifies planar mirror pixel shaders by their embedded PDB name.
+pub(crate) fn mirror_role(container: &[u8]) -> Option<MirrorRole> {
+    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    if has(b"PS_MIRROR_PBR_MATERIAL_") {
+        Some(MirrorRole::Pbr)
+    } else if has(b"ps_mirror_volumetric_scattering_transmittance") {
+        Some(MirrorRole::Fog)
+    } else {
+        None
+    }
 }
 
 /// The program's part in this, by its name in the container.
@@ -107,6 +136,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Alpha)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if has(b"LightMixOutputCS_Scene_") {
+        Some(Role::LightMix)
     } else {
         None
     }
@@ -144,6 +175,22 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+/// Table bindings of `LightMixOutputCS_Scene_Emitters` and
+/// `LightMixOutputCS_Scene_Lights` (identical root layout in both variants).
+pub(crate) const LIGHTMIX_EXPOSURE: (u8, u32) = (0, 784);
+pub(crate) const LIGHTMIX_LIST_A_IN: (u8, u32) = (1, 16);
+pub(crate) const LIGHTMIX_COUNTS: (u8, u32) = (1, 24);
+pub(crate) const LIGHTMIX_LIST_B_IN: (u8, u32) = (1, 32);
+pub(crate) const LIGHTMIX_LIST_B_OUT: (u8, u32) = (1, 40);
+pub(crate) const LIGHTMIX_LIST_A_OUT: (u8, u32) = (1, 48);
+pub(crate) const LIGHTMIX_PARAMS: (u8, u32) = (1, 72);
+/// Flag bit in the 128-byte `LightMixOutputCS` input entry (offset `64`)
+/// selecting IrradianceCache auto-brightness modulation.
+pub(crate) const LIGHTMIX_FLAG_IRRADIANCE_AUTO: u32 = 0x100;
+/// Table bindings of `PS_MIRROR_PBR_MATERIAL_*` for mirror G-Buffer albedo
+/// (`R8G8B8A8_UNORM_SRGB`) and mirror depth (`R32_FLOAT_X8X24_TYPELESS`).
+pub(crate) const MIRROR_ALBEDO: (u8, u32) = (0, 584);
+pub(crate) const MIRROR_DEPTH: (u8, u32) = (0, 880);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -184,6 +231,9 @@ fn set() -> Set {
 /// no stand-in set the builder is not asked (asking it can make its
 /// pipelines).
 pub(crate) fn on(role: Role) -> bool {
+    if role == Role::LightMix {
+        return !crate::rt::on() && emitters_scale().is_some();
+    }
     let set = set();
     if set == Set::Off && specular().is_none() {
         return false;
@@ -426,6 +476,45 @@ fn aux_cap() -> Option<f32> {
 
 pub(crate) fn aux_cap_on() -> bool {
     aux_cap().is_some()
+}
+
+/// `LARP_AMBIENT_EMITTERS=<K>`: incident-irradiance scale (`E_est = K / exposure`)
+/// used by the non-RT exposure-adaptive floor after `LightMixOutputCS_Scene_*`
+/// (Issue #16). With RT off, `CS_IrradianceCache` probes decay to zero indoors
+/// over ~5-8s, collapsing auto-brightness emitters (such as the player's phone
+/// screen) to the curve minimum `0.0002` (~11,000x dimmer than outdoors).
+/// Defaults to `1.0` when RT is off (`0`/`off` disables; always off with RT on).
+pub(crate) fn emitters_scale() -> Option<f32> {
+    static SCALE: OnceLock<Option<f32>> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        if crate::rt::on() {
+            return None;
+        }
+        if let Ok(v) = std::env::var("LARP_AMBIENT_EMITTERS") {
+            return parse_positive_cap(&v).map(|k| k.clamp(0.05, 16.0));
+        }
+        Some(1.0)
+    })
+}
+
+/// `LARP_AMBIENT_MIRROR=<scale>`: ambient irradiance multiplier for the planar
+/// mirror reflection lighting pass when hardware ray tracing is off. Defaults
+/// to `1.0` when RT is off (`0`/`off` disables; always off with RT on).
+fn mirror_scale() -> Option<f32> {
+    static SCALE: OnceLock<Option<f32>> = OnceLock::new();
+    *SCALE.get_or_init(|| {
+        if crate::rt::on() {
+            return None;
+        }
+        if let Ok(v) = std::env::var("LARP_AMBIENT_MIRROR") {
+            return parse_positive_cap(&v).map(|k| k.clamp(0.05, 8.0));
+        }
+        Some(1.0)
+    })
+}
+
+pub(crate) fn mirror_on() -> bool {
+    !crate::rt::on() && mirror_scale().is_some() && set() != Set::Off
 }
 
 fn bounds() -> (f32, f32) {
@@ -1882,6 +1971,470 @@ pub(crate) fn clamp_aux_uavs(
     true
 }
 
+/// Compiled compute pass for [`lightmix_floor`].
+struct LightMixPass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+/// An active `LightMixOutputCS_Scene_*` entry with `LIGHTMIX_FLAG_IRRADIANCE_AUTO`
+/// (`flags & 0x100`) set.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LightMixItem {
+    /// Element index in `Uav s1+48` (`list_b = false`) or `Uav s1+40` (`list_b = true`).
+    pub(crate) index: u32,
+    pub(crate) list_b: bool,
+    /// Nominal pre-curve base intensity (`offset 44` in the 128-byte input entry).
+    pub(crate) base_intensity: f32,
+}
+
+/// Curve constants read from `Cbv s1+72` (`[s0, s1, s2, s3, s40]`) and raw UAV
+/// byte shifts of `Uav s1+48` (`shift_a`) and `Uav s1+40` (`shift_b`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LightMixParams {
+    pub(crate) s0: f32,
+    pub(crate) s1: f32,
+    pub(crate) s2: f32,
+    pub(crate) s3: f32,
+    pub(crate) s40: f32,
+    pub(crate) shift_a: u32,
+    pub(crate) shift_b: u32,
+}
+
+const LIGHTMIX_BATCH: usize = 16;
+
+const LIGHTMIX_FLOOR_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=40, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1))"
+cbuffer Params : register(b0) {
+    float s0;
+    float s1;
+    float s2;
+    float s3;
+    float s40;
+    float irrad_scale;
+    uint count;
+    uint shifts;
+    uint4 items[8];
+};
+Texture2D<float4> exposure_tex : register(t0);
+RWByteAddressBuffer out_a : register(u0);
+RWByteAddressBuffer out_b : register(u1);
+
+bool finite1(float v) { return (asuint(v) & 0x7f800000u) != 0x7f800000u; }
+
+[RootSignature(RS)]
+[numthreads(16, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint ti = id.x;
+    if (ti >= count) return;
+    float exposure = exposure_tex.Load(int3(0, 0, 0)).x;
+    if (!finite1(exposure) || exposure <= 1e-7) return;
+    if (!finite1(s40) || s40 <= 1e-6 || !finite1(s2) || !finite1(s3) || s3 <= 0.0) return;
+
+    // Exact LightMixOutputCS_Scene_Emitters / Scene_Lights Schlick curve with
+    // camera-exposure-derived incident irradiance v10 = K / exposure:
+    //   v8 = v10 / (1.0 + v10 * exposure) = (K / (1.0 + K)) / exposure
+    float v8 = (irrad_scale / (1.0 + irrad_scale)) / exposure;
+    float inv_s40 = 1.0 / s40;
+    float p = saturate(s0 * inv_s40);
+    float x = saturate(v8 * inv_s40);
+    float d = s1 * (p - x);
+    float c;
+    if (x < p) {
+        float denom = d + x;
+        c = denom > 1e-7 ? (x * p) / denom : 0.0;
+    } else {
+        float denom = (1.00000095 - x) - d;
+        c = denom > 1e-7 ? 1.0 + ((x - 1.0) * (1.0 - p)) / denom : 1.0;
+    }
+    float mult = max(s2, s3 * saturate(c));
+
+    uint4 pack = items[ti >> 1];
+    uint2 pair = (ti & 1u) == 0u ? pack.xy : pack.zw;
+    uint is_b = pair.x >> 31;
+    uint idx = pair.x & 0x7fffffffu;
+    float base_i = asfloat(pair.y);
+    if (!finite1(base_i) || base_i <= 0.0) return;
+
+    uint shift = is_b != 0u ? (shifts >> 16) : (shifts & 0xffffu);
+    uint byte_off = idx * 16u + shift + 12u;
+    float cur = asfloat(is_b != 0u ? out_b.Load(byte_off) : out_a.Load(byte_off));
+    if (!finite1(cur) || cur <= 0.0) return;
+
+    // Reconstruct pre-curve emitter intensity bounded by nominal base_i so
+    // texture-dimmed or turned-off emitters stay accurate while mid-decay
+    // emitters transition smoothly without jumping or fading to black.
+    float i_base_est = min(cur / max(s2, 1e-6), base_i);
+    float floor_i = i_base_est * mult;
+    if (floor_i > cur) {
+        if (is_b != 0u) {
+            out_b.Store(byte_off, asuint(floor_i));
+        } else {
+            out_a.Store(byte_off, asuint(floor_i));
+        }
+    }
+}
+"#;
+
+fn make_lightmix_pass(device: &ID3D12Device) -> windows::core::Result<LightMixPass> {
+    let code = crate::host::compile(LIGHTMIX_FLOOR_SOURCE, s!("main"), s!("cs_5_1"))?;
+    // SAFETY: the shader embeds its root signature; bytecode stays alive across creation.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        Ok(LightMixPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
+    }
+}
+
+/// Applies an exposure-adaptive minimum intensity floor to `LightMixOutputCS_Scene_*`
+/// outputs (`Uav s1+48` and `Uav s1+40`) for entries flagged with
+/// `LIGHTMIX_FLAG_IRRADIANCE_AUTO` (`0x100`) when hardware ray tracing is off.
+///
+/// Outdoor sunlit emitters already exceed this floor (left bit-for-bit untouched);
+/// indoor emitters whose `IrradianceCache` probes decay to zero without RT are
+/// kept at physically exposure-matched brightness (fixes Issue #16).
+pub(crate) fn lightmix_floor(
+    list: &HostList,
+    params: &LightMixParams,
+    items: &[LightMixItem],
+    exposure: D3D12_GPU_DESCRIPTOR_HANDLE,
+    out_a: D3D12_GPU_DESCRIPTOR_HANDLE,
+    out_b: D3D12_GPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(scale) = emitters_scale() else {
+        return false;
+    };
+    if items.is_empty()
+        || !params.s40.is_finite()
+        || params.s40 <= 1e-6
+        || !params.s2.is_finite()
+        || !params.s3.is_finite()
+        || params.s3 <= 0.0
+    {
+        return false;
+    }
+    static PASS: OnceLock<Option<LightMixPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        let host = host()?;
+        make_lightmix_pass(&host.device)
+            .inspect_err(|e| tracing::warn!(error = %e, "ambient: lightmix floor pass unavailable"))
+            .ok()
+    }) else {
+        return false;
+    };
+    let shifts = (params.shift_a & 0xffff) | ((params.shift_b & 0xffff) << 16);
+    let l = &list.list;
+    crate::cardzones::own(list, "layer: ambient lightmix floor");
+    // SAFETY: `LightMixOutputCS_Scene_*` just wrote `out_a` and `out_b` on this
+    // list with the title's shader-visible descriptor heap still bound; UAV
+    // barriers bracket our read-modify-write so downstream passes observe it.
+    unsafe {
+        uav_barrier(list);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pipeline);
+        l.SetComputeRootDescriptorTable(1, exposure);
+        l.SetComputeRootDescriptorTable(2, out_a);
+        l.SetComputeRootDescriptorTable(3, out_b);
+        for chunk in items.chunks(LIGHTMIX_BATCH) {
+            let mut words = [0u32; 40];
+            words[0] = params.s0.to_bits();
+            words[1] = params.s1.to_bits();
+            words[2] = params.s2.to_bits();
+            words[3] = params.s3.to_bits();
+            words[4] = params.s40.to_bits();
+            words[5] = scale.to_bits();
+            words[6] = chunk.len() as u32;
+            words[7] = shifts;
+            for (i, item) in chunk.iter().enumerate() {
+                let packed_idx = (item.index & 0x7fff_ffff) | if item.list_b { 0x8000_0000 } else { 0 };
+                words[8 + i * 2] = packed_idx;
+                words[8 + i * 2 + 1] = item.base_intensity.to_bits();
+            }
+            l.SetComputeRoot32BitConstants(0, 40, words.as_ptr().cast(), 0);
+            l.Dispatch(1, 1, 1);
+        }
+        uav_barrier(list);
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            scale,
+            s0 = params.s0,
+            s1 = params.s1,
+            s2 = params.s2,
+            s3 = params.s3,
+            s40 = params.s40,
+            items = items.len(),
+            shift_a = params.shift_a,
+            shift_b = params.shift_b,
+            "ambient: exposure-adaptive floor on LightMixOutputCS_Scene_* active (LARP_AMBIENT_EMITTERS)"
+        );
+    });
+    true
+}
+
+/// Captured G-Buffer views of an active planar mirror render pass on a command list.
+#[derive(Clone, Copy)]
+pub(crate) struct MirrorViews {
+    /// Title resource handle of the `R11G11B10_FLOAT` mirror HDR target (`RT0`).
+    pub(crate) target_rt0: usize,
+    /// Title shader-visible view heap handle active when `albedo`/`depth` were resolved.
+    pub(crate) heap_key: usize,
+    /// Mirror G-Buffer albedo (`Srv s0+584`, linearised via `R8G8B8A8_UNORM_SRGB`).
+    pub(crate) albedo: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Mirror G-Buffer depth (`Srv s0+880`, `R32_FLOAT_X8X24_TYPELESS`).
+    pub(crate) depth: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Dimensions of the mirror G-Buffer and HDR target (e.g. `[960, 544]`).
+    pub(crate) size: [u32; 2],
+}
+
+/// Compiled graphics pass for [`mirror_after`].
+struct MirrorPass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+const MIRROR_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), UAV(u1)"
+#define CELLS (64 * 36)
+cbuffer Params : register(b0) {
+    float level;
+    float constant;
+    float mirror_scale;
+    float ao_strength;
+    float near;
+    float tan_y;
+    uint width;
+    uint height;
+};
+Texture2D<float4> albedo_tex : register(t0);
+Texture2D<float> depth_tex : register(t1);
+RWStructuredBuffer<float4> cells : register(u1);
+
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+static const float2 MIRROR_AO_TAPS[8] = {
+    float2( 0.25000000,  0.00000000),
+    float2(-0.31932682,  0.29254962),
+    float2( 0.04887216, -0.55687696),
+    float2( 0.40244572,  0.52491742),
+    float2(-0.73853463, -0.13063569),
+    float2( 0.69960378, -0.44503212),
+    float2(-0.23399728,  0.87048418),
+    float2(-0.44627266, -0.85926819),
+};
+
+bool finite1(float v) { return (asuint(v) & 0x7f800000u) != 0x7f800000u; }
+bool finite3(float3 v) { return all((asuint(v) & 0x7f800000u) != 0x7f800000u); }
+
+float3 seen_fast(int2 p, int2 max_p, float2 xy_scale, float2 xy_bias) {
+    float d = depth_tex.Load(int3(clamp(p, int2(0, 0), max_p), 0));
+    float z = min(near / max(d, 1e-7), 1000.0);
+    float2 xy = (float2(p) * xy_scale + xy_bias) * z;
+    return float3(xy, z);
+}
+
+[RootSignature(RS)]
+float4 vs_main(uint id : SV_VertexID) : SV_Position {
+    float2 p = float2((id << 1) & 2, id & 2);
+    return float4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+
+[RootSignature(RS)]
+float4 ps_main(float4 pos : SV_Position) : SV_Target0 {
+    int2 max_p = max(int2(int(width) - 1, int(height) - 1), int2(0, 0));
+    int2 p = clamp(int2(pos.xy), int2(0, 0), max_p);
+    float d = depth_tex.Load(int3(p, 0));
+    if (!finite1(d) || !(d > 1e-7)) discard;
+
+    float3 room;
+    if (constant > 0.0) {
+        room = float3(1.0, 0.98, 0.94) * constant;
+    } else {
+        float4 r4 = cells[CELLS];
+        if (r4.a == 0.0 || !finite3(r4.rgb)) discard;
+        room = max(r4.rgb, 0.0) * level;
+        float rl = dot(room, LUMA);
+        float3 tint = float3(1.0, 0.96, 0.92);
+        if (rl > 1e-4) {
+            tint = lerp(tint, clamp(room / rl, 0.65, 1.45), 0.35);
+        }
+        room = max(room, tint * clamp(rl * 0.25, 0.01, 0.15));
+    }
+
+    float3 albedo = albedo_tex.Load(int3(p, 0)).rgb;
+    if (!finite3(albedo)) discard;
+    albedo = max(albedo, 0.0);
+
+    float2 size = float2(width, height);
+    float2 inv_size = 1.0 / max(size, float2(1.0, 1.0));
+    float tan_x = tan_y * (size.x * inv_size.y);
+    float2 xy_scale = float2(2.0 * tan_x * inv_size.x, -2.0 * tan_y * inv_size.y);
+    float2 xy_bias = float2(tan_x * (inv_size.x - 1.0), tan_y * (1.0 - inv_size.y));
+
+    float3 c = seen_fast(p, max_p, xy_scale, xy_bias);
+    if (c.z >= 999.0) discard;
+    float3 l = seen_fast(p + int2(-1, 0), max_p, xy_scale, xy_bias);
+    float3 r = seen_fast(p + int2( 1, 0), max_p, xy_scale, xy_bias);
+    float3 u = seen_fast(p + int2( 0,-1), max_p, xy_scale, xy_bias);
+    float3 b = seen_fast(p + int2( 0, 1), max_p, xy_scale, xy_bias);
+    float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
+    float3 dy = abs(u.z - c.z) < abs(b.z - c.z) ? c - u : b - c;
+    float3 n = normalize(cross(dy, dx) + float3(0.0, 0.0, -1e-9));
+    if (dot(n, c) > 0.0) n = -n;
+
+    float open = 1.0;
+    float radius = 0.45;
+    float px = min(radius * size.y / (2.0 * tan_y * c.z), 64.0);
+    if (ao_strength > 0.0 && px >= 1.5 && c.z < 200.0) {
+        float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
+        float sn, cs;
+        sincos(noise * 6.2831853, sn, cs);
+        float2 rot_x = float2(cs, sn) * px;
+        float2 rot_y = float2(-sn, cs) * px;
+        float bias = 0.004 * c.z + 0.005;
+        float inv_r2 = 1.0 / (radius * radius);
+        float occ = 0.0;
+        [unroll]
+        for (int i = 0; i < 8; i++) {
+            float2 t = MIRROR_AO_TAPS[i];
+            float2 o = t.x * rot_x + t.y * rot_y;
+            float3 v = seen_fast(p + int2(round(o)), max_p, xy_scale, xy_bias) - c;
+            float vv = dot(v, v);
+            float over = dot(v, n) - bias;
+            occ += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
+        }
+        open = max(saturate(1.0 - ao_strength * (2.0 / 8.0) * occ), 0.45);
+    }
+    if (!finite1(open)) open = 1.0;
+
+    // Subtle overhead hemisphere shading gives faces and geometry natural 3D depth.
+    float hemi = lerp(0.75, 1.15, saturate(n.y * 0.5 + 0.5));
+    float3 lit = albedo * room * mirror_scale * open * hemi;
+    if (!finite3(lit)) discard;
+    return float4(max(lit, 0.0), 1.0);
+}
+"#;
+
+fn make_mirror_pass(device: &ID3D12Device) -> windows::core::Result<MirrorPass> {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+    let vs = crate::host::compile(MIRROR_SOURCE, s!("vs_main"), s!("vs_5_1"))?;
+    let ps = crate::host::compile(MIRROR_SOURCE, s!("ps_main"), s!("ps_5_1"))?;
+    // SAFETY: `vs` embeds the root signature; both bytecodes live across PSO creation.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs)?;
+        let mut blend = D3D12_BLEND_DESC::default();
+        blend.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: true.into(),
+            SrcBlend: D3D12_BLEND_ONE,
+            DestBlend: D3D12_BLEND_ONE,
+            BlendOp: D3D12_BLEND_OP_MAX,
+            SrcBlendAlpha: D3D12_BLEND_ONE,
+            DestBlendAlpha: D3D12_BLEND_ONE,
+            BlendOpAlpha: D3D12_BLEND_OP_MAX,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            ..Default::default()
+        };
+        let raster = D3D12_RASTERIZER_DESC {
+            FillMode: D3D12_FILL_MODE_SOLID,
+            CullMode: D3D12_CULL_MODE_NONE,
+            DepthClipEnable: false.into(),
+            ..Default::default()
+        };
+        let depth_stencil = D3D12_DEPTH_STENCIL_DESC {
+            DepthEnable: false.into(),
+            StencilEnable: false.into(),
+            ..Default::default()
+        };
+        let mut rtv_formats = [DXGI_FORMAT_UNKNOWN; 8];
+        rtv_formats[0] = DXGI_FORMAT_R11G11B10_FLOAT;
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+            BlendState: blend,
+            SampleMask: u32::MAX,
+            RasterizerState: raster,
+            DepthStencilState: depth_stencil,
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 1,
+            RTVFormats: rtv_formats,
+            DSVFormat: DXGI_FORMAT_UNKNOWN,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        Ok(MirrorPass { root, pipeline: device.CreateGraphicsPipelineState(&desc)? })
+    }
+}
+
+/// Injects room ambient indirect light (`ambient::around()`) into the currently
+/// bound planar mirror `R11G11B10_FLOAT` HDR target right after
+/// `ps_mirror_volumetric_scattering_transmittance` (and before `ps_mirror_taa_default`),
+/// using `BLEND_OP_MAX` so direct sunlight/lamps/sky stay untouched while shaded
+/// indoor reflections (characters, walls, furniture) are lit with depth AO.
+pub(crate) fn mirror_after(list: &HostList, views: &MirrorViews) -> bool {
+    let Some(scale) = mirror_scale() else {
+        return false;
+    };
+    if views.size[0] == 0 || views.size[1] == 0 {
+        return false;
+    }
+    let Some((cells, _points, level, constant)) = around() else {
+        return false;
+    };
+    static PASS: OnceLock<Option<MirrorPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        let host = host()?;
+        make_mirror_pass(&host.device)
+            .inspect_err(|e| tracing::warn!(error = %e, "ambient: planar mirror pass unavailable"))
+            .ok()
+    }) else {
+        return false;
+    };
+    list.keep(cells);
+    let [ao_strength, _] = shade();
+    let words = [
+        level.to_bits(),
+        constant.to_bits(),
+        scale.to_bits(),
+        ao_strength.to_bits(),
+        0.1f32.to_bits(),
+        0.45f32.to_bits(),
+        views.size[0],
+        views.size[1],
+    ];
+    let l = &list.list;
+    crate::cardzones::own(list, "layer: ambient mirror");
+    // SAFETY: `ps_mirror_volumetric_scattering_transmittance` just finished on
+    // this graphics list with `RT0` (`R11G11B10_FLOAT`), mirror viewport,
+    // scissor, and shader-visible view heap still bound; `cells` is kept live
+    // in `UNORDERED_ACCESS` state and only read.
+    unsafe {
+        l.SetGraphicsRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pipeline);
+        l.SetGraphicsRoot32BitConstants(0, 8, words.as_ptr().cast(), 0);
+        l.SetGraphicsRootDescriptorTable(1, views.albedo);
+        l.SetGraphicsRootDescriptorTable(2, views.depth);
+        l.SetGraphicsRootUnorderedAccessView(3, cells.GetGPUVirtualAddress());
+        l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        l.DrawInstanced(3, 1, 0, 0);
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            scale,
+            level,
+            constant,
+            size = ?views.size,
+            "ambient: planar mirror indirect lighting pass active (LARP_AMBIENT_MIRROR)"
+        );
+    });
+    true
+}
+
 /// Zero-clears auxiliary 2D UAV textures before skipping `CS_ScreenProbes_TemporalResolve`
 /// so no downstream pass (hair, puddles, volumetrics) ever reads uninitialized aliased VRAM.
 pub(crate) fn clear_zero_uavs(
@@ -2319,6 +2872,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         Role::Air | Role::Alpha => "layer: ambient air",
         Role::Resolve => "layer: ambient resolve",
         Role::Miss => "layer: ambient miss",
+        Role::LightMix => return false,
     });
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -2377,6 +2931,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.gather, 10, 12, 1);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            Role::LightMix => unreachable!(),
         }
     }
     true
@@ -2525,6 +3080,77 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(zero_kind(&r8g8), Some(ZeroKind::F2)));
+    }
+
+    #[test]
+    fn lightmix_floor_shader_compiles_and_matches_roles() {
+        let code = crate::host::compile(LIGHTMIX_FLOOR_SOURCE, s!("main"), s!("cs_5_1"))
+            .expect("LIGHTMIX_FLOOR_SOURCE must compile with cs_5_1");
+        assert!(!code.is_empty());
+        assert_eq!(
+            role(b"xxxxLightMixOutputCS_Scene_Emitters_352ecd94_Wrapped.pdb"),
+            Some(Role::LightMix)
+        );
+        assert_eq!(
+            role(b"xxxxLightMixOutputCS_Scene_Lights_352ecd94_Wrapped.pdb"),
+            Some(Role::LightMix)
+        );
+        assert_eq!(
+            role(b"xxxxLightMixOutputCS_CombinedThrow_ff132898_Wrapped.pdb"),
+            None
+        );
+
+        // Verify exact Schlick auto-brightness curve preserves natural scaling
+        // across outside, store, house, and night exposures (Issue #16).
+        let eval = |exposure: f32, s40: f32| -> f32 {
+            let (s0, s1, s2, s3, k) = (50.0f32, 0.36754447f32, 0.0002f32, 2.2f32, 1.0f32);
+            let v8 = (k / (1.0 + k)) / exposure;
+            let inv = 1.0 / s40;
+            let p = (s0 * inv).clamp(0.0, 1.0);
+            let x = (v8 * inv).clamp(0.0, 1.0);
+            let d = s1 * (p - x);
+            let c = if x < p {
+                (x * p) / (d + x)
+            } else {
+                1.0 + ((x - 1.0) * (1.0 - p)) / ((1.00000095 - x) - d)
+            };
+            s2.max(s3 * c.clamp(0.0, 1.0))
+        };
+        let mult_outside = eval(0.000230, 5000.0);
+        let mult_store = eval(0.000574, 5000.0);
+        let mult_house = eval(0.0694, 5000.0);
+        let mult_night = eval(0.20, 5000.0);
+        assert!(mult_outside > mult_store && mult_store > mult_house && mult_house > mult_night);
+        assert!(mult_house > 0.0002 * 20.0, "house floor must lift collapsed 0.0002 emitters");
+        assert!(mult_store > 0.0002 * 500.0, "store floor must lift collapsed 0.0002 emitters");
+    }
+
+    #[test]
+    fn mirror_pass_shaders_compile_and_match_roles() {
+        let vs = crate::host::compile(MIRROR_SOURCE, s!("vs_main"), s!("vs_5_1"))
+            .expect("MIRROR_SOURCE vs_main must compile with vs_5_1");
+        let ps = crate::host::compile(MIRROR_SOURCE, s!("ps_main"), s!("ps_5_1"))
+            .expect("MIRROR_SOURCE ps_main must compile with ps_5_1");
+        assert!(!vs.is_empty() && !ps.is_empty());
+        if let Some(h) = host() {
+            make_mirror_pass(&h.device).expect("MirrorPass graphics PSO must create on host GPU");
+        }
+        assert_eq!(
+            mirror_role(b"xxxxPS_MIRROR_PBR_MATERIAL_STANDARD_5f34c83e_Wrapped.pdb"),
+            Some(MirrorRole::Pbr)
+        );
+        assert_eq!(
+            mirror_role(b"xxxxPS_MIRROR_PBR_MATERIAL_SKIN_5f34c83e_Wrapped.pdb"),
+            Some(MirrorRole::Pbr)
+        );
+        assert_eq!(
+            mirror_role(b"xxxxps_mirror_volumetric_scattering_transmittance_c35156a8_Wrapped.pdb"),
+            Some(MirrorRole::Fog)
+        );
+        assert_eq!(
+            mirror_role(b"xxxxTL_PS_PBR_MATERIAL_STANDARD_42ad1e50_Wrapped.pdb"),
+            None
+        );
     }
 
     #[test]
