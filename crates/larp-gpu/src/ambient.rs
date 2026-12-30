@@ -124,6 +124,11 @@ fn is_miss(container: &[u8]) -> bool {
 /// and reads the scene's depth, and where the other writes the light of
 /// visible surfaces: root parameter and place in its table, in dwords.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+/// Extra light layers written by `CS_ScreenProbes_TemporalResolve` for pixels
+/// with material flag bits 2 and 3 (rough specular / subsurface / hair):
+/// four packed RGB9E5 (`R32_UINT`) UAVs and one `R11G11B10_FLOAT` UAV.
+pub(crate) const RESOLVE_AUX_U32: [(u8, u32); 4] = [(1, 152), (1, 160), (1, 168), (1, 200)];
+pub(crate) const RESOLVE_AUX_F3: (u8, u32) = (1, 192);
 pub(crate) const DEPTH: (u8, u32) = (0, 464);
 pub(crate) const RADIANCE: (u8, u32) = (1, 16);
 /// Where the light the air scatters is.
@@ -381,9 +386,52 @@ fn memory_now() -> [f32; 3] {
     ]
 }
 
+fn parse_positive_cap(s: &str) -> Option<f32> {
+    let s = s.trim();
+    if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+        return None;
+    }
+    s.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0)
+}
+
+/// `LARP_AMBIENT_CAP=<most>`: upper bound multiple of the scene estimate in the
+/// main diffuse probe layer (`s1+176`) when ray tracing is off (default `1.5`;
+/// was `4.0`, which allowed 4x unoccluded sky-miss spikes in shaded doorways).
+fn nort_cap() -> f32 {
+    static CAP: OnceLock<f32> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_AMBIENT_CAP") {
+            return parse_positive_cap(&v).unwrap_or(4.0).clamp(1.0, 16.0);
+        }
+        1.5
+    })
+}
+
+/// `LARP_AMBIENT_AUX_CAP=<K>`: proportional luminance cap (multiple of the
+/// corrected diffuse probe `s1+176`) on the five auxiliary light UAVs written
+/// by `CS_ScreenProbes_TemporalResolve` (`s1+152, 160, 168, 200` RGB9E5 and
+/// `s1+192` R11G11B10) when ray tracing is off. Defaults to `1.0` on non-RT
+/// GPUs (`0`/`off` disables). Preserves outdoor rough specular/subsurface
+/// bit-for-bit where `luma <= K * luma(light)` while eliminating doorway
+/// sky-miss white rim-glow on characters.
+fn aux_cap() -> Option<f32> {
+    static CAP: OnceLock<Option<f32>> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_AMBIENT_AUX_CAP") {
+            return parse_positive_cap(&v).map(|k| k.clamp(0.1, 16.0));
+        }
+        if !crate::rt::on() { Some(1.0) } else { None }
+    })
+}
+
+pub(crate) fn aux_cap_on() -> bool {
+    aux_cap().is_some()
+}
+
 fn bounds() -> (f32, f32) {
     match band_now() {
         Some(band) => bounds_of(Some(band), crate::rt::on()),
+        None if !crate::rt::on() => (1.0, nort_cap()),
         None => bounds_of(None, false),
     }
 }
@@ -1698,6 +1746,142 @@ fn zero_kind(desc: &D3D12_RESOURCE_DESC) -> Option<ZeroKind> {
     }
 }
 
+struct AuxClampPass {
+    root: ID3D12RootSignature,
+    pipeline: ID3D12PipelineState,
+}
+
+const AUX_CLAMP_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=3, b0), DescriptorTable(UAV(u0)), DescriptorTable(UAV(u1)), DescriptorTable(UAV(u2)), DescriptorTable(UAV(u3)), DescriptorTable(UAV(u4)), DescriptorTable(UAV(u5))"
+cbuffer Params : register(b0) { float cap; uint width; uint height; };
+RWTexture2D<uint> light : register(u0);
+RWTexture2D<uint> aux0 : register(u1);
+RWTexture2D<uint> aux1 : register(u2);
+RWTexture2D<uint> aux2 : register(u3);
+RWTexture2D<uint> aux3 : register(u4);
+RWTexture2D<float3> aux4 : register(u5);
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+float3 unpack(uint v) {
+    return float3(v & 511u, (v >> 9) & 511u, (v >> 18) & 511u) * exp2(float(v >> 27) - 24.0);
+}
+uint pack(float3 c) {
+    c = clamp(c, 0.0, 65408.0);
+    float top = max(c.r, max(c.g, c.b));
+    int e = clamp(int(floor(log2(max(top, 1e-9)))) + 16, 0, 31);
+    float scale = exp2(float(24 - e));
+    if (top * scale >= 511.5) { e = min(e + 1, 31); scale = exp2(float(24 - e)); }
+    uint3 m = min(uint3(c * scale + 0.5), 511u);
+    return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
+}
+#define CLAMP_U(TEX) do { \
+    uint raw = TEX[p]; \
+    if (raw != 0u) { \
+        float3 c = unpack(raw); \
+        if (any(isnan(c)) || any(isinf(c))) { \
+            TEX[p] = 0u; \
+        } else { \
+            float l = dot(c, LUMA); \
+            if (l > top) { \
+                TEX[p] = pack(c * (top / l)); \
+            } \
+        } \
+    } \
+} while (0)
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) {
+    if (at.x >= width || at.y >= height) return;
+    uint2 p = at.xy;
+    float3 base = unpack(light[p]);
+    base = (any(isnan(base)) || any(isinf(base))) ? 0.0 : max(base, 0.0);
+    float top = max(dot(base, LUMA) * cap, 1e-6);
+    CLAMP_U(aux0);
+    CLAMP_U(aux1);
+    CLAMP_U(aux2);
+    CLAMP_U(aux3);
+    float3 c4 = aux4[p];
+    if (any(isnan(c4)) || any(isinf(c4))) {
+        aux4[p] = float3(0.0, 0.0, 0.0);
+    } else {
+        float l4 = dot(c4, LUMA);
+        if (l4 > top) {
+            aux4[p] = c4 * (top / l4);
+        }
+    }
+}
+"#;
+
+fn make_aux_clamp_pass(device: &ID3D12Device) -> windows::core::Result<AuxClampPass> {
+    let code = crate::host::compile(AUX_CLAMP_SOURCE, s!("main"), s!("cs_5_1"))?;
+    // SAFETY: the shader contains its root signature; the code lives through creation.
+    unsafe {
+        let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+            ..Default::default()
+        };
+        Ok(AuxClampPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
+    }
+}
+
+/// Proportionally clamps the five auxiliary light UAVs written by
+/// `CS_ScreenProbes_TemporalResolve` (`s1+152, 160, 168, 200` RGB9E5 and
+/// `s1+192` R11G11B10) to `LARP_AMBIENT_AUX_CAP * luma(light[p])` in a single
+/// compute dispatch, keeping legitimate outdoor rough specular/subsurface
+/// bit-for-bit untouched while removing non-RT doorway sky-miss white rim-glow.
+pub(crate) fn clamp_aux_uavs(
+    list: &HostList,
+    size: [u32; 2],
+    light: D3D12_GPU_DESCRIPTOR_HANDLE,
+    aux_u32: [D3D12_GPU_DESCRIPTOR_HANDLE; 4],
+    aux_f3: D3D12_GPU_DESCRIPTOR_HANDLE,
+) -> bool {
+    let Some(cap) = aux_cap() else {
+        return false;
+    };
+    if size[0] == 0 || size[1] == 0 {
+        return false;
+    }
+    static PASS: OnceLock<Option<AuxClampPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        let host = host()?;
+        make_aux_clamp_pass(&host.device)
+            .inspect_err(|e| tracing::warn!(error = %e, "ambient: aux clamp pass unavailable"))
+            .ok()
+    }) else {
+        return false;
+    };
+    let words = [cap.to_bits(), size[0], size[1]];
+    let l = &list.list;
+    crate::cardzones::own(list, "layer: ambient aux clamp");
+    // SAFETY: `ambient::after(Role::Resolve)` just finished with a UAV barrier
+    // and left the title's view heap bound; all 6 UAV handles belong to live
+    // textures of matching `size` from the same dispatch.
+    unsafe {
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(&pass.pipeline);
+        l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, light);
+        l.SetComputeRootDescriptorTable(2, aux_u32[0]);
+        l.SetComputeRootDescriptorTable(3, aux_u32[1]);
+        l.SetComputeRootDescriptorTable(4, aux_u32[2]);
+        l.SetComputeRootDescriptorTable(5, aux_u32[3]);
+        l.SetComputeRootDescriptorTable(6, aux_f3);
+        l.Dispatch(size[0].div_ceil(8), size[1].div_ceil(8), 1);
+        uav_barrier(list);
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!(
+            cap,
+            size = ?size,
+            "ambient: proportional clamp on ScreenProbes aux light UAVs active (LARP_AMBIENT_AUX_CAP)"
+        );
+    });
+    true
+}
+
 /// Zero-clears auxiliary 2D UAV textures before skipping `CS_ScreenProbes_TemporalResolve`
 /// so no downstream pass (hair, puddles, volumetrics) ever reads uninitialized aliased VRAM.
 pub(crate) fn clear_zero_uavs(
@@ -2322,6 +2506,26 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn aux_clamp_shader_compiles_and_zero_kind_accepts_r8g8() {
+        let code = crate::host::compile(AUX_CLAMP_SOURCE, s!("main"), s!("cs_5_1"))
+            .expect("AUX_CLAMP_SOURCE must compile with cs_5_1");
+        assert!(!code.is_empty());
+        assert_eq!(parse_positive_cap("0"), None);
+        assert_eq!(parse_positive_cap("off"), None);
+        assert_eq!(parse_positive_cap("1.25"), Some(1.25));
+        let r8g8 = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8_UNORM,
+            Width: 960,
+            Height: 544,
+            DepthOrArraySize: 1,
+            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        assert!(matches!(zero_kind(&r8g8), Some(ZeroKind::F2)));
+    }
 
     #[test]
     fn v100_ambient_pipeline_test() {

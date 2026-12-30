@@ -5975,7 +5975,7 @@ impl State {
         let Some((seen, depth)) = depth else {
             return false;
         };
-        crate::ambient::after(list, role, &Views {
+        let ok = crate::ambient::after(list, role, &Views {
             image,
             depth,
             size: [of.Width as u32, of.Height],
@@ -5986,7 +5986,43 @@ impl State {
                 && (seen.Width, seen.Height) == (of.Width, of.Height)
                 && seen.SampleDesc.Count == 1 && of.SampleDesc.Count == 1
                 && seen.DepthOrArraySize == 1 && of.DepthOrArraySize == 1,
-        })
+        });
+        if ok
+            && role == Role::Resolve
+            && !crate::rt::on()
+            && !crate::ambient::replace_resolve()
+            && !crate::ambient::zero_replace_resolve()
+            && crate::ambient::aux_cap_on()
+        {
+            use crate::ambient::{RESOLVE_AUX_F3, RESOLVE_AUX_U32};
+            use windows::Win32::Graphics::Dxgi::Common::{
+                DXGI_FORMAT_R11G11B10_FLOAT, DXGI_FORMAT_R32_UINT,
+            };
+            let matches_2d = |d: &D3D12_RESOURCE_DESC, fmt| {
+                d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && d.Format == fmt
+                    && d.Width == of.Width
+                    && d.Height == of.Height
+                    && d.DepthOrArraySize == 1
+                    && d.SampleDesc.Count == 1
+            };
+            let u0 = entry(ResourceType::Uav, RESOLVE_AUX_U32[0]);
+            let u1 = entry(ResourceType::Uav, RESOLVE_AUX_U32[1]);
+            let u2 = entry(ResourceType::Uav, RESOLVE_AUX_U32[2]);
+            let u3 = entry(ResourceType::Uav, RESOLVE_AUX_U32[3]);
+            let f3 = entry(ResourceType::Uav, RESOLVE_AUX_F3);
+            if let (Some((d0, h0)), Some((d1, h1)), Some((d2, h2)), Some((d3, h3)), Some((df, hf))) =
+                (u0, u1, u2, u3, f3)
+                && matches_2d(&d0, DXGI_FORMAT_R32_UINT)
+                && matches_2d(&d1, DXGI_FORMAT_R32_UINT)
+                && matches_2d(&d2, DXGI_FORMAT_R32_UINT)
+                && matches_2d(&d3, DXGI_FORMAT_R32_UINT)
+                && matches_2d(&df, DXGI_FORMAT_R11G11B10_FLOAT)
+            {
+                crate::ambient::clamp_aux_uavs(list, [of.Width as u32, of.Height], image, [h0, h1, h2, h3], hf);
+            }
+        }
+        ok
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
