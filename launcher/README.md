@@ -6,6 +6,7 @@ C# sources of the two launchers in the package root. `Larp-Navi Seletor.exe` is 
 |---|---|
 | `LarpNaviCore.cs` | Shared code: the choice behind each key, the `user.env` lines, the `settings.ini` / `settings.mode` switch (with `settings.rdna1.ini`), the first-run game folder picker and the `launch.ps1` run. |
 | `LarpNaviSeletor.cs` | The Seletor window (keyboard, mouse, XInput controller). |
+| `LarpNaviControls.cs` | The Controls window of the Seletor (per-action keys in `controls.ini`). Its `K(...)` / `V(...)` tables mirror `CONTROLS`, `parse_vk` and `vk_name` in `crates/larp-hle/src/modules/gameinput/mouse.rs`; the test `launcher_table_matches_controls` there compares them, so keep one row per line. |
 | `LarpNavi.cs` | The one-click launcher. |
 | `build.cmd` | Builds both exes with the .NET Framework 4 `csc.exe` that ships with Windows, one folder above this one (in the package this folder is `launcher-src\`). |
 | `larp-navi.ico`, `make-ico.ps1` | The icon and the script that made it. |
@@ -26,4 +27,4 @@ powershell -NoProfile -ExecutionPolicy Bypass -File launcher\test-oracle\matrix.
 
 A launcher change passes when every row has `env_ok`, `settings_ok`, `dryrun_igual` and the `semmouse_*` columns true and all exit codes 0: the generated `user.env` differs only in line 1 (the comment naming who wrote it), and `settings.ini` / `settings.mode` / `settings.rdna1.ini` match byte for byte. A deliberate change to the presets needs the same change in the oracle first.
 
-Hidden test options: `"Larp-Navi Seletor.exe" --dry-run <file.env> [<data\7952987A folder>] --choices 2/8/1 [--sem-mouse]` and `Larp-Navi.exe --dry-run <file.env> [<data\7952987A folder>] [--sem-mouse]`. They write only the files they are given.
+Hidden test options: `"Larp-Navi Seletor.exe" --dry-run <file.env> [<data\7952987A folder>] --choices 2/8/1 [--sem-mouse]` and `Larp-Navi.exe --dry-run <file.env> [<data\7952987A folder>] [--sem-mouse]`. They write only the files they are given. `"Larp-Navi Seletor.exe" --test-controls` checks the `controls.ini` code (exit code 0: passed) and touches no file outside the temp folder.

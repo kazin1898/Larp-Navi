@@ -235,7 +235,7 @@ sealed class Escolha
 
 static class LarpCore
 {
-    public const string CompiledVersion = "v17.5";
+    public const string CompiledVersion = "v17.6";
     public static readonly string AppVersion = DetectAppVersion();
     public const string RepoOwner = "kazin1898";
     public const string RepoName = "Larp-Navi";

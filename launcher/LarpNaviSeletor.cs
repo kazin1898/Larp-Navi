@@ -24,9 +24,9 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("Larp-Navi Seletor")]
 [assembly: AssemblyProduct("Larp-Navi")]
-[assembly: AssemblyDescription("GTA VI Larp-Navi v17.5: launcher RDNA 1 moderno bilingue com F10 ao vivo e update via GitHub")]
-[assembly: AssemblyVersion("17.5.0.0")]
-[assembly: AssemblyFileVersion("17.5.0.0")]
+[assembly: AssemblyDescription("GTA VI Larp-Navi v17.6: launcher RDNA 1 moderno bilingue com teclas por acao, F10 ao vivo e update via GitHub")]
+[assembly: AssemblyVersion("17.6.0.0")]
+[assembly: AssemblyFileVersion("17.6.0.0")]
 
 static class Seletor
 {
@@ -43,6 +43,7 @@ static class Seletor
     {
         if (args.Length >= 1 && args[0] == "--dry-run") return DryRun(args);
         if (args.Length >= 1 && args[0] == "--test-updater") return TestUpdater();
+        if (args.Length >= 1 && args[0] == "--test-controls") return ControlsSelfTest.Run();
 
         bool semMouseArg = LarpCore.TirarSemMouse(ref args);
         string root = LarpCore.PastaDoExe();
@@ -885,7 +886,7 @@ sealed class LauncherWindow : Window
 
     // Textos dinamicos
     readonly TextBlock txtSub, txtPresetSec, txtCompareLink, txtInfoTitle, txtInfoTag, txtInfoBody;
-    readonly TextBlock txtResSec, txtResReadout, txtUpSec, txtScaleSec, txtInternalRes, txtFgSec, txtInputSec;
+    readonly TextBlock txtResSec, txtResReadout, txtUpSec, txtScaleSec, txtInternalRes, txtFgSec, txtInputSec, txtKeysLink;
     readonly TextBlock txtSummary, txtHint, txtLogsLink;
     readonly Border infoCard;
     readonly TranslateTransform infoSlide;
@@ -893,7 +894,7 @@ sealed class LauncherWindow : Window
     // Controles interativos
     readonly AnimatedSegment segPreset, segRes, segUpscaler, segInput;
     readonly ModernDropdown ddScale, ddFg;
-    readonly ModernButton btnLang, btnUpdate, btnAdv, btnPlay;
+    readonly ModernButton btnLang, btnUpdate, btnKeys, btnAdv, btnPlay;
 
     int activeRow;
 
@@ -1014,19 +1015,24 @@ sealed class LauncherWindow : Window
         hGrid.Children.Add(brandStack);
 
         var topActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        btnLang = new ModernButton(en ? "EN / PT" : "PT / EN", false, 32, 12);
+        btnLang = new ModernButton(en ? "EN / PT" : "PT / EN", false, 32, 9);
         btnLang.Margin = new Thickness(0, 0, 8, 0);
         btnLang.Clicked += delegate { en = !en; ApplyLanguage(); };
 
-        btnUpdate = new ModernButton("\u21bb Update", false, 32, 12);
+        btnUpdate = new ModernButton("\u21bb Update", false, 32, 9);
         btnUpdate.Margin = new Thickness(0, 0, 8, 0);
         btnUpdate.Clicked += delegate { OnUpdateClicked(); };
 
-        btnAdv = new ModernButton("", false, 32, 12);
+        btnKeys = new ModernButton("", false, 32, 9);
+        btnKeys.Margin = new Thickness(0, 0, 8, 0);
+        btnKeys.Clicked += delegate { OpenControls(); };
+
+        btnAdv = new ModernButton("", false, 32, 9);
         btnAdv.Clicked += delegate { OpenAdvanced(); };
 
         topActions.Children.Add(btnLang);
         topActions.Children.Add(btnUpdate);
+        topActions.Children.Add(btnKeys);
         topActions.Children.Add(btnAdv);
         Grid.SetColumn(topActions, 1);
         hGrid.Children.Add(topActions);
@@ -1248,7 +1254,21 @@ sealed class LauncherWindow : Window
             new SegmentOption("Pad+KB"), new SegmentOption("Pad")
         }, inicial.SemMouse ? 1 : 0, 42);
         segInput.Changed += delegate { UpdateStateUi(false); };
-        inpCol.Children.Add(txtInputSec);
+        txtKeysLink = new TextBlock
+        {
+            FontSize = 11.5,
+            FontWeight = FontWeights.Medium,
+            Foreground = UiTheme.B(UiTheme.AccentLight),
+            Background = Brushes.Transparent,
+            Cursor = Cursors.Hand,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Top
+        };
+        txtKeysLink.MouseLeftButtonUp += delegate { OpenControls(); };
+        var inpHead = new Grid();
+        inpHead.Children.Add(txtInputSec);
+        inpHead.Children.Add(txtKeysLink);
+        inpCol.Children.Add(inpHead);
         inpCol.Children.Add(segInput);
         Grid.SetColumn(inpCol, 2);
         row4.Children.Add(inpCol);
@@ -1344,6 +1364,7 @@ sealed class LauncherWindow : Window
         int fIdx = ddFg.Selected;
 
         btnLang.ButtonText = en ? "EN / PT" : "PT / EN";
+        btnKeys.ButtonText = en ? "\u2328 Controls" : "\u2328 Controles";
         btnAdv.ButtonText = en ? "\u2699 Advanced" : "\u2699 Avan\u00e7ado";
         if (latestRelease == null || !latestRelease.IsNewer)
             btnUpdate.ButtonText = en ? "\u21bb Update" : "\u21bb Atualizar";
@@ -1358,6 +1379,7 @@ sealed class LauncherWindow : Window
         txtScaleSec.Text = en ? "UPSCALER SCALE (INTERNAL RES)" : "ESCALA DO UPSCALER (RES. INTERNA)";
         txtFgSec.Text = en ? "4. FRAME GENERATION (LIVE IN F10)" : "4. FRAME GENERATION (AO VIVO NO F10)";
         txtInputSec.Text = en ? "CONTROLS" : "CONTROLES";
+        txtKeysLink.Text = en ? "Change keys" : "Mudar teclas";
         btnPlay.ButtonText = en ? "\u25b6  PLAY" : "\u25b6  JOGAR";
 
         string rec = en ? "\u2605 Recommended" : "\u2605 Recomendado";
@@ -1544,6 +1566,12 @@ sealed class LauncherWindow : Window
     void OpenCompare()
     {
         var w = new CompareWindow(en) { Owner = this };
+        w.ShowDialog();
+    }
+
+    void OpenControls()
+    {
+        var w = new ControlsWindow(root, en, segInput.Selected == 1) { Owner = this };
         w.ShowDialog();
     }
 

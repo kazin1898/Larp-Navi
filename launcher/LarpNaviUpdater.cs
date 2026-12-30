@@ -213,7 +213,7 @@ static class GitHubUpdater
             "$topDirs = @(Get-ChildItem -LiteralPath $extractDir -Directory)\r\n" +
             "$topFiles = @(Get-ChildItem -LiteralPath $extractDir -File)\r\n" +
             "if ($topFiles.Count -eq 0 -and $topDirs.Count -eq 1) { $src = $topDirs[0].FullName }\r\n" +
-            "$skipExact = @('game-dir.txt','user.ps1','user.env','Larp-Navi Seletor.ini','options.ini')\r\n" +
+            "$skipExact = @('game-dir.txt','user.ps1','user.env','Larp-Navi Seletor.ini','options.ini','controls.ini','data\\7952987A\\controls.ini','bin\\controls.ini')\r\n" +
             "$seedOnly = @('data\\7952987A\\settings.ini','data\\7952987A\\settings.mode','data\\7952987A\\settings.rdna1.ini')\r\n" +
             "Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {\r\n" +
             "    $rel = $_.FullName.Substring($src.Length).TrimStart('\\','/')\r\n" +

@@ -437,9 +437,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
             } else if vk == 0x2E {
                 match mouse::clear_control(meta.key) {
-                    Ok(path) => {
+                    Ok((inherits, path)) => {
                         s.menu.note = Some(format!(
-                            "Cleared {} (saved to {}).",
+                            "{} {} (saved to {}).",
+                            if inherits { "Back to the general keys:" } else { "Cleared" },
                             meta.label,
                             path.file_name().unwrap_or_default().to_string_lossy()
                         ));
@@ -1201,6 +1202,11 @@ fn show_controls(s: &State) {
 
     let effect_text = if s.menu.rebind.is_some() {
         "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
+    } else if let Some(ControlRow::Bind(i)) = list.get(at).copied()
+        && mouse::CONTROLS[i].inherits.is_some()
+    {
+        "Applies immediately and updates controls.ini. Enter, then Delete clears it; Delete on an unbound row gives it the general keys again."
+            .to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!(
             "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",

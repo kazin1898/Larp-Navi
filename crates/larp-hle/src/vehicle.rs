@@ -209,10 +209,16 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
+    let scoped_keys = mouse::scoped_keys_wanted();
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
         if driving || hook_auto_center || weapon_read || flight_keys {
             tracing::warn!(
                 "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
+            );
+        }
+        if scoped_keys {
+            tracing::warn!(
+                "vehicle controls: not for this build, the foot_* keys act everywhere and the veh_* keys nowhere"
             );
         }
         return;
@@ -373,6 +379,13 @@ fn in_play(base: usize) -> bool {
 /// `base` is the mapped build 1.0.2.1 image.
 pub unsafe fn know_image(base: usize) {
     BASE.store(base, Ordering::Release);
+}
+
+/// Whether the title is build 1.0.2.1 with its image known, so that
+/// [`playing`] and [`seat`] mean what they say: on another build they are
+/// always false / none.
+pub(crate) fn build_known() -> bool {
+    BASE.load(Ordering::Acquire) != 0
 }
 
 /// The title is in play: no front end, pause or map.
