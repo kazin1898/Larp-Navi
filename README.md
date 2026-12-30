@@ -16,11 +16,40 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 
 ---
 
-## Versão atual: v17.4
+## Versão atual: v17.6
 
-[**Baixar Larp-Navi-v17.4-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.4/Larp-Navi-v17.4-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.4) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+[**Baixar Larp-Navi-v17.6-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.6/Larp-Navi-v17.6-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.6) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
 
-> **Nota de progresso:** a v17.4 já é a melhor build que produzimos até agora em estabilidade e fluidez, mas **ainda não contém todas as otimizações planejadas**. Publicamos esta atualização para não deixar o projeto muito tempo parado enquanto avançamos na próxima leva de melhorias.
+> **Cache de shaders:** quem já está na **v17.5** atualiza com **ZERO recompilação de shaders (`Cache: NONE`)**. Quem vem da v17.4 ou anterior compila o cache uma única vez (devido aos passes do tradutor RDNA 1 e correções #13/#14 da v17.5).
+
+### v17.6 — Correção do Celular em Interiores (#16), Reflexo em Tempo Real nos Espelhos e Keymapping Contextual no Launcher
+
+- **Corrigida a tela do celular apagando em interiores (Fixes #16):**
+  - Piso adaptativo por exposição (`LARP_AMBIENT_EMITTERS=1.0`, `RUNTIME_ONLY`, `< 0,01 ms`) executado logo após `LightMixOutputCS_Scene_Emitters` e `LightMixOutputCS_Scene_Lights` quando o hardware RT está desligado, estimando a irradiância ambiente a partir da textura `1×1` `PS_CalculateExposure` do próprio jogo e aplicando a mesma curva Schlick de autobrilho.
+  - Mantém áreas externas, emissores desligados e emissores sem autobrilho intactos bit a bit, mantendo a tela do celular nítida em casas escuras, lojas iluminadas e à noite (sem apagar após ~8s).
+- **Reflexo em tempo real nos espelhos sem RT (`LARP_AMBIENT_MIRROR=1.0`, `RUNTIME_ONLY`):**
+  - Novo `MirrorPass` (`vs_5_1` + `ps_5_1`, `BLEND_OP_MAX`, `< 0,03 ms` na área scissor do espelho) executado logo após `ps_mirror_volumetric_scattering_transmittance` e antes do `ps_mirror_taa_default`.
+  - Injeta a luz ambiente do cômodo (`ambient::around()`) com **AO de profundidade 8-taps** e **sombreamento hemisférico** sobre o G-Buffer planar já rasterizado pelo jogo, suavizado pelo TAA do espelho sem acúmulo e mantendo sol, lâmpadas, céu e espelhos externos intactos.
+- **Keymapping contextual por ação (Teclado/Mouse) e editor integrado no Seletor (`v17.6.0.0`):**
+  - Suporte no `larp-hle` a binds independentes a pé e no veículo (`foot_*` / `veh_*`) com *latch* de transição de contexto, permitindo separar ações como recarregar, ataque corpo-a-corpo e freio de mão em teclas distintas.
+  - Nova aba de **Keymapping** direto no `Larp-Navi Seletor.exe` (pesquisar, remapear, restaurar padrão e salvar em `controls.ini`, acompanhado de `controls.example.ini`).
+
+## Histórico
+
+### v17.5 — Tradutor 100% Nativo RDNA 1, Ganhos de CPU/GPU e Correções Visuais (#13, #14 e Brilho em Portas)
+
+- **Tradutor 100% nativo RDNA 1 (zero shaders legados externos):**
+  - Aposentados os 8 shaders legados externos — o Larp-Navi roda 100% no tradutor nativo DXIL para RDNA 1.
+  - Novos passes (`T1–T5` + Mina #3): expansão de workgroup (`numthreads(512,1,1)`) + hoisting invariante de loop (`fd465200`: **~−0,60 ms** GPU), guarda uniforme de região (`6318f669`: **−0,135 ms** GPU), relaxamento de NaN-split e análise `wave_uniform_set` ampliada.
+  - **Cache e manifesto mais inteligentes (`S1–S4`):** identidade de cache isolada em `larp-shader` (updates apenas em `larp-gpu` preservam 100% do cache) e **53+ variáveis em `RUNTIME_ONLY`**.
+- **Correções visuais validadas em hardware (zero cortes gráficos):**
+  - **Pneus brancos corrigidos (`Fixes #13`):** revertido o `FMad` em `norm_quotient`/`Snorm` na AMD para o caminho inteiro exato sem divisão + análise de observadores de sinal de zero (`sz_obs` → `!dx.precise FMad(a, b, +0.0)` em 1 ciclo antes de `rcp`/`fdiv`).
+  - **Pálpebra esquerda do Jason corrigida (`Fixes #14`):** `LARP_NATIVE_F16=1` passa a operar em modo `PixelOnly` (mantendo o ganho de `half` nos pixel shaders e precisão `f32 + F16_HW_CVT` nos rigs faciais e deformadores neurais em CS/VS/MS; `LARP_NATIVE_F16=all` ativa em todos os estágios).
+  - **Brilho branco/leitoso em portas e varandas corrigido:** clamp proporcional em 1 dispatch (`LARP_AMBIENT_AUX_CAP=1.0`, `< 0,15 ms`) nas 5 UAVs auxiliares de `CS_ScreenProbes_TemporalResolve` + teto difuso `LARP_AMBIENT_CAP=1.5` e suporte a `R8G8_UNORM` em `zero_kind` (`LARP_AMBIENT_ONLY=fast`).
+  - **Paridade completa com Issues #2/#4/#6/#8/#10** nas flags `RUNTIME_ONLY`.
+- **Ganhos de CPU, Copy Queue e GPU:**
+  - Hotpaths de gravação de CPU (`A1–A5`) + pre-warm/delta attach híbrido de heap views para trânsito denso (`7.5k–9.5k+` draws/frame).
+  - Copy Queue antecipada + deduplicação de uploads em `object_send` (**~394 mil** uploads redundantes eliminados por sessão), coalescência `PreGraphics` na AMD e ordenação de PSO `depth-only` na Fase 3 (`B2/B3/B4`).
 
 ### v17.4 — Compilador RDNA 1, Memória/Streaming, Depth Twins 1-Pass, FastMesh 1024-Draw & Correções da Comunidade
 
@@ -39,12 +68,7 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
   - **Compactação de texturas (`LARP_COMPACT_TEXTURES`) assíncrona em background:** tira picos de `CreatePlacedResource` da thread de envio.
   - **Gravação e descritores muito mais leves:** `flush_mesh_emu` lock-free, `LocalScratch`, tabelas transientes in-place sem seqlock, eliminação de dezenas de milhares de chamadas COM `GetGPUVirtualAddress()` por frame, `Host::sweep` assíncrono, `sparse.rs` sem waits falsos em unmaps (**−22%** waits de fila) e fila `pieces` separada do lock principal.
 - **Correções da Comunidade (Issues #4 e #5):**
-  - Patches da Issue #4 (race de dispatch de malha, ghosting de carro em FSR FG, `ambient` steady/memory, fechamento limpo de janela e luz de câmera opcional) e heap de views 2M sem teto + shaders LumeGX parametrizados (Issue #5).
-- **Problemas conhecidos (já em andamento):**
-  - Pequenos glitches pontuais de iluminação, artefatos leves em pneus de veículos e algumas sombras que ainda não estão 100%.
-  - **Compilação inicial de shaders demorada:** como esta versão traz otimizações profundas no tradutor DXIL (`larp-shader`), o cache anterior é invalidado e os primeiros shaders pesados de compute/RT exigem recompilação completa no driver AMD (por padrão com limite conservador de threads). Já estamos trabalhando para acelerar bastante esse processo nas próximas versões.
-
-## Histórico
+  - Patches da Issue #4 (race de dispatch de malha, ghosting de carro em FSR FG, `ambient` steady/memory, fechamento limpo de janela e luz de câmera opcional) e heap de views 2M sem teto + shaders parametrizados (Issue #5).
 
 ### v17.3 — Wave Bit-Count FastMesh, Async Compute Pre-Flush, `Saturate`/`med3` + `f16` Safe FMad & Ports Upstream
 
@@ -215,7 +239,7 @@ Different preset (XeSS 67% instead of FSR Native AA), free roam instead of the f
 
 Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` is the entry point**; both can be added to Steam as non-Steam games. `series-s.cmd` (with your own `user.env`) is the advanced/manual path. The old `Jogar - *.cmd` launchers, `Medir GPU - *.cmd` and their `perfis\` folder were removed from the package. Source in [`launcher/`](launcher/) (C#, built with the .NET Framework 4 `csc.exe` that ships with Windows).
 
-- **`Larp-Navi Seletor.exe`** — launcher WPF moderno e bilingue (PT-BR / EN) com escolha de preset (e comparação transparente), resolução (`720p`/`936p`/`1080p`/`1440p`), upscaler (XeSS, FSR 3.1 em todas as escalas, TAAU), Frame Gen (incluindo `MVFG 2x`), controle/teclado, editor de `user.ps1`, logs e botão **Atualizar** direto do GitHub. Navegável por mouse, teclado ou controle XInput (`A`/`Start` = jogar, `B`/`Esc` = sair). Salva escolhas em `Larp-Navi Seletor.ini`. Log: `logs\larp-navi-seletor.log`.
+- **`Larp-Navi Seletor.exe`** — launcher WPF moderno e bilingue (PT-BR / EN) com escolha de preset (e comparação transparente), resolução (`720p`/`936p`/`1080p`/`1440p`), upscaler (XeSS, FSR 3.1 em todas as escalas, TAAU), Frame Gen (incluindo `MVFG 2x`), controle/teclado, **editor integrado de Keymapping contextual (`controls.ini`)**, editor de `user.ps1`, logs e botão **Atualizar** direto do GitHub. Navegável por mouse, teclado ou controle XInput (`A`/`Start` = jogar, `B`/`Esc` = sair). Salva escolhas em `Larp-Navi Seletor.ini`. Log: `logs\larp-navi-seletor.log`.
 - **`Larp-Navi.exe`** — one click, no console window. Applies the Seletor's choices `2 / 8 / 1`: Xbox Series S native + AMD FSR 3.1 Native AA + Intel XeSS-FG 2x + XeLL. It rewrites `user.env`, switches `data\7952987A\settings.ini` to the stock preset (keeping the RDNA 1 ini in `settings.rdna1.ini`), runs `bin\launch.ps1 -SeriesS`, waits for the game to close, and returns its exit code. Log: `logs\larp-navi-launcher.log`.
 - **First run:** if `game-dir.txt` is missing or does not point to a folder with `game_scarlett_master.exe`, both launchers open the Windows folder picker and save the chosen folder to `game-dir.txt` the same way `configure.cmd` does, then continue. With a valid `game-dir.txt` nothing changes.
 - **`--sem-mouse`** (either launcher, e.g. in Steam launch options): turns mouse and keyboard off in the game by appending `LARP_KBM=0` to `user.env`. The Seletor opens with "Desligado" preselected.
@@ -261,9 +285,9 @@ Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` i
 
 Requisitos: Windows 10/11 x64, CPU x86-64-v3, GPU AMD RDNA 1, Visual C++ Redistributable 2015–2022 x64 e uma cópia legal do jogo.
 
-1. Baixe o ZIP da [**v17.3**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.3) (ou clique em **`↻ Atualizar`** se já estiver na v17.0+). Compare `Get-FileHash .\Larp-Navi-v17.3-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
-2. Abra **Larp-Navi Seletor.exe** e indique a pasta com `game_scarlett_master.exe`. Escolha o perfil, resolução, upscaler e Frame Gen e pressione **JOGAR**. Depois de configurado, **Larp-Navi.exe** inicia em um clique respeitando sua última escolha salva.
-3. Nas próximas versões, você pode atualizar direto pelo botão **`↻ Atualizar`** no topo do `Larp-Navi Seletor.exe` (preserva `saves`, `game-dir.txt`, `user.ps1` e `cache\`).
+1. Baixe o ZIP da [**v17.6**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.6) (ou clique em **`↻ Atualizar`** se já estiver na v17.0+). Compare `Get-FileHash .\Larp-Navi-v17.6-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
+2. Abra **Larp-Navi Seletor.exe** e indique a pasta com `game_scarlett_master.exe`. Escolha o perfil, resolução, upscaler, Frame Gen (e, se quiser, ajuste seus atalhos na aba de **Keymapping**) e pressione **JOGAR**. Depois de configurado, **Larp-Navi.exe** inicia em um clique respeitando sua última escolha salva.
+3. Nas próximas versões, você pode atualizar direto pelo botão **`↻ Atualizar`** no topo do `Larp-Navi Seletor.exe` (preserva `saves`, `game-dir.txt`, `user.ps1`, `controls.ini` e `cache\`).
 
 **Atualização:** mantenha a pasta antiga e um backup separado de `data\`. Não sobreponha instalações nem reutilize caches antigos. Os launchers reescrevem `user.env`; um `user.ps1` local é lido depois e pode anular o novo perfil. Para uso manual com `series-s.cmd`, adapte o [exemplo de configuração](tools/rdna1/user.rdna1.example.env). As versões [v16.9](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9) e [v16.7](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7) continuam disponíveis.
 
