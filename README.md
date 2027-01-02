@@ -16,11 +16,30 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 
 ---
 
-## Versão atual: v17.6
+## Versão atual: v17.7
 
-[**Baixar Larp-Navi-v17.6-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.6/Larp-Navi-v17.6-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.6) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+[**Baixar Larp-Navi-v17.7-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v17.7/Larp-Navi-v17.7-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.7) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
 
-> **Cache de shaders:** quem já está na **v17.5** atualiza com **ZERO recompilação de shaders (`Cache: NONE`)**. Quem vem da v17.4 ou anterior compila o cache uma única vez (devido aos passes do tradutor RDNA 1 e correções #13/#14 da v17.5).
+> **Cache de shaders:** quem já está na **v17.5 ou v17.6** atualiza com **ZERO recompilação de shaders (`Cache: NONE`)**. Quem vem da v17.4 ou anterior compila o cache uma única vez (devido aos passes do tradutor RDNA 1 e correções #13/#14 da v17.5).
+
+### v17.7 — Otimizações Profundas de CPU, Streaming SSD L2, Áudio & FastMesh (Zero Corte Gráfico)
+
+- **CPU Thread Placement por papel + MMCSS `"Games"` & isolamento de background (`larp-hle` / `larp-gpu`):**
+  - Distribuição automática das threads críticas do frame pelos núcleos físicos (`SetThreadIdealProcessorEx` + `SetThreadSelectedCpuSets` em CPUs assimétricas + MMCSS `"Games"`), isolando workers de background (compilação de pipelines, gravação de blobs, reaper, sweep e threads XMA/DSP de áudio com prioridade elevada) em núcleos secundários/SMT para evitar preempção de `Subrender`/`Render`.
+  - Desativação de recompilação silenciosa de shaders em background pelo driver D3D12 via `ID3D12Device6::SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK)` quando o Modo de Desenvolvedor do Windows permite (`LARP_DRIVER_BG_WORK=1` restaura o padrão).
+  - Cópia em bloco na mixagem de áudio (`audio.rs::step`) e eliminação de locks/clones desnecessários em `attach_heap_views`.
+- **Cache persistente em SSD L2 para blocos `zlib` do DirectStorage (`cache/dstorage_zlib`):**
+  - Persiste em disco blocos `ZLIB` já descompactados (`32 KiB..=4 MiB`, verificado por CRC-32, apenas em SSD/NVMe, limite padrão de `8 GiB` via `LARP_ZLIB_CACHE_GB` preservando ao menos `10 GiB` livres), cortando drasticamente a carga de descompressão na CPU durante streaming de cidade e reduzindo hitches para **0 em 12+ minutos seguidos** de gameplay medido em RX 5500 XT + Ryzen 5 5500.
+- **FastMesh (`mesh_emu`) & Pipeline GPU sem perda visual:**
+  - **Ordenação em janela (`OPAQUE_SORT_WINDOW = 64`) para G-buffer opaco (`opaque_dw` / classe 3)** com guarda de `DepthBias == 0` e stencil seguro + **chave secundária de localidade de bindings** na Fase 2 (compute), Fase 3 (raster) e jumbo refill — reduzindo trocas de PSO em **~20%** e trocas de Root Signature em **~18%–20%** em cenas densas (`7k–11k` draws) enquanto preserva o Early-Z macro.
+  - **Rebalanceamento do pool `mesh_emu` (`36 MiB` arena + `19` slots jumbo + teto direto 75%)** mantendo zero VRAM extra e reduzindo estouros `ring_full`.
+  - **Inlining de `copyback::behind` em listas finais `ends_at_write`:** absorve `~5,8` listas de readback/frame direto na última command list aberta da submissão, eliminando quebras de `ExecuteCommandLists`/`Signal` e reduzindo a bolha de `between lists`.
+- **Hotpaths de gravação de CPU (`Subrender` / `tablefill` / `draw.rs`):**
+  - Cache de layouts de descriptor tables expandido de `64 → 256` slots com hash Fibonacci (`tablefill.rs`), `LocalScratch` com `(heap_key, view)` + `LOCAL_CARVE = 4096` (eliminando ~60.000 lookups de `HashMap` e reduzindo em 4× os locks de `HostList::scratch`/frame) e remoção de checagens redundantes `heapfeed::holds` (~90.000 loads `Acquire`/frame a menos).
+- **Novo toggle opcional ao vivo no menu F10: `Heat haze` (Distorção de calor):**
+  - Ligado por padrão (zero mudança visual); desligar pula o passe de máscara + deslocamento de calor sem reiniciar o jogo, traduzido nos 11 idiomas.
+
+## Histórico
 
 ### v17.6 — Correção do Celular em Interiores (#16), Reflexo em Tempo Real nos Espelhos e Keymapping Contextual no Launcher
 
@@ -33,8 +52,6 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 - **Keymapping contextual por ação (Teclado/Mouse) e editor integrado no Seletor (`v17.6.0.0`):**
   - Suporte no `larp-hle` a binds independentes a pé e no veículo (`foot_*` / `veh_*`) com *latch* de transição de contexto, permitindo separar ações como recarregar, ataque corpo-a-corpo e freio de mão em teclas distintas.
   - Nova aba de **Keymapping** direto no `Larp-Navi Seletor.exe` (pesquisar, remapear, restaurar padrão e salvar em `controls.ini`, acompanhado de `controls.example.ini`).
-
-## Histórico
 
 ### v17.5 — Tradutor 100% Nativo RDNA 1, Ganhos de CPU/GPU e Correções Visuais (#13, #14 e Brilho em Portas)
 
@@ -285,7 +302,7 @@ Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` i
 
 Requisitos: Windows 10/11 x64, CPU x86-64-v3, GPU AMD RDNA 1, Visual C++ Redistributable 2015–2022 x64 e uma cópia legal do jogo.
 
-1. Baixe o ZIP da [**v17.6**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.6) (ou clique em **`↻ Atualizar`** se já estiver na v17.0+). Compare `Get-FileHash .\Larp-Navi-v17.6-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
+1. Baixe o ZIP da [**v17.7**](https://github.com/kazin1898/Larp-Navi/releases/tag/v17.7) (ou clique em **`↻ Atualizar`** se já estiver na v17.0+). Compare `Get-FileHash .\Larp-Navi-v17.7-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
 2. Abra **Larp-Navi Seletor.exe** e indique a pasta com `game_scarlett_master.exe`. Escolha o perfil, resolução, upscaler, Frame Gen (e, se quiser, ajuste seus atalhos na aba de **Keymapping**) e pressione **JOGAR**. Depois de configurado, **Larp-Navi.exe** inicia em um clique respeitando sua última escolha salva.
 3. Nas próximas versões, você pode atualizar direto pelo botão **`↻ Atualizar`** no topo do `Larp-Navi Seletor.exe` (preserva `saves`, `game-dir.txt`, `user.ps1`, `controls.ini` e `cache\`).
 

@@ -24,9 +24,9 @@ using Path = System.IO.Path;
 
 [assembly: AssemblyTitle("Larp-Navi Seletor")]
 [assembly: AssemblyProduct("Larp-Navi")]
-[assembly: AssemblyDescription("GTA VI Larp-Navi v17.6: launcher RDNA 1 moderno bilingue com teclas por acao, F10 ao vivo e update via GitHub")]
-[assembly: AssemblyVersion("17.6.0.0")]
-[assembly: AssemblyFileVersion("17.6.0.0")]
+[assembly: AssemblyDescription("GTA VI Larp-Navi v17.7: launcher RDNA 1 moderno bilingue com teclas por acao, F10 ao vivo e update via GitHub")]
+[assembly: AssemblyVersion("17.7.0.0")]
+[assembly: AssemblyFileVersion("17.7.0.0")]
 
 static class Seletor
 {
