@@ -62,12 +62,300 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::c_void;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
+
+/// `PROCESSOR_NUMBER` for `SetThreadIdealProcessorEx`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessorNumber {
+    group: u16,
+    number: u8,
+    reserved: u8,
+}
+
+/// Role-based CPU topology plan (modeled on CNF's `lib/core/placement.cpp`):
+/// spreads frame-critical threads across distinct physical cores via
+/// `SetThreadIdealProcessorEx`, uses soft `SetThreadSelectedCpuSets` on
+/// asymmetric CPUs (X3D / P+E), and steers background workers onto E-cores,
+/// non-V-Cache CCDs, or secondary SMT siblings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Topology {
+    /// Allowed process mask (group 0).
+    allowed: u64,
+    /// Fastest / largest-L3 subset within `allowed` (equals `allowed` on
+    /// homogeneous CPUs).
+    critical_mask: u64,
+    /// Whether the host has distinct fast vs background core pools (X3D / P+E).
+    asymmetric: bool,
+    /// One primary logical processor per physical core in `critical_mask`,
+    /// assigned round-robin via `SetThreadIdealProcessorEx` so frame-critical
+    /// threads (update, render, subrender workers) do not collide on SMT pairs.
+    critical_ideals: Vec<u8>,
+    /// Logical processors preferred for background threads (E-cores / non-X3D
+    /// CCD when asymmetric, secondary SMT siblings when homogeneous SMT, or
+    /// reversed physical cores on non-SMT homogeneous CPUs).
+    background_ideals: Vec<u8>,
+}
+
+/// Pure topology builder so every CPU layout (homogeneous SMT, non-SMT, X3D,
+/// Intel P+E hybrid) is unit-testable without OS calls.
+fn build_topology(cores: &[(u8, u64)], allowed: u64, better_mask: Option<u64>) -> Topology {
+    let critical_mask = match better_mask {
+        Some(b) if (b & allowed) != 0 => b & allowed,
+        _ => allowed,
+    };
+    let asymmetric = critical_mask != 0 && critical_mask != allowed;
+
+    let mut critical_ideals = Vec::new();
+    let mut smt_siblings = Vec::new();
+    let mut other_cores = Vec::new();
+
+    for &(_, core_mask) in cores {
+        let in_crit = core_mask & critical_mask;
+        if in_crit != 0 {
+            let primary = in_crit.trailing_zeros() as u8;
+            critical_ideals.push(primary);
+            let mut rest = in_crit & !(1u64 << primary);
+            while rest != 0 {
+                let sib = rest.trailing_zeros() as u8;
+                smt_siblings.push(sib);
+                rest &= rest - 1;
+            }
+        }
+        let in_other = core_mask & (allowed & !critical_mask);
+        if in_other != 0 {
+            let mut rem = in_other;
+            while rem != 0 {
+                let bit = rem.trailing_zeros() as u8;
+                other_cores.push(bit);
+                rem &= rem - 1;
+            }
+        }
+    }
+
+    critical_ideals.sort_unstable();
+    critical_ideals.dedup();
+    smt_siblings.sort_unstable();
+    smt_siblings.dedup();
+    other_cores.sort_unstable();
+    other_cores.dedup();
+
+    // Fallback if `cores` was empty or did not cover `critical_mask`.
+    if critical_ideals.is_empty() {
+        let mut rem = critical_mask;
+        while rem != 0 {
+            critical_ideals.push(rem.trailing_zeros() as u8);
+            rem &= rem - 1;
+        }
+    }
+
+    let background_ideals = if !other_cores.is_empty() {
+        other_cores
+    } else if !smt_siblings.is_empty() {
+        smt_siblings
+    } else {
+        let mut rev = critical_ideals.clone();
+        rev.reverse();
+        rev
+    };
+
+    Topology {
+        allowed,
+        critical_mask,
+        asymmetric,
+        critical_ideals,
+        background_ideals,
+    }
+}
+
+/// Whether we are running under Wine/Proton (which does not implement
+/// `SetThreadSelectedCpuSets` or `SetThreadIdealProcessorEx` meaningfully).
+fn under_wine() -> bool {
+    static WINE: OnceLock<bool> = OnceLock::new();
+    *WINE.get_or_init(|| crate::host::function("ntdll.dll", "wine_get_version").is_some())
+}
+
+/// Queries Win32 CPU Set IDs (`GetSystemCpuSetInformation`) for logical
+/// processors in group 0 whose bit is set in `mask`.
+fn cpu_set_ids_for(mask: u64) -> Option<Vec<u32>> {
+    if mask == 0 || under_wine() {
+        return None;
+    }
+    let get_sets: extern "system" fn(*mut u8, u32, *mut u32, *mut c_void, u32) -> i32 = unsafe {
+        std::mem::transmute(crate::host::function(
+            "kernel32.dll",
+            "GetSystemCpuSetInformation",
+        )?)
+    };
+    let mut len = 0u32;
+    get_sets(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0);
+    if len == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; len as usize];
+    if get_sets(buf.as_mut_ptr(), len, &mut len, std::ptr::null_mut(), 0) == 0 {
+        return None;
+    }
+    let mut ids = Vec::new();
+    let mut at = 0usize;
+    while at + 16 <= len as usize {
+        let size = word(&buf, at, 4) as usize;
+        let kind = word(&buf, at + 4, 4) as u32;
+        if size < 16 || at + size > len as usize {
+            break;
+        }
+        // `CpuSetInformation` == 0: `Id` (u32) at +8, `Group` (u16) at +12,
+        // `LogicalProcessorIndex` (u8) at +14.
+        if kind == 0 {
+            let id = word(&buf, at + 8, 4) as u32;
+            let group = word(&buf, at + 12, 2) as u16;
+            let logical = buf[at + 14];
+            if group == 0 && logical < 64 && ((mask >> logical) & 1) != 0 {
+                ids.push(id);
+            }
+        }
+        at += size;
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+struct Plan {
+    topology: Topology,
+    critical_sets: Option<Vec<u32>>,
+    background_sets: Option<Vec<u32>>,
+}
+
+fn plan() -> Option<&'static Plan> {
+    static PLAN: OnceLock<Option<Plan>> = OnceLock::new();
+    PLAN.get_or_init(|| {
+        if !matches!(mode(), Mode::Fast | Mode::Ccd) {
+            return None;
+        }
+        let process =
+            host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
+        let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
+        let (mut allowed, mut system) = (0usize, 0usize);
+        if get(process, &mut allowed, &mut system) == 0 || allowed == 0 {
+            return None;
+        }
+        let cores = classed_cores().unwrap_or_default();
+        let topology = build_topology(&cores, allowed as u64, better());
+        let critical_sets = if topology.asymmetric {
+            cpu_set_ids_for(topology.critical_mask)
+        } else {
+            None
+        };
+        let background_sets = if topology.asymmetric {
+            cpu_set_ids_for(topology.allowed & !topology.critical_mask)
+        } else {
+            None
+        };
+        tracing::info!(
+            critical_ideals = ?topology.critical_ideals,
+            background_ideals = ?topology.background_ideals,
+            asymmetric = topology.asymmetric,
+            cpu_sets = critical_sets.is_some(),
+            wine = under_wine(),
+            "thread placement: role-based topology ready (frame-critical physical-core spreading + background isolation)"
+        );
+        Some(Plan {
+            topology,
+            critical_sets,
+            background_sets,
+        })
+    })
+    .as_ref()
+}
+
+fn set_ideal_processor(thread: *mut c_void, logical: u8) {
+    if under_wine() {
+        return;
+    }
+    static SET_IDEAL: OnceLock<
+        Option<extern "system" fn(*mut c_void, *const ProcessorNumber, *mut ProcessorNumber) -> i32>,
+    > = OnceLock::new();
+    let Some(set_ideal) = *SET_IDEAL.get_or_init(|| {
+        crate::host::function("kernel32.dll", "SetThreadIdealProcessorEx")
+            .map(|f| unsafe { std::mem::transmute(f) })
+    }) else {
+        return;
+    };
+    let num = ProcessorNumber {
+        group: 0,
+        number: logical,
+        reserved: 0,
+    };
+    let _ = set_ideal(thread, &num, std::ptr::null_mut());
+}
+
+fn set_cpu_sets(thread: *mut c_void, ids: &[u32]) -> bool {
+    if ids.is_empty() || under_wine() {
+        return false;
+    }
+    static SET_SETS: OnceLock<Option<extern "system" fn(*mut c_void, *const u32, u32) -> i32>> =
+        OnceLock::new();
+    let Some(set_sets) = *SET_SETS.get_or_init(|| {
+        crate::host::function("kernel32.dll", "SetThreadSelectedCpuSets")
+            .map(|f| unsafe { std::mem::transmute(f) })
+    }) else {
+        return false;
+    };
+    set_sets(thread, ids.as_ptr(), ids.len() as u32) != 0
+}
+
+fn disable_priority_boost(thread: *mut c_void) {
+    static SET_BOOST: OnceLock<Option<extern "system" fn(*mut c_void, i32) -> i32>> =
+        OnceLock::new();
+    if let Some(set_boost) = *SET_BOOST.get_or_init(|| {
+        crate::host::function("kernel32.dll", "SetThreadPriorityBoost")
+            .map(|f| unsafe { std::mem::transmute(f) })
+    }) {
+        // `bDisablePriorityBoost = TRUE (1)` prevents OS I/O completion boosts
+        // from letting background decompression/compile threads preempt frame threads.
+        let _ = set_boost(thread, 1);
+    }
+}
+
+/// Registers the calling frame-critical thread with Windows MMCSS (`"Games"`),
+/// matching CNF's `AvSetMmThreadCharacteristicsW` usage. No-op under Wine or
+/// when `avrt.dll` is unavailable.
+fn register_mmcss_games() {
+    if under_wine() || mode() == Mode::Free {
+        return;
+    }
+    thread_local! {
+        static REGISTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if REGISTERED.with(|c| c.replace(true)) {
+        return;
+    }
+    static AV_SET: OnceLock<Option<extern "system" fn(*const u16, *mut u32) -> *mut c_void>> =
+        OnceLock::new();
+    let Some(av_set) = *AV_SET.get_or_init(|| {
+        // `avrt.dll` may not be loaded yet; load it once lazily.
+        let load = host!("kernel32.dll", "LoadLibraryA": extern "system" fn(*const u8) -> *mut c_void);
+        let module = load(c"avrt.dll".as_ptr().cast());
+        if module.is_null() {
+            return None;
+        }
+        let get_proc = host!("kernel32.dll", "GetProcAddress": extern "system" fn(*mut c_void, *const u8) -> usize);
+        let addr = get_proc(module, c"AvSetMmThreadCharacteristicsW".as_ptr().cast());
+        (addr != 0).then(|| unsafe { std::mem::transmute(addr) })
+    }) else {
+        return;
+    };
+    const GAMES: [u16; 6] = [b'G' as u16, b'a' as u16, b'm' as u16, b'e' as u16, b's' as u16, 0];
+    let mut task_index = 0u32;
+    let _ = av_set(GAMES.as_ptr(), &mut task_index);
+}
+
+static CRITICAL_IDEAL_NEXT: AtomicUsize = AtomicUsize::new(0);
+static BG_IDEAL_NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// `GROUP_AFFINITY`.
 #[repr(C)]
@@ -270,15 +558,18 @@ fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
     }
 }
 
-/// Reads the mode and, in [`Mode::Fast`], which processors threads are
-/// bound to, and has the layer's frame threads bound as they start. Called
-/// once, before any title code runs.
+/// Reads the mode and topology plan and wires frame + background thread
+/// placement hooks into `larp-gpu`. Called once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
-        larp_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
-        larp_gpu::on_report(report);
+    if mode() == Mode::Free {
+        return;
     }
+    let _ = plan();
+    let _ = bound_to();
+    larp_gpu::on_frame_thread(frame_thread);
+    larp_gpu::on_background_thread(background_thread);
+    #[cfg(feature = "diagnostics")]
+    larp_gpu::on_report(report);
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -332,8 +623,22 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+/// Places `thread` as a frame-critical thread: soft CPU sets (or affinity
+/// mask fallback) on asymmetric CPUs, plus round-robin distinct physical-core
+/// ideal processor assignment on EVERY CPU (including homogeneous SMT CPUs).
 fn bind(thread: *mut c_void, side: Side) {
+    if let Some(p) = plan() {
+        if !p.topology.critical_ideals.is_empty() {
+            let idx = CRITICAL_IDEAL_NEXT.fetch_add(1, Relaxed) % p.topology.critical_ideals.len();
+            set_ideal_processor(thread, p.topology.critical_ideals[idx]);
+        }
+        if let Some(ref sets) = p.critical_sets
+            && set_cpu_sets(thread, sets)
+        {
+            BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+            return;
+        }
+    }
     let Some(mask) = bound_to() else { return };
     let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
     if set(thread, mask) == 0 {
@@ -353,15 +658,62 @@ fn current_thread() -> *mut c_void {
 }
 
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run and registers it with MMCSS `"Games"`. Called first by such a thread.
 pub fn title_thread() {
     bind(current_thread(), Side::Title);
+    register_mmcss_games();
 }
 
 /// [`title_thread`] for a thread of the layer's that does a frame's work
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+    register_mmcss_games();
+}
+
+/// Places a background worker thread (DirectStorage decompression, disk cache
+/// writers, pipeline compiler, COM reaper): below-normal priority, priority
+/// boost disabled, and steered to E-cores / non-X3D CCD / secondary SMT
+/// siblings so it never preempts frame-critical physical cores.
+pub fn background_thread() {
+    if mode() == Mode::Free {
+        return;
+    }
+    let thread = current_thread();
+    // SAFETY: valid current-thread pseudo-handle.
+    unsafe {
+        windows_sys::Win32::System::Threading::SetThreadPriority(
+            thread,
+            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+        );
+    }
+    disable_priority_boost(thread);
+    if let Some(p) = plan() {
+        if !p.topology.background_ideals.is_empty() {
+            let idx = BG_IDEAL_NEXT.fetch_add(1, Relaxed) % p.topology.background_ideals.len();
+            set_ideal_processor(thread, p.topology.background_ideals[idx]);
+        }
+        if let Some(ref sets) = p.background_sets {
+            let _ = set_cpu_sets(thread, sets);
+        }
+    }
+}
+
+/// Steers an elevated-priority audio thread (XMA decoder, DSP reverb workers)
+/// onto a secondary SMT sibling / E-core ideal processor without lowering its
+/// priority: keeps audio glitch-free while preventing it from preempting
+/// frame-critical primary physical cores (Render / Subrender workers).
+pub fn audio_thread() {
+    if mode() == Mode::Free {
+        return;
+    }
+    let thread = current_thread();
+    if let Some(p) = plan()
+        && !p.topology.background_ideals.is_empty()
+    {
+        let idx = BG_IDEAL_NEXT.fetch_add(1, Relaxed) % p.topology.background_ideals.len();
+        set_ideal_processor(thread, p.topology.background_ideals[idx]);
+    }
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -386,9 +738,9 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
-/// A title image's new thread, bound where the title's threads run (the
-/// module's text) before it runs: created suspended, bound, then let go
-/// unless the title asked for it suspended.
+/// A title image's new thread, placed on distinct physical cores before it
+/// runs: created suspended, placed, then let go unless the title asked for it
+/// suspended.
 pub extern "system" fn CreateThread(
     attributes: *const c_void,
     stack: usize,
@@ -398,7 +750,7 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
+    if plan().is_none() && bound_to().is_none() {
         return create(attributes, stack, start, parameter, flags, id);
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
@@ -665,5 +1017,43 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX, false), 0);
+    }
+
+    #[test]
+    fn homogeneous_smt_spreads_critical_across_physical_cores_and_bg_to_siblings() {
+        // 6-core / 12-thread CPU (e.g. Ryzen 5 5500): pairs (0,1), (2,3), ..., (10,11).
+        let cores: Vec<(u8, u64)> = (0..6).map(|c| (0u8, 0b11u64 << (c * 2))).collect();
+        let topo = super::build_topology(&cores, 0x0fff, Some(0x0fff));
+        assert!(!topo.asymmetric);
+        assert_eq!(topo.critical_ideals, vec![0, 2, 4, 6, 8, 10]);
+        assert_eq!(topo.background_ideals, vec![1, 3, 5, 7, 9, 11]);
+    }
+
+    #[test]
+    fn asymmetric_hybrid_puts_critical_on_p_cores_and_bg_on_e_cores() {
+        // 4 P-cores with SMT (0..7) + 4 E-cores without SMT (8..11).
+        let cores = vec![
+            (1, 0b11 << 0),
+            (1, 0b11 << 2),
+            (1, 0b11 << 4),
+            (1, 0b11 << 6),
+            (0, 1 << 8),
+            (0, 1 << 9),
+            (0, 1 << 10),
+            (0, 1 << 11),
+        ];
+        let topo = super::build_topology(&cores, 0x0fff, Some(0x00ff));
+        assert!(topo.asymmetric);
+        assert_eq!(topo.critical_ideals, vec![0, 2, 4, 6]);
+        assert_eq!(topo.background_ideals, vec![8, 9, 10, 11]);
+    }
+
+    #[test]
+    fn non_smt_homogeneous_reverses_background_ideals() {
+        let cores: Vec<(u8, u64)> = (0..6).map(|c| (0u8, 1u64 << c)).collect();
+        let topo = super::build_topology(&cores, 0x3f, Some(0x3f));
+        assert!(!topo.asymmetric);
+        assert_eq!(topo.critical_ideals, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(topo.background_ideals, vec![5, 4, 3, 2, 1, 0]);
     }
 }

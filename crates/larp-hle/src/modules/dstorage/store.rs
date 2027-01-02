@@ -225,6 +225,7 @@ pub(crate) fn open(dir: PathBuf) {
     let started = std::thread::Builder::new()
         .name("dstorage store".into())
         .spawn(move || {
+            crate::modules::placement::background_thread();
             let Some(store) = STORE.get() else { return };
             match load(store, &dir) {
                 Ok(files) => {
@@ -568,10 +569,10 @@ fn write(store: &Store, mut files: Files) {
 /// A file the title opened, as the store tells it apart: its path as the
 /// title gave it (lower case), its size and its modification time.
 pub(crate) struct FileId {
-    path: Box<str>,
-    path_hash: u64,
-    size: u64,
-    time: u64,
+    pub(super) path: Box<str>,
+    pub(super) path_hash: u64,
+    pub(super) size: u64,
+    pub(super) time: u64,
 }
 
 impl FileId {

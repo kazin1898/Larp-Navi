@@ -365,6 +365,8 @@
         "setting.hdr_paper_white.label": "HDR-Papierweiß (Nits)",
         "setting.hdr_peak_nits.about": "Die Spitzenhelligkeit des Bildschirms, wie sie dem Spiel gemeldet wird; darauf zielt sein HDR-Tonemapping. Standard ist der Wert, den der Bildschirm meldet.",
         "setting.hdr_peak_nits.label": "HDR-Spitzenhelligkeit (Nits)",
+        "setting.heat_haze.about": "Flimmern heißer Luft über sonnigem Boden. Aus überspringt Maske und Verzerrungspass, um GPU-Zeit zu sparen. Nur Spielversion 1.0.2.1.",
+        "setting.heat_haze.label": "Hitzeflimmern",
         "setting.hud_placement.about": "Experimentelle Radarpositionierung bei nativer Ultra-Wide-Ausgabe.",
         "setting.hud_placement.label": "HUD-Position",
         "setting.hud_scale.about": "Experimentelle Radarskalierung, unten links verankert.",

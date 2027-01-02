@@ -128,7 +128,7 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
     // `count` (+8..+10) and all run counts (+10, +11, +12, +13, +15).
     let header = unsafe { ((layout + 8) as *const u64).read_unaligned() };
 
-    const LAYOUT_CACHE_SLOTS: usize = 64;
+    const LAYOUT_CACHE_SLOTS: usize = 256;
     struct CachedLayout {
         layout: u64,
         persistent: bool,
@@ -141,7 +141,7 @@ pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
             std::cell::RefCell::new((0..LAYOUT_CACHE_SLOTS).map(|_| None).collect::<Vec<_>>().into_boxed_slice());
     }
 
-    let slot_idx = ((layout as usize) >> 5) & (LAYOUT_CACHE_SLOTS - 1);
+    let slot_idx = (layout.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize;
     let cached = LAYOUT_CACHE.with(|cache| {
         let cache = cache.borrow();
         if let Some(entry) = &cache[slot_idx]

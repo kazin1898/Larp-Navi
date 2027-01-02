@@ -365,6 +365,8 @@
         "setting.hdr_paper_white.label": "HDR 纸白亮度（尼特）",
         "setting.hdr_peak_nits.about": "告知游戏的显示器峰值亮度，游戏的 HDR 色调映射以此为目标。默认为显示器报告的数值。",
         "setting.hdr_peak_nits.label": "HDR 峰值亮度（尼特）",
+        "setting.heat_haze.about": "阳光照射地面上的热空气晃动效果。关闭后跳过热浪遮罩与扭曲通道以节省 GPU 开销。仅适用于 1.0.2.1 版本。",
+        "setting.heat_haze.label": "热浪扭曲",
         "setting.hud_placement.about": "原生超宽屏输出时的实验性雷达位置。",
         "setting.hud_placement.label": "HUD 位置",
         "setting.hud_scale.about": "锚定在左下角的实验性雷达尺寸。",

@@ -2952,6 +2952,7 @@ fn spawn_worker_slot(hold_role: Option<(usize, usize)>) -> bool {
         builder = builder.stack_size(stack);
     }
     let spawned = builder.spawn(move || {
+        crate::host::background_thread();
         WORKER_SLOT.set(slot);
         register_worker(slot);
         // Its lock and mark ([`PRIORITY_LOCKS`], [`BOOSTED`]); a worker past

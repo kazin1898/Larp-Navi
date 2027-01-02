@@ -361,6 +361,8 @@
         "setting.hdr_paper_white.label": "Branco de papel HDR (nits)",
         "setting.hdr_peak_nits.about": "O brilho de pico da tela como é informado ao jogo, que o mapeamento de tons HDR dele usa como alvo. O padrão é o que a tela informa.",
         "setting.hdr_peak_nits.label": "Brilho de pico HDR (nits)",
+        "setting.heat_haze.about": "Distorção de ar quente sobre o solo ensolarado. Desligado pula a máscara e o passe de distorção para economizar GPU. Apenas versão 1.0.2.1 do jogo.",
+        "setting.heat_haze.label": "Ondulação de calor",
         "setting.hud_placement.about": "Posicionamento experimental do radar na saída ultrawide nativa.",
         "setting.hud_placement.label": "Posição do HUD",
         "setting.hud_scale.about": "Tamanho experimental do radar, ancorado no canto inferior esquerdo.",

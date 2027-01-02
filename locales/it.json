@@ -362,6 +362,8 @@
         "setting.hdr_paper_white.label": "Bianco carta HDR (nit)",
         "setting.hdr_peak_nits.about": "La luminosità di picco dello schermo come viene comunicata al gioco, a cui punta la sua mappatura dei toni HDR. Il valore predefinito è quello dichiarato dallo schermo.",
         "setting.hdr_peak_nits.label": "Luminosità di picco HDR (nit)",
+        "setting.heat_haze.about": "Tremolio dell'aria calda sul terreno soleggiato. Disattivato salta la maschera e il passaggio di distorsione per risparmiare GPU. Solo build 1.0.2.1.",
+        "setting.heat_haze.label": "Foschia di calore",
         "setting.hud_placement.about": "Posizionamento sperimentale del radar su uscita nativa ultrawide.",
         "setting.hud_placement.label": "Posizione dell'HUD",
         "setting.hud_scale.about": "Dimensione sperimentale del radar, ancorato in basso a sinistra.",

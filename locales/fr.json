@@ -365,6 +365,8 @@
         "setting.hdr_paper_white.label": "Blanc papier HDR (nits)",
         "setting.hdr_peak_nits.about": "La luminosité maximale de l'écran telle qu'elle est indiquée au jeu, que vise son mappage tonal HDR. Par défaut, celle que l'écran annonce.",
         "setting.hdr_peak_nits.label": "Luminosité maximale HDR (nits)",
+        "setting.heat_haze.about": "Miroitement de l'air chaud au-dessus du sol ensoleillé. Désactivé ignore le masque et la passe de distorsion pour économiser du temps GPU. Version 1.0.2.1 uniquement.",
+        "setting.heat_haze.label": "Brume de chaleur",
         "setting.hud_placement.about": "Position expérimentale du radar sur une sortie ultralarge native.",
         "setting.hud_placement.label": "Position du HUD",
         "setting.hud_scale.about": "Taille expérimentale du radar, ancré en bas à gauche.",

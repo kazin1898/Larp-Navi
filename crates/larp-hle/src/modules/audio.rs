@@ -1014,13 +1014,27 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let n1 = take - n0;
     let dst = out.as_chunks_mut::<2>().0;
     let mut peak = voice.trace.peak;
-    for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
+    for &sample in &s0[..n0] {
         peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
     }
-    for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+    for &sample in &s1[..n1] {
         peak = peak.max(sample.saturating_abs());
-        *dst_pair = sample.to_le_bytes();
+    }
+    #[cfg(target_endian = "little")]
+    // SAFETY: `i16` has size 2 and little-endian representation matches `to_le_bytes()`;
+    // `n0 + n1 == take <= dst.len()`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(s0.as_ptr().cast::<[u8; 2]>(), dst.as_mut_ptr(), n0);
+        std::ptr::copy_nonoverlapping(s1.as_ptr().cast::<[u8; 2]>(), dst.as_mut_ptr().add(n0), n1);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        for (dst_pair, &sample) in dst[..n0].iter_mut().zip(&s0[..n0]) {
+            *dst_pair = sample.to_le_bytes();
+        }
+        for (dst_pair, &sample) in dst[n0..n0 + n1].iter_mut().zip(&s1[..n1]) {
+            *dst_pair = sample.to_le_bytes();
+        }
     }
     if take < SAMPLES_PER_BLOCK {
         dst[take..].fill([0, 0]);
@@ -1253,6 +1267,7 @@ fn wake_decoder() {
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                crate::modules::placement::audio_thread();
                 #[cfg(windows)]
                 if priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};

@@ -1762,6 +1762,7 @@ fn reaper_tx() -> Option<&'static std::sync::mpsc::SyncSender<(usize, Vec<Releas
         std::thread::Builder::new()
             .name("larp-reaper".into())
             .spawn(move || {
+                crate::host::background_thread();
                 #[cfg(windows)]
                 unsafe {
                     use windows::Win32::System::Threading::{
@@ -2597,9 +2598,19 @@ pub fn on_every_report(report: fn()) {
 /// the title's threads run).
 static ON_FRAME_THREAD: OnceLock<fn()> = OnceLock::new();
 
+/// What each of the layer's background threads (pipeline compiles, blob/disk
+/// writers, resource reaper) calls first (`larp-hle`'s placement: lowers
+/// priority, disables boost, and steers ideal processor away from frame cores).
+static ON_BACKGROUND_THREAD: OnceLock<fn()> = OnceLock::new();
+
 /// Sets what each of the layer's frame threads calls first.
 pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
+}
+
+/// Sets what each of the layer's background worker threads calls first.
+pub fn on_background_thread(start: fn()) {
+    let _ = ON_BACKGROUND_THREAD.set(start);
 }
 
 /// Called first by each of the layer's frame threads: the relay, its
@@ -2609,6 +2620,14 @@ pub fn on_frame_thread(start: fn()) {
 /// it.
 pub(crate) fn frame_thread() {
     if let Some(start) = ON_FRAME_THREAD.get() {
+        start();
+    }
+}
+
+/// Called first by each of the layer's background threads so they stay out
+/// of the way of frame-critical cores.
+pub(crate) fn background_thread() {
+    if let Some(start) = ON_BACKGROUND_THREAD.get() {
         start();
     }
 }
@@ -3650,6 +3669,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             match created {
                 Ok(dev) => match enhanced_barriers(&dev) {
                     Ok(()) => {
+                        configure_background_processing(&dev);
                         if let Some(ref d) = desc {
                             crate::mfg::set_device_adapter(d.AdapterLuid);
                         } else {
@@ -3692,9 +3712,49 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.map_err(|e| last_err.clone().unwrap_or(e))?;
     let device = device.ok_or_else(|| last_err.clone().unwrap_or_else(windows::core::Error::empty))?;
     enhanced_barriers(&device).map_err(|e| last_err.unwrap_or(e))?;
+    configure_background_processing(&device);
     // SAFETY: live D3D12 device.
     crate::mfg::set_device_adapter(unsafe { device.GetAdapterLuid() });
     Ok(device)
+}
+
+/// Disables driver background shader recompilation stalls via
+/// `ID3D12Device6::SetBackgroundProcessingMode` when Windows Developer Mode
+/// allows it (kill switch: `LARP_DRIVER_BG_WORK=1` or `allow`).
+///
+/// Drivers that silently recompile PSOs in the background both compete with
+/// frame threads for CPU cores and stall the queue when swapping a recompiled
+/// pipeline in. Failure (e.g. Developer Mode off, Wine, or driver lacking
+/// `ID3D12Device6`) is logged at debug and ignored.
+fn configure_background_processing(device: &ID3D12Device) {
+    let allow = std::env::var_os("LARP_DRIVER_BG_WORK")
+        .and_then(|v| v.to_str().map(str::trim).map(str::to_ascii_lowercase))
+        .is_some_and(|v| matches!(v.as_str(), "1" | "on" | "true" | "allow"));
+    if allow {
+        tracing::info!("host device: driver background processing left at default (LARP_DRIVER_BG_WORK=1)");
+        return;
+    }
+    let Ok(dev6) = device.cast::<ID3D12Device6>() else {
+        tracing::debug!("host device: ID3D12Device6 unavailable; driver background processing unchanged");
+        return;
+    };
+    // SAFETY: live ID3D12Device6; null event and output flag are permitted by spec.
+    match unsafe {
+        dev6.SetBackgroundProcessingMode(
+            D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK,
+            D3D12_MEASUREMENTS_ACTION_KEEP_ALL,
+            None,
+            None,
+        )
+    } {
+        Ok(()) => tracing::info!(
+            "host device: disabled driver background shader recompilation (SetBackgroundProcessingMode; LARP_DRIVER_BG_WORK=1 restores default)"
+        ),
+        Err(e) => tracing::debug!(
+            error = %e,
+            "host device: SetBackgroundProcessingMode(DISABLE_BACKGROUND_WORK) not applied (needs Windows Developer Mode)"
+        ),
+    }
 }
 
 /// What the host device must have for the layer's barriers: D3D12 enhanced
@@ -12560,6 +12620,7 @@ impl Host {
                 let _ = std::thread::Builder::new()
                     .name("larp-sweep".to_owned())
                     .spawn(|| {
+                        crate::host::background_thread();
                         let Some(pair) = SWEEP_WAKE.get() else { return };
                         loop {
                             let mut due = pair.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -12611,12 +12672,18 @@ impl Host {
     /// Attaches resolved `A2+C1` heap-view refresh steps to marked lists under
     /// `submitted`, ahead of `plan_card_order` and `late_blocked`.
     fn attach_heap_views(&self, runs: &[&HostList], ready: &[crate::draw::HeapReady], epoch: u64) {
+        if runs.iter().all(|run| run.deferred().heap_marks.is_empty()) {
+            return;
+        }
         let mut gates = self.heap_gates.lock().unwrap_or_else(|e| e.into_inner());
         for &run in runs {
-            let marks: Vec<HeapMark> = run.deferred().heap_marks.clone();
-            if marks.is_empty() {
-                continue;
-            }
+            let marks: Vec<HeapMark> = {
+                let d = run.deferred();
+                if d.heap_marks.is_empty() {
+                    continue;
+                }
+                d.heap_marks.clone()
+            };
             let mut replacements: Vec<(
                 usize,
                 Option<Vec<Step>>,
@@ -13053,7 +13120,6 @@ impl Host {
             let inline_behind = last_pushed_to_lists
                 && runs.last().is_some_and(|last| {
                     !last.is_closed()
-                        && !last.ends_at_write()
                         && runs.iter().filter(|r| std::ptr::eq(**r, *last)).count() == 1
                 });
             if let Some(behind) =
@@ -14088,7 +14154,7 @@ impl HostList {
         };
         let bufs_opt = crate::mesh_emu::buffers();
         let max_direct = if direct_need > 0 {
-            bufs_opt.map_or(0, |b| b.fast_arena_max_indices() / 2)
+            bufs_opt.map_or(0, |b| b.fast_arena_max_indices() * 3 / 4)
         } else {
             0
         };

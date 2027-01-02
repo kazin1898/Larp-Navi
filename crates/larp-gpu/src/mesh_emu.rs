@@ -260,10 +260,13 @@ pub(crate) const ARENA_DISPATCH_BYTES: u64 = (ARENA_MAX_DRAWS as u64) * ARENA_DI
 const ARENA_FALLBACK_SMALL_SLOTS: usize = 0;
 const ARENA_FALLBACK_LARGE_SLOTS: usize = 1;
 const ARENA_MIN_BANK_BYTES: u64 = 16 << 20;
-const ARENA_TARGET_BANK_BYTES: u64 = 32 << 20;
+// 36 MiB per bank (9.44M indices) + `ARENA_MIN_REGULAR_SLOTS = 2` keeps ALL
+// 19 jumbo slots (zero jumbo ring_full!) on 8 GB 4/4/40 while expanding arena
+// headroom (+12.5% bank + 75% direct cap) at zero extra VRAM.
+const ARENA_TARGET_BANK_BYTES: u64 = 36 << 20;
 const ARENA_AUTO_MAX_BANK_BYTES: u64 = 64 << 20;
 const ARENA_MAX_BANK_BYTES: u64 = 128 << 20;
-const ARENA_MIN_REGULAR_SLOTS: usize = 4;
+const ARENA_MIN_REGULAR_SLOTS: usize = 2;
 const ARENA_MAX_REGULAR_SLOTS: usize = 40;
 const ARENA_MAX_JUMBO_SLOTS: usize = 32;
 
@@ -1047,47 +1050,94 @@ fn apply_om(list: &crate::host::HostList, changes: &[OmChange]) {
     }
 }
 
-/// B4: Stably sorts contiguous Phase-3 sub-runs where every draw is
-/// `depth_only_commutative && pre_om.is_empty()` by `(gfx_root, gfx_pso)` to
-/// reduce PSO/root-signature state switches in depth-prepass and shadow passes
-/// without altering any non-commutative or OM-separated draw order.
-fn sort_depth_only_runs<K: Ord>(
+/// Primary binding-locality tie-breaker for sorting commutative draws/dispatches
+/// inside the same `(root, pso)` group: grouping identical descriptor table / CBV
+/// addresses back-to-back maximizes root-delta skips and GPU L1/L2 cache locality.
+#[inline]
+fn stage_locality_key(stage: &ResolvedStage) -> u64 {
+    stage.views.as_slice().first().map_or(0, |v| v.2)
+}
+
+#[inline]
+fn gfx_locality_key(bindings: &GfxBindings) -> (u64, u64) {
+    let s = bindings.as_slice();
+    (
+        s.first().map_or(0, stage_locality_key),
+        s.get(1).map_or(0, stage_locality_key),
+    )
+}
+
+/// Local window size when sorting `class 3` (`opaque_dw` G-buffer) draws:
+/// coalesces interleaved PSOs / Root Signatures / IB binds across typical
+/// 120–190 draw G-buffer batches while preserving macro front-to-back Early-Z
+/// draw order so pixel overdraw does not grow.
+const OPAQUE_SORT_WINDOW: usize = 64;
+
+/// Stably sorts contiguous Phase-3 sub-runs where every draw belongs to the
+/// SAME commutative sortable class (`Some(1)` depth-only, `Some(2)` Z-prepass
+/// `opaque_eq`, or `Some(3)` `opaque_dw` G-buffer with zero depth bias and
+/// read-only/constant-tag stencil) and has no intervening OM state change
+/// (`pre_om.is_empty()`) or jumbo-refill slot.
+///
+/// Classes `1` and `2` sort the full contiguous run (no Early-Z PS overdraw
+/// trade-off); class `3` sorts in [`OPAQUE_SORT_WINDOW`]-draw windows so
+/// front-to-back Early-Z locality is preserved while cutting PSO/root switches.
+fn sort_commutative_runs<K: Ord>(
     order: &mut [usize],
-    eligible: impl Fn(usize) -> bool,
+    group: impl Fn(usize) -> Option<u8>,
     key: impl Fn(usize) -> K,
 ) {
     let mut i = 0;
     while i < order.len() {
-        if !eligible(order[i]) {
+        let Some(g) = group(order[i]) else {
             i += 1;
             continue;
-        }
+        };
         let start = i;
         i += 1;
-        while i < order.len() && eligible(order[i]) {
+        while i < order.len() && group(order[i]) == Some(g) {
             i += 1;
         }
         if i - start >= 2 {
-            order[start..i].sort_by_key(|&idx| key(idx));
+            if g == 3 {
+                for chunk in order[start..i].chunks_mut(OPAQUE_SORT_WINDOW) {
+                    if chunk.len() >= 2 {
+                        chunk.sort_by_key(|&idx| key(idx));
+                    }
+                }
+            } else {
+                order[start..i].sort_by_key(|&idx| key(idx));
+            }
         }
     }
 }
 
 #[cfg(test)]
 #[test]
-fn sort_depth_only_runs_only_sorts_contiguous_eligible_segments() {
-    // (eligible, key)
+fn sort_commutative_runs_only_sorts_same_class_contiguous_segments() {
+    // (group, key)
     let items = [
-        (true, (2usize, 10usize)),  // 0
-        (true, (1, 20)),            // 1
-        (true, (2, 5)),             // 2
-        (false, (0, 0)),            // 3: barrier (e.g. color/blend or pre_om)
-        (true, (3, 9)),             // 4
-        (true, (1, 1)),             // 5
+        (Some(1u8), (2usize, 10usize)), // 0: depth-only
+        (Some(1), (1, 20)),             // 1: depth-only
+        (Some(1), (2, 5)),              // 2: depth-only
+        (None, (0, 0)),                 // 3: barrier (e.g. blend or pre_om)
+        (Some(2), (3, 9)),              // 4: opaque_eq
+        (Some(2), (1, 1)),              // 5: opaque_eq
+        (Some(3), (4, 2)),              // 6: opaque_dw
+        (Some(3), (2, 1)),              // 7: opaque_dw
+        (Some(1), (0, 0)),              // 8: class change acts as barrier
     ];
     let mut order: Vec<usize> = (0..items.len()).collect();
-    sort_depth_only_runs(&mut order, |i| items[i].0, |i| items[i].1);
-    assert_eq!(order, [1, 2, 0, 3, 5, 4]);
+    sort_commutative_runs(&mut order, |i| items[i].0, |i| items[i].1);
+    assert_eq!(order, [1, 2, 0, 3, 5, 4, 7, 6, 8]);
+
+    // Class 3 (opaque_dw) must sort within OPAQUE_SORT_WINDOW chunks without
+    // pulling far draws from window 1 ahead of near draws in window 0.
+    let n = OPAQUE_SORT_WINDOW + 4;
+    let mut w_order: Vec<usize> = (0..n).collect();
+    sort_commutative_runs(&mut w_order, |_| Some(3u8), |i| n - i);
+    assert!(w_order[..OPAQUE_SORT_WINDOW].iter().all(|&x| x < OPAQUE_SORT_WINDOW));
+    assert!(w_order[OPAQUE_SORT_WINDOW..].iter().all(|&x| x >= OPAQUE_SORT_WINDOW));
 }
 
 /// Creates a non-owning COM handle for `PendingMeshDraw` without `AddRef` or
@@ -1148,8 +1198,9 @@ pub(crate) struct PendingMeshDraw {
     /// Multi-record or counted indirect mesh dispatch (`safe_max > 1` or `has_count != 0`)
     /// prepared via `prep_root`/`prep_pso` and indexed through `slot.slot_map`.
     pub(crate) multi: Option<MultiIndirect>,
-    /// True when the graphics pipeline writes no RTV, has stencil off, has no
-    /// shader stores/UAVs, and uses a commutative depth test (`HostPipeline::depth_only_commutative`).
+    /// True when the graphics pipeline writes no RTV, has stencil off/read-only,
+    /// has no shader stores/UAVs, and uses a commutative depth test.
+    #[allow(dead_code)]
     pub(crate) depth_only_commutative: bool,
     /// Phase-3 draw class (`HostPipeline::phase3_class`).
     pub(crate) phase3_class: u8,
@@ -2204,6 +2255,7 @@ pub(crate) fn flush_batch(
         (
             windows::core::Interface::as_raw(&*items[i].cs_root) as usize,
             windows::core::Interface::as_raw(&*items[i].cs_pso) as usize,
+            stage_locality_key(&items[i].cs_binding),
         )
     });
     dispatch_cs_segment(&cs_order[..n_cs_items]);
@@ -2331,22 +2383,33 @@ pub(crate) fn flush_batch(
 
     // Phase 3: All unpack-VS + PS graphics draws back-to-back.
     crate::cardzones::own(list, "mesh emulation raster");
-    // B4: In non-jumbo-refill batches, stably sort contiguous depth-only
-    // commutative runs (no RTV, no stencil, no UAV/stores, no `pre_om`) by
-    // `(gfx_root, gfx_pso)` to cut redundant graphics state transitions.
+    // Stably sort contiguous same-class commutative runs (class 1 depth-only,
+    // class 2 Z-prepass opaque_eq, class 3 windowed opaque_dw G-buffer) with no
+    // intervening OM change or jumbo refill by `(gfx_root, gfx_pso, arena_draw.is_none())`.
     let mut phase3_order = [0usize; MAX_BATCH_ITEMS];
     let phase3_len = items.len().min(MAX_BATCH_ITEMS);
     for (slot, idx) in phase3_order[..phase3_len].iter_mut().enumerate() {
         *idx = slot;
     }
-    if !has_jumbo_refill && phase3_len >= 2 && items.len() <= MAX_BATCH_ITEMS {
-        sort_depth_only_runs(
+    if phase3_len >= 2 && items.len() <= MAX_BATCH_ITEMS {
+        sort_commutative_runs(
             &mut phase3_order[..phase3_len],
-            |i| items[i].depth_only_commutative && items[i].pre_om.is_empty(),
+            |i| {
+                let it = &items[i];
+                if !it.pre_om.is_empty() || (has_jumbo_refill && it.jumbo_ord != u16::MAX) {
+                    return None;
+                }
+                match it.phase3_class {
+                    1..=3 => Some(it.phase3_class),
+                    _ => None,
+                }
+            },
             |i| {
                 (
                     windows::core::Interface::as_raw(&*items[i].gfx_root) as usize,
                     windows::core::Interface::as_raw(&*items[i].gfx_pso) as usize,
+                    items[i].arena_draw.is_none(),
+                    gfx_locality_key(&items[i].gfx_bindings),
                 )
             },
         );
@@ -2420,6 +2483,7 @@ pub(crate) fn flush_batch(
                             (
                                 windows::core::Interface::as_raw(&*items[i].cs_root) as usize,
                                 windows::core::Interface::as_raw(&*items[i].cs_pso) as usize,
+                                stage_locality_key(&items[i].cs_binding),
                             )
                         });
                         dispatch_cs_segment(seg_slice);
@@ -5961,7 +6025,7 @@ mod tests {
         .expect("expected arena pool rebalance on 8 GB 4/4/40");
         assert_eq!(plan.arena_bank_bytes, ARENA_TARGET_BANK_BYTES);
         assert!(plan.regular_slots >= ARENA_MIN_REGULAR_SLOTS);
-        assert_eq!(plan.jumbo_slots, 19, "expected jumbo slot expansion (4 -> 19) within 321 MiB budget");
+        assert_eq!(plan.jumbo_slots, 19, "expected all 19 jumbo slots preserved with 36 MiB arena within 321 MiB budget");
         assert_eq!(plan.fb_large_slots, ARENA_FALLBACK_LARGE_SLOTS);
         assert!(plan.regular_slots + plan.jumbo_slots + plan.fb_large_slots + plan.fb_small_slots <= RING);
         let used_40 = mesh_pool_bytes(4 << 20, 64 << 10, plan.regular_slots)

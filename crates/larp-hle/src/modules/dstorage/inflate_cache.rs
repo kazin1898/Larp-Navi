@@ -10,7 +10,7 @@
 
 use super::{
     Destination, File, HRESULT, Instance, MEMORY_SOURCE, Phase, Request, ZLIB, inflate,
-    into_destination, read_into, stats, total_ram_gib,
+    into_destination, read_into, stats, total_ram_gib, zlib_store,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -150,7 +150,8 @@ fn count(hit: bool, size: usize, memory: bool) {
     }
 }
 
-/// Attempts to serve a plain-zlib request from the decoded working-set cache.
+/// Attempts to serve a plain-zlib request from the L1 decoded RAM working set
+/// (`inflate_cache`) or the L2 persistent SSD `zlib_store`.
 /// Returns `Some(Ok(()))` on hit or cached miss, `Some(Err(hr))` if writing to
 /// the destination failed, or `None` if ineligible / disabled / short decode
 /// (caller falls through to its standard path).
@@ -159,60 +160,93 @@ pub(super) fn serve(
     into: Option<&Destination>,
     size: usize,
 ) -> Option<Result<(), HRESULT>> {
-    let limit = budget();
-    if limit == 0 {
-        return None;
-    }
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
         return None;
     }
     if !(4096..=MAX_RECORD_BYTES).contains(&size)
-        || size > limit
         || request.source_size == 0
         || request.source.is_null()
     {
         return None;
     }
+    let limit = budget();
     let memory = request.options & MEMORY_SOURCE != 0;
-    let source = if memory {
+    let (source, disk_key) = if memory {
         // SAFETY: request validation and lifetime match `read_source`.
         let bytes = unsafe {
             std::slice::from_raw_parts(request.source.cast::<u8>(), request.source_size as usize)
         };
-        Source::Memory(*blake3::hash(bytes).as_bytes())
+        (Source::Memory(*blake3::hash(bytes).as_bytes()), None)
     } else {
         // SAFETY: `QueuedRequest` holds a reference on this file until completion.
         let file = unsafe { &*request.source.cast::<Instance<File>>() };
-        Source::File {
-            generation: file.state.generation,
-            offset: request.offset,
-            bytes: request.source_size,
-        }
+        let disk_key = if zlib_store::eligible(request, file.state.seeks, size) {
+            file.state.id.as_ref().map(|id| zlib_store::Key::of(id, request))
+        } else {
+            None
+        };
+        (
+            Source::File {
+                generation: file.state.generation,
+                offset: request.offset,
+                bytes: request.source_size,
+            },
+            disk_key,
+        )
     };
+    let use_ram = limit > 0 && size <= limit;
+    if !use_ram && disk_key.is_none() {
+        return None;
+    }
     let key = Key {
         source,
         size: size as u32,
     };
-    let bucket = shard(&key);
-    let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
-    count(hit.is_some(), size, memory);
+    let hit = if use_ram {
+        let bucket = shard(&key);
+        let h = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
+        count(h.is_some(), size, memory);
+        h
+    } else {
+        None
+    };
     let entry = match hit {
         Some(data) => data,
         None => {
-            // Never hold the shard lock across file I/O, inflate, or destination write.
-            let mut compressed = vec![0; request.source_size as usize];
-            read_into(request, &mut compressed).ok()?;
-            let mut data = vec![0; size];
-            let n = inflate(&compressed, &mut data).ok()?;
-            if n != size {
-                return None;
+            // L2: check persistent SSD zlib_store before decompressing on CPU.
+            if let Some(dkey) = disk_key
+                && let Some(from_disk) = stats::timed(Phase::Store, || zlib_store::get(dkey))
+                && from_disk.len() == size
+            {
+                let decoded = Arc::new(from_disk);
+                if use_ram {
+                    shard(&key)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, decoded.clone(), limit);
+                }
+                decoded
+            } else {
+                // Never hold the shard lock across file I/O, inflate, or destination write.
+                let mut compressed = vec![0; request.source_size as usize];
+                read_into(request, &mut compressed).ok()?;
+                let mut data = vec![0; size];
+                let n = inflate(&compressed, &mut data).ok()?;
+                if n != size {
+                    return None;
+                }
+                let decoded = Arc::new(data);
+                if use_ram {
+                    shard(&key)
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(key, decoded.clone(), limit);
+                }
+                if let Some(dkey) = disk_key {
+                    zlib_store::put(dkey, decoded.clone());
+                }
+                decoded
             }
-            let decoded = Arc::new(data);
-            bucket
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, decoded.clone(), limit);
-            decoded
         }
     };
     Some(stats::timed(Phase::Write, || {

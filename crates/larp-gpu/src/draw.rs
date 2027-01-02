@@ -721,7 +721,9 @@ pub(crate) struct State {
 #[derive(Default)]
 struct LocalScratch {
     list_id: u64,
+    heap_key: usize,
     chunk: usize,
+    view: u32,
     offset: u64,
     ptr: usize,
     left: usize,
@@ -1091,6 +1093,7 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.local_scratch = LocalScratch::default();
         self.byte_views.clear();
         self.tables_gone = true;
     }
@@ -8929,11 +8932,19 @@ impl State {
                 crate::shows::listed(list_words, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
             }
         }
-        let view = match self.list_views.get(&(heap_key, target)) {
-            Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
-            _ => {
-                once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
-                return None;
+        let view = if self.local_scratch.list_id == list.id()
+            && self.local_scratch.heap_key == heap_key
+            && self.local_scratch.chunk == target
+            && starts.iter().all(|p| p.chunk == target)
+        {
+            self.local_scratch.view
+        } else {
+            match self.list_views.get(&(heap_key, target)) {
+                Some(&view) if starts.iter().all(|p| p.chunk == target) => view,
+                _ => {
+                    once!("draw: dropped, a stage's table lists could not be put in one scratch chunk");
+                    return None;
+                }
             }
         };
         if !lone {
@@ -9476,11 +9487,14 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         n: usize,
     ) -> Option<(usize, u64, *mut u32)> {
-        const LOCAL_CARVE: usize = 1024;
+        const LOCAL_CARVE: usize = 4096;
         const LOCAL_MAX: usize = 256;
         let list_id = list.id();
         if n <= LOCAL_MAX {
-            if self.local_scratch.list_id == list_id && self.local_scratch.left >= n {
+            if self.local_scratch.list_id == list_id
+                && self.local_scratch.heap_key == heap_key
+                && self.local_scratch.left >= n
+            {
                 let chunk = self.local_scratch.chunk;
                 let offset = self.local_scratch.offset;
                 let to = self.local_scratch.ptr as *mut u32;
@@ -9488,36 +9502,27 @@ impl State {
                 self.local_scratch.offset += bytes;
                 self.local_scratch.ptr += bytes as usize;
                 self.local_scratch.left -= n;
-                if !self.list_views.contains_key(&(heap_key, chunk)) {
-                    // Slow fallback when bound view heap changed on the same list.
-                    if let Some((buffer, b_off, b_to)) = list.scratch_words(n) {
-                        let b_chunk = buffer.as_raw() as usize;
-                        if !self.list_views.contains_key(&(heap_key, b_chunk)) {
-                            let view = self.single(heap_key, host)?;
-                            let width = unsafe { buffer.GetDesc() }.Width;
-                            host.raw_at(view, &buffer, 0, width);
-                            self.list_views.insert((heap_key, b_chunk), view);
-                        }
-                        return Some((b_chunk, b_off, b_to));
-                    }
-                    once!("draw: dropped, no scratch memory for a stage's table lists");
-                    return None;
-                }
                 return Some((chunk, offset, to));
             }
             if let Some((buffer, offset, to)) = list.scratch_words(LOCAL_CARVE) {
                 let chunk = buffer.as_raw() as usize;
-                if !self.list_views.contains_key(&(heap_key, chunk)) {
-                    let view = self.single(heap_key, host)?;
-                    // SAFETY: a live buffer.
-                    let width = unsafe { buffer.GetDesc() }.Width;
-                    host.raw_at(view, &buffer, 0, width);
-                    self.list_views.insert((heap_key, chunk), view);
-                }
+                let view = match self.list_views.get(&(heap_key, chunk)).copied() {
+                    Some(v) => v,
+                    None => {
+                        let view = self.single(heap_key, host)?;
+                        // SAFETY: a live buffer.
+                        let width = unsafe { buffer.GetDesc() }.Width;
+                        host.raw_at(view, &buffer, 0, width);
+                        self.list_views.insert((heap_key, chunk), view);
+                        view
+                    }
+                };
                 let bytes = (n as u64) * 4;
                 self.local_scratch = LocalScratch {
                     list_id,
+                    heap_key,
                     chunk,
+                    view,
                     offset: offset + bytes,
                     ptr: (to as usize) + bytes as usize,
                     left: LOCAL_CARVE - n,
@@ -11088,9 +11093,10 @@ fn bytes_word_of_cached(
         let copy = crate::heapfeed::copy_holding(at, u64::from(len))?;
         copy.refresh(list, at, u64::from(len), Ask::sized(Who::TableSrv, u64::from(len)));
         *fed_heap_held_list = list_id;
-    } else if !crate::heapfeed::holds(at, u64::from(len)) {
-        return None;
     }
+    // `host.heap_view(at, len)` already validated `[at, at + len)` lies inside
+    // `heapfeed::card_buffer()`'s immutable range, so no second `heapfeed::holds`
+    // check is needed once this list has registered its refresh on `copy`.
     Some(larp_shader::emit::BYTES_IN_HEAP | units)
 }
 

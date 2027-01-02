@@ -361,6 +361,8 @@
         "setting.hdr_paper_white.label": "Biel papieru HDR (nity)",
         "setting.hdr_peak_nits.about": "Szczytowa jasność ekranu podawana grze, do której dąży jej mapowanie tonów HDR. Domyślnie jest to wartość zgłaszana przez ekran.",
         "setting.hdr_peak_nits.label": "Szczytowa jasność HDR (nity)",
+        "setting.heat_haze.about": "Drganie gorącego powietrza nad nasłonecznionym podłożem. Wyłączenie pomija maskę i przebieg zniekształceń, oszczędzając czas GPU. Tylko wersja gry 1.0.2.1.",
+        "setting.heat_haze.label": "Fala upału",
         "setting.hud_placement.about": "Eksperymentalne położenie radaru przy natywnym obrazie ultrapanoramicznym.",
         "setting.hud_placement.label": "Położenie HUD",
         "setting.hud_scale.about": "Eksperymentalny rozmiar radaru, zakotwiczonego w lewym dolnym rogu.",

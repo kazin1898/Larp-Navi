@@ -76,6 +76,10 @@ pub enum Target {
     /// The title's lens flares (`larp_hle::screenfx`): 0 left out, 1 as
     /// the title draws them.
     LensFlares,
+    /// The title's heat haze shimmer (`larp_hle::screenfx`): 0 skipped
+    /// (`pass_heat_haze_active` returns false, saving mask + displacement GPU
+    /// work), 1 as the title draws it.
+    HeatHaze,
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
@@ -122,7 +126,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
-            Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
+            Target::Vignette | Target::FilmGrain | Target::LensFlares | Target::HeatHaze => Some("on"),
             Target::Fov(_) => Some("the title's own"),
             Target::WeatherFix => Some("off"),
             Target::DrawScale | Target::CrowdDensity | Target::TrafficDensity => Some("100%"),
@@ -154,6 +158,7 @@ impl Target {
             | Target::Vignette
             | Target::FilmGrain
             | Target::LensFlares
+            | Target::HeatHaze
             | Target::Fov(_)
             | Target::Language
             | Target::CrowdDensity
@@ -709,6 +714,16 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
+        key: "heat_haze",
+        page: Page::Picture,
+        label: "Heat haze",
+        about: "Shimmer of hot air over sunlit ground. Off skips the heat-haze mask and displacement pass to save GPU time. Game build 1.0.2.1 only.",
+        target: Target::HeatHaze,
+        choices: SWITCH,
+        when: When::Now,
+        env: None,
+    },
+    Setting {
         key: "weather_fix",
         page: Page::Picture,
         label: "Weather fix",
@@ -913,8 +928,12 @@ mod picture_effect_tests {
 
     #[test]
     fn the_screen_effects_are_switches_of_the_menu_and_the_file_with_no_variable() {
-        for (key, target) in
-            [("vignette", Target::Vignette), ("film_grain", Target::FilmGrain), ("lens_flares", Target::LensFlares)]
+        for (key, target) in [
+            ("vignette", Target::Vignette),
+            ("film_grain", Target::FilmGrain),
+            ("lens_flares", Target::LensFlares),
+            ("heat_haze", Target::HeatHaze),
+        ]
         {
             let s = option(key);
             assert_eq!(s.target, target);

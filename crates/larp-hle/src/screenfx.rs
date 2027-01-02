@@ -260,6 +260,61 @@ unsafe fn camera_light(base: usize) {
     }
 }
 
+/// `pass_heat_haze_active(this) -> bool` (build 1.0.2.1: `0x140AA1290`).
+/// When `heat_haze` is off, returning `0` makes the title take its own
+/// non-haze path: skips drawing the heat-haze mask (`pass_heat_haze`), skips
+/// full-screen displacement, and uses the faster non-haze scattering shaders.
+const HEAT_HAZE_ACTIVE: usize = 0x00aa_1290;
+/// `push rsi; sub rsp, 0x20; mov rsi, rcx` (8 bytes, no RIP-relative operands).
+const HEAT_HAZE_ACTIVE_ENTRY: [u8; 8] = [0x56, 0x48, 0x83, 0xec, 0x20, 0x48, 0x89, 0xce];
+
+static HEAT_HAZE_OFF: AtomicBool = AtomicBool::new(false);
+static HEAT_HAZE_ACTIVE_ORIG: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether the heat-haze shimmer pass is skipped (`off` = `true`).
+pub fn set_heat_haze(off: bool) {
+    HEAT_HAZE_OFF.store(off, Ordering::Release);
+}
+
+/// Whether heat haze is currently turned off.
+pub fn is_heat_haze_off() -> bool {
+    HEAT_HAZE_OFF.load(Ordering::Acquire)
+}
+
+extern "system" fn heat_haze_active_hook(this: usize) -> u8 {
+    if is_heat_haze_off() {
+        return 0;
+    }
+    let orig = HEAT_HAZE_ACTIVE_ORIG.load(Ordering::Acquire);
+    if orig == 0 {
+        return 0;
+    }
+    // SAFETY: trampoline installed by `larp_loader::detour` for `pass_heat_haze_active`.
+    let original: extern "system" fn(usize) -> u8 = unsafe { std::mem::transmute(orig) };
+    original(this)
+}
+
+/// Installs the `pass_heat_haze_active` detour so turning `heat_haze` off
+/// skips the entire heat-haze mask and displacement pass live.
+///
+/// # Safety
+/// As [`install`], with the build checked.
+unsafe fn install_heat_haze(base: usize) {
+    // SAFETY: mapped title image; bytes are verified before patching.
+    match unsafe {
+        larp_loader::detour(
+            base + HEAT_HAZE_ACTIVE,
+            &HEAT_HAZE_ACTIVE_ENTRY,
+            &[],
+            heat_haze_active_hook as *const () as usize,
+            &HEAT_HAZE_ACTIVE_ORIG,
+        )
+    } {
+        Ok(()) => tracing::info!("screen effects: heat_haze hook installed (F10: heat_haze skips mask + displacement pass)"),
+        Err(e) => tracing::warn!(error = %e, "screen effects: heat_haze not hooked; option does nothing"),
+    }
+}
+
 /// Redirects the call that builds the post-processing settings, if the image
 /// is build 1.0.2.1 (`blake3_hex`).
 ///
@@ -267,11 +322,13 @@ unsafe fn camera_light(base: usize) {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        tracing::warn!("screen effects: not for this build, the vignette, film grain and lens flares options do nothing");
+        tracing::warn!("screen effects: not for this build, the vignette, film grain, lens flares and heat haze options do nothing");
         return;
     }
     // SAFETY: the caller's promise.
     unsafe { camera_light(base) };
+    // SAFETY: the caller's promise.
+    unsafe { install_heat_haze(base) };
     let stub = match callhook::after_stub(built) {
         Ok(stub) => stub,
         Err(e) => {
@@ -393,5 +450,15 @@ mod tests {
         // SAFETY: as above.
         unsafe { restore_vignettes(table.as_mut_ptr(), &were) };
         assert_eq!(table, before);
+    }
+
+    #[test]
+    fn heat_haze_defaults_on_and_toggles_cleanly() {
+        assert!(!is_heat_haze_off());
+        set_heat_haze(true);
+        assert!(is_heat_haze_off());
+        assert_eq!(heat_haze_active_hook(0), 0);
+        set_heat_haze(false);
+        assert!(!is_heat_haze_off());
     }
 }

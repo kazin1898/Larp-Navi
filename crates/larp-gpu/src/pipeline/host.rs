@@ -592,11 +592,35 @@ fn mesh_fast_refused(why: &str, hash: &str) {
     }
 }
 
+/// Whether a depth-stencil state never writes stencil bits.
+#[inline]
+fn stencil_read_only(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    !d.StencilEnable.as_bool() || d.StencilWriteMask == 0
+}
+
+/// Whether a depth-stencil state is safe to reorder inside a Z-prepass
+/// `DepthFunc == EQUAL, DepthWrite == ZERO` run where `StencilRef` is constant
+/// (`pre_om.is_empty()`): either stencil is read-only or it only writes a
+/// constant tag (`REPLACE`, `ALWAYS`, `KEEP` on fail) to the unique winning pixel.
+#[inline]
+fn stencil_zprepass_safe(d: &D3D12_DEPTH_STENCIL_DESC) -> bool {
+    if stencil_read_only(d) {
+        return true;
+    }
+    let face_ok = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+        f.StencilFunc == D3D12_COMPARISON_FUNC_ALWAYS
+            && f.StencilFailOp == D3D12_STENCIL_OP_KEEP
+            && f.StencilDepthFailOp == D3D12_STENCIL_OP_KEEP
+            && matches!(f.StencilPassOp, D3D12_STENCIL_OP_KEEP | D3D12_STENCIL_OP_REPLACE)
+    };
+    face_ok(&d.FrontFace) && face_ok(&d.BackFace)
+}
+
 /// Classifies a graphics pipeline for Phase-3 state-sorting and telemetry:
-/// - `1`: depth-only commutative (`NumRenderTargets == 0`, `!StencilEnable`, no stores/UAVs, commutative depth)
-/// - `2`: opaque colour with `DepthFunc == EQUAL` and `DepthWrite == ZERO` (no blend/A2C/stores/UAVs/stencil)
-/// - `3`: opaque colour with `DepthWrite == ALL` and commutative depth (no blend/A2C/stores/UAVs/stencil)
-/// - `4`: opaque colour with stencil enabled or non-standard depth (no blend/A2C/stores/UAVs)
+/// - `1`: depth-only commutative (`NumRenderTargets == 0`, read-only/off stencil, no stores/UAVs, commutative depth)
+/// - `2`: opaque colour with `DepthFunc == EQUAL` and `DepthWrite == ZERO` (Z-prepass; no blend/A2C/stores/UAVs; read-only or pure-tag stencil)
+/// - `3`: opaque colour with `DepthWrite == ALL`, commutative depth, zero depth bias, and read-only or pure-tag stencil (no blend/A2C/stores/UAVs)
+/// - `4`: opaque colour with stateful stencil, depth bias, or non-standard depth (no blend/A2C/stores/UAVs)
 /// - `0`: blended, alpha-to-coverage, UAV/memory stores, or compute
 fn classify_phase3_draw(
     g: &GraphicsState,
@@ -623,7 +647,7 @@ fn classify_phase3_draw(
             | D3D12_COMPARISON_FUNC_NEVER
     );
     if g.targets.NumRenderTargets == 0 {
-        if g.depth.StencilEnable.as_bool() {
+        if !stencil_read_only(&g.depth) {
             return 0;
         }
         let depth_ok = !g.depth.DepthEnable.as_bool()
@@ -646,16 +670,19 @@ fn classify_phase3_draw(
     if any_blend {
         return 0;
     }
-    if g.depth.StencilEnable.as_bool() {
-        return 4;
-    }
     if g.depth.DepthEnable.as_bool() {
         if g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ZERO
             && g.depth.DepthFunc == D3D12_COMPARISON_FUNC_EQUAL
+            && stencil_zprepass_safe(&g.depth)
         {
             return 2;
         }
-        if g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL && commutative_depth {
+        if g.depth.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL
+            && commutative_depth
+            && g.rasterizer.DepthBias == 0
+            && g.rasterizer.SlopeScaledDepthBias == 0.0
+            && stencil_zprepass_safe(&g.depth)
+        {
             return 3;
         }
     }
@@ -2658,5 +2685,37 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+
+    #[test]
+    fn stencil_phase3_classification_guards_stateful_ops() {
+        let mut ds = D3D12_DEPTH_STENCIL_DESC::default();
+        assert!(stencil_read_only(&ds));
+        assert!(stencil_zprepass_safe(&ds));
+
+        ds.StencilEnable = true.into();
+        ds.StencilWriteMask = 0;
+        assert!(stencil_read_only(&ds));
+        assert!(stencil_zprepass_safe(&ds));
+
+        // Pure G-buffer tag write (ALWAYS + KEEP/KEEP/REPLACE): safe for Z-prepass EQUAL.
+        ds.StencilWriteMask = 0xFF;
+        let tag_op = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_REPLACE,
+            StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
+        ds.FrontFace = tag_op;
+        ds.BackFace = tag_op;
+        assert!(!stencil_read_only(&ds));
+        assert!(stencil_zprepass_safe(&ds));
+
+        // Stateful increment/conditional stencil must NOT be classified safe.
+        ds.FrontFace.StencilPassOp = D3D12_STENCIL_OP_INCR_SAT;
+        assert!(!stencil_zprepass_safe(&ds));
+        ds.FrontFace = tag_op;
+        ds.BackFace.StencilFunc = D3D12_COMPARISON_FUNC_EQUAL;
+        assert!(!stencil_zprepass_safe(&ds));
     }
 }

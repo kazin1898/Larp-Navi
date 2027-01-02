@@ -38,6 +38,7 @@ mod destinations;
 mod inflate_cache;
 mod stats;
 mod store;
+mod zlib_store;
 
 use stats::{Phase, Served, Stamp};
 
@@ -297,6 +298,10 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// Whether the underlying drive incurs a seek penalty (`Some(true)` = HDD,
+    /// `Some(false)` = SSD, `None` = unknown), used by `zlib_store` to bypass
+    /// persistent L2 disk caching on rotational media.
+    seeks: Option<bool>,
     /// Fresh per open, even at a recycled address, so `inflate_cache` never
     /// serves another file's decoded bytes.
     generation: u64,
@@ -313,6 +318,7 @@ impl File {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(seeks != Some(false)),
             id,
+            seeks,
             generation: NEXT_FILE_GENERATION.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -648,9 +654,12 @@ impl Scheduler {
 }
 
 /// Keeps BCPack requests' decoded bytes in `dir` (a folder of the cache)
-/// across runs ([`store`]).
+/// across runs ([`store`]), and plain-zlib blocks on SSDs beside it in
+/// `dstorage_zlib` ([`zlib_store`]).
 pub fn use_cache(dir: std::path::PathBuf) {
+    let zlib_dir = dir.with_file_name("dstorage_zlib");
     store::open(dir);
+    zlib_store::open(zlib_dir);
 }
 
 /// Requests waiting for a worker and running, over every queue.
@@ -668,6 +677,7 @@ fn depth_now() -> (usize, usize) {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    crate::modules::placement::background_thread();
     #[cfg(windows)]
     // SAFETY: pseudo-handle is valid for the current thread; keep decompression below title threads.
     unsafe {
@@ -1660,6 +1670,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            seeks: Some(false),
             generation: 0,
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
@@ -1741,6 +1752,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            seeks: Some(false),
             generation: 0,
         };
         assert!(state.reader().is_none());

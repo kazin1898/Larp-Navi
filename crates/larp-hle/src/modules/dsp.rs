@@ -131,6 +131,7 @@ fn workers() -> &'static [Mutex<Sender<Job>>] {
                 std::thread::Builder::new()
                     .name(format!("larp-dsp-{i}"))
                     .spawn(move || {
+                        crate::modules::placement::audio_thread();
                         raise_audio_thread_priority();
                         while let Ok(job) = rx.recv() {
                             run_job(job);

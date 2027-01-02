@@ -257,10 +257,11 @@ pub(crate) fn behind(
         to.extend(there);
         from.extend(back);
     }
-    if inline_last && !last.is_closed() && !last.ends_at_write() {
+    if inline_last && !last.is_closed() {
         // Record readback copies directly into the still-open deferred-close
-        // final command list of the submission, avoiding a separate `behind`
-        // command list start/transition/timestamp round-trip.
+        // final command list of the submission (including when `last` ends at
+        // a bottom-of-pipe write, avoiding a separate `behind` list + second
+        // ExecuteCommandLists/Signal split bubble).
         crate::cardzones::own(last, "layer: copies back behind the lists");
         crate::barriers::record_textures(&last.list, &to);
         buffers::record(&last.list, &kept);

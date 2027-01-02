@@ -362,6 +362,8 @@
         "setting.hdr_paper_white.label": "HDR paper white (nits)",
         "setting.hdr_peak_nits.about": "The display's peak brightness as the title is told it, which its HDR tone mapping aims at. Default is what the display reports.",
         "setting.hdr_peak_nits.label": "HDR peak brightness (nits)",
+        "setting.heat_haze.about": "Shimmer of hot air over sunlit ground. Off skips the heat-haze mask and displacement pass to save GPU time. Game build 1.0.2.1 only.",
+        "setting.heat_haze.label": "Heat haze",
         "setting.hud_placement.about": "Experimental radar placement on native ultrawide output.",
         "setting.hud_placement.label": "HUD placement",
         "setting.hud_scale.about": "Experimental radar size, anchored at the bottom left.",

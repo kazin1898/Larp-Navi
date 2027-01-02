@@ -229,9 +229,10 @@ impl LightLike for LightBuf {
 /// - Merges every remaining contiguous run of light items into a single host
 ///   list, splitting immediately after any light item with `ends_at_write`.
 /// - Guarantees `finish_host` is called on every emitted host item before
-///   returning, except at most the final single-use non-`ends_at_write` host
-///   item in `out_order` when `keep_last_open` is `true` (so `Host::submit`
-///   can inline `copyback::behind` onto it before closing).
+///   returning, except at most the final single-use open host item in
+///   `out_order` when `keep_last_open` is `true` (so `Host::submit` can inline
+///   `copyback::behind` onto it before closing, including when it ends at a
+///   bottom-of-pipe write without absorbing any subsequent title light lists).
 /// - Preserves exact execution order including duplicate `order` indices.
 #[allow(clippy::too_many_arguments)]
 fn coalesce_generic<H, L: LightLike>(
@@ -239,7 +240,7 @@ fn coalesce_generic<H, L: LightLike>(
     order: Vec<usize>,
     keep_last_open: bool,
     host_is_foldable: impl Fn(&H) -> bool,
-    host_is_appendable: impl Fn(&H) -> bool,
+    host_is_open: impl Fn(&H) -> bool,
     host_ends_at_write: impl Fn(&H) -> bool,
     fold_writes: impl FnMut(&H, &L),
     append_light: impl FnMut(&H, &L),
@@ -251,7 +252,7 @@ fn coalesce_generic<H, L: LightLike>(
         order,
         keep_last_open,
         host_is_foldable,
-        host_is_appendable,
+        host_is_open,
         host_ends_at_write,
         fold_writes,
         append_light,
@@ -267,7 +268,7 @@ fn coalesce_generic_ex<H, L: LightLike>(
     order: Vec<usize>,
     keep_last_open: bool,
     host_is_foldable: impl Fn(&H) -> bool,
-    host_is_appendable: impl Fn(&H) -> bool,
+    host_is_open: impl Fn(&H) -> bool,
     host_ends_at_write: impl Fn(&H) -> bool,
     fold_writes: impl FnMut(&H, &L),
     append_light: impl FnMut(&H, &L),
@@ -298,11 +299,33 @@ fn coalesce_generic_ex<H, L: LightLike>(
     // single-use host list, its `(orig_idx, out_idx)`.
     let mut prev_foldable_host: Option<(usize, usize)> = None;
     // If the immediately preceding emitted entry in `out_order` is a single-use
-    // still-open deferred-close host list that can absorb full trailing `LightBuf`s.
+    // still-open non-`ends_at_write` host list that can absorb full trailing `LightBuf`s.
     let mut prev_open_host: Option<(usize, usize)> = None;
+    // If `keep_last_open` is enabled, tracks the `out_idx` of the immediately
+    // preceding single-use open host (including one that `ends_at_write` or a
+    // freshly merged light list) so it can stay open solely for `copyback::behind`
+    // if nothing else follows it in the submission.
+    let mut last_open_for_behind: Option<usize> = None;
+
     // Whether the immediately preceding non-empty emitted entry was a host list
     // that did NOT end at a waited write (for `consec_heavy_pairs` telemetry).
     let mut last_heavy_open = false;
+
+    let close_open_hosts = |prev_open_host: &mut Option<(usize, usize)>,
+                            last_open_for_behind: &mut Option<usize>,
+                            out_hosts: &[H],
+                            finish_host: &mut dyn FnMut(&H)| {
+        let prev_idx = prev_open_host.take().map(|(_, idx)| idx);
+        let behind_idx = last_open_for_behind.take();
+        if let Some(idx) = prev_idx {
+            finish_host(&out_hosts[idx]);
+        }
+        if let Some(idx) = behind_idx
+            && Some(idx) != prev_idx
+        {
+            finish_host(&out_hosts[idx]);
+        }
+    };
 
     let flush_pending = |pending: &mut Vec<usize>,
                          slots: &[Option<Item<H, L>>],
@@ -328,9 +351,7 @@ fn coalesce_generic_ex<H, L: LightLike>(
         if batch.is_empty() {
             return None;
         }
-        let can_leave_open =
-            leave_open && !batch.iter().any(|b| b.ends_at_write_light());
-        if let Some(merged) = merge_lights(&batch, can_leave_open) {
+        if let Some(merged) = merge_lights(&batch, leave_open) {
             let out_idx = out_hosts.len();
             out_hosts.push(merged);
             out_order.push(out_idx);
@@ -338,7 +359,7 @@ fn coalesce_generic_ex<H, L: LightLike>(
             *prev_foldable_host = None;
             *prev_open_host = None;
             *last_heavy_open = false;
-            return can_leave_open.then_some(out_idx);
+            return leave_open.then_some(out_idx);
         }
         None
     };
@@ -366,7 +387,8 @@ fn coalesce_generic_ex<H, L: LightLike>(
             if pending_light.is_empty()
                 && let Some((prev_orig, prev_out)) = prev_open_host
                 && use_counts[prev_orig] == 1
-                && host_is_appendable(&out_hosts[prev_out])
+                && host_is_open(&out_hosts[prev_out])
+                && !host_ends_at_write(&out_hosts[prev_out])
             {
                 if let Some(Item::Light(buf)) = slots[orig_idx].as_ref() {
                     append_light(&out_hosts[prev_out], buf);
@@ -377,10 +399,15 @@ fn coalesce_generic_ex<H, L: LightLike>(
                     counts.light_absorbed += 1;
                 }
                 if ends_at_write {
-                    finish_host(&out_hosts[prev_out]);
                     prev_open_host = None;
                     prev_foldable_host = None;
                     last_heavy_open = false;
+                    if keep_last_open {
+                        last_open_for_behind = Some(prev_out);
+                    } else {
+                        last_open_for_behind = None;
+                        finish_host(&out_hosts[prev_out]);
+                    }
                 }
                 continue;
             }
@@ -399,12 +426,15 @@ fn coalesce_generic_ex<H, L: LightLike>(
                 }
                 continue;
             }
-            if let Some((_, prev_out)) = prev_open_host.take() {
-                finish_host(&out_hosts[prev_out]);
-            }
+            close_open_hosts(
+                &mut prev_open_host,
+                &mut last_open_for_behind,
+                &out_hosts,
+                &mut finish_host,
+            );
             pending_light.push(orig_idx);
             if ends_at_write {
-                flush_pending(
+                last_open_for_behind = flush_pending(
                     &mut pending_light,
                     &slots,
                     &mut out_hosts,
@@ -414,16 +444,19 @@ fn coalesce_generic_ex<H, L: LightLike>(
                     &mut prev_foldable_host,
                     &mut prev_open_host,
                     &mut last_heavy_open,
-                    false,
+                    keep_last_open,
                 );
             }
             continue;
         }
 
         // Host item: close any preceding open host and flush any pending light run first.
-        if let Some((_, prev_out)) = prev_open_host.take() {
-            finish_host(&out_hosts[prev_out]);
-        }
+        close_open_hosts(
+            &mut prev_open_host,
+            &mut last_open_for_behind,
+            &out_hosts,
+            &mut finish_host,
+        );
         flush_pending(
             &mut pending_light,
             &slots,
@@ -455,19 +488,27 @@ fn coalesce_generic_ex<H, L: LightLike>(
         out_order.push(out_idx);
         let single_use = use_counts[orig_idx] == 1;
         let foldable = single_use && host_is_foldable(&out_hosts[out_idx]);
-        let appendable = single_use && host_is_appendable(&out_hosts[out_idx]);
+        let open = single_use && host_is_open(&out_hosts[out_idx]);
+        let appendable = open && !host_ends_at_write(&out_hosts[out_idx]);
         prev_foldable_host = foldable.then_some((orig_idx, out_idx));
         prev_open_host = appendable.then_some((orig_idx, out_idx));
-        if !appendable {
+        if appendable {
+            last_open_for_behind = keep_last_open.then_some(out_idx);
+        } else if keep_last_open && open {
+            last_open_for_behind = Some(out_idx);
+        } else {
             finish_host(&out_hosts[out_idx]);
         }
         last_heavy_open = !host_ends_at_write(&out_hosts[out_idx]);
     }
 
     let kept_open_idx = if !pending_light.is_empty() {
-        if let Some((_, prev_out)) = prev_open_host.take() {
-            finish_host(&out_hosts[prev_out]);
-        }
+        close_open_hosts(
+            &mut prev_open_host,
+            &mut last_open_for_behind,
+            &out_hosts,
+            &mut finish_host,
+        );
         flush_pending(
             &mut pending_light,
             &slots,
@@ -481,16 +522,21 @@ fn coalesce_generic_ex<H, L: LightLike>(
             keep_last_open,
         )
     } else if keep_last_open
-        && let Some((prev_orig, prev_out)) = prev_open_host.take()
-        && use_counts[prev_orig] == 1
+        && let Some(prev_out) = prev_open_host
+            .take()
+            .map(|(_, idx)| idx)
+            .or_else(|| last_open_for_behind.take())
         && out_order.last() == Some(&prev_out)
-        && host_is_appendable(&out_hosts[prev_out])
+        && host_is_open(&out_hosts[prev_out])
     {
         Some(prev_out)
     } else {
-        if let Some((_, prev_out)) = prev_open_host.take() {
-            finish_host(&out_hosts[prev_out]);
-        }
+        close_open_hosts(
+            &mut prev_open_host,
+            &mut last_open_for_behind,
+            &out_hosts,
+            &mut finish_host,
+        );
         None
     };
 
@@ -666,7 +712,7 @@ pub(crate) fn coalesce_queued(
         order,
         keep_last_open,
         |d| !d.host().released(),
-        |d| !d.host().is_closed() && !d.host().released() && !d.host().ends_at_write(),
+        |d| !d.host().is_closed() && !d.host().released(),
         |d| d.host().ends_at_write(),
         |d, light| {
             let host = d.host();
@@ -697,7 +743,11 @@ pub(crate) fn coalesce_queued(
                 host.end_at_write();
             }
         },
-        |d| d.host().close(),
+        |d| {
+            if !d.host().is_closed() {
+                d.host().close();
+            }
+        },
         |batch, leave_open| {
             let host = super::fresh_list(compute)?;
             crate::cardzones::own(&host, crate::cardzones::START);
@@ -718,7 +768,7 @@ pub(crate) fn coalesce_queued(
             if ends_at_write {
                 host.end_at_write();
             }
-            if !leave_open || ends_at_write {
+            if !leave_open {
                 host.close();
             }
             Some(Detached::from_host(host))
@@ -766,6 +816,15 @@ mod tests {
             Self {
                 ops: RefCell::new(vec![tag.to_owned()]),
                 ends_at_write: RefCell::new(false),
+                closed: RefCell::new(false),
+                released: false,
+            }
+        }
+
+        fn open_eaw(tag: &str) -> Self {
+            Self {
+                ops: RefCell::new(vec![tag.to_owned()]),
+                ends_at_write: RefCell::new(true),
                 closed: RefCell::new(false),
                 released: false,
             }
@@ -836,7 +895,7 @@ mod tests {
             order,
             keep_last_open,
             |h| !h.released,
-            |h| !*h.closed.borrow() && !h.released && !*h.ends_at_write.borrow(),
+            |h| !*h.closed.borrow() && !h.released,
             |h| *h.ends_at_write.borrow(),
             |h, l| {
                 h.ops.borrow_mut().extend(l.ops.iter().cloned());
@@ -864,7 +923,7 @@ mod tests {
                 Some(MockHost {
                     ops: RefCell::new(ops),
                     ends_at_write: RefCell::new(eaw),
-                    closed: RefCell::new(!leave_open || eaw),
+                    closed: RefCell::new(!leave_open),
                     released: false,
                 })
             },
@@ -879,7 +938,7 @@ mod tests {
     }
 
     #[test]
-    fn keep_last_open_leaves_only_final_single_use_non_eaw_host_open() {
+    fn keep_last_open_leaves_only_final_single_use_open_host_for_behind() {
         // Case 1: ends with open heavy + trailing light (no ends_at_write).
         let items = vec![
             Item::Host(MockHost::open("heavy1")),
@@ -891,28 +950,63 @@ mod tests {
         assert!(*hosts[0].closed.borrow(), "earlier heavy must be closed");
         assert!(!*hosts[1].closed.borrow(), "final open heavy stays open for copyback::behind");
 
-        // Case 2: ends with ends_at_write light -> final host MUST be closed.
+        // Case 2: ends with ends_at_write light -> final host stays open solely
+        // for `copyback::behind`, and closes if another light follows instead of absorbing it.
         let items = vec![
             Item::Host(MockHost::open("heavy1")),
             Item::Light(MockLight::ops(&["w1"], true)),
         ];
-        let (hosts, _, _) = run_coalesce_opt(items, vec![0, 1], true);
-        assert!(*hosts[0].closed.borrow(), "ends_at_write host must be closed");
+        let (hosts, order, _) = run_coalesce_opt(items, vec![0, 1], true);
+        assert_eq!(order, vec![0]);
+        assert!(!*hosts[0].closed.borrow(), "final ends_at_write host stays open for copyback::behind");
+        assert!(*hosts[0].ends_at_write.borrow());
 
-        // Case 3: duplicate final host -> MUST be closed.
+        let items = vec![
+            Item::Host(MockHost::open("heavy1")),
+            Item::Light(MockLight::ops(&["w1"], true)),
+            Item::Light(MockLight::ops(&["after"], false)),
+        ];
+        let (hosts, order, _) = run_coalesce_opt(items, vec![0, 1, 2], true);
+        assert_eq!(order, vec![0, 1]);
+        assert!(*hosts[0].closed.borrow(), "non-final ends_at_write host must be closed");
+        assert_eq!(*hosts[0].ops.borrow(), vec!["heavy1", "w1"]);
+        assert!(!*hosts[1].closed.borrow(), "final merged light stays open for copyback::behind");
+        assert_eq!(*hosts[1].ops.borrow(), vec!["after"]);
+
+        // Case 3: open heavy that already ends_at_write stays open when final,
+        // never absorbs a trailing title light list, and closes if anything follows.
+        let items = vec![Item::Host(MockHost::open_eaw("heavy_eaw"))];
+        let (hosts, order, _) = run_coalesce_opt(items, vec![0], true);
+        assert_eq!(order, vec![0]);
+        assert!(!*hosts[0].closed.borrow(), "final single-use open ends_at_write host stays open for behind");
+
+        let items = vec![
+            Item::Host(MockHost::open_eaw("heavy_eaw")),
+            Item::Light(MockLight::ops(&["after"], false)),
+        ];
+        let (hosts, order, _) = run_coalesce_opt(items, vec![0, 1], true);
+        assert_eq!(order, vec![0, 1]);
+        assert!(*hosts[0].closed.borrow(), "ends_at_write host must close when followed by light");
+        assert_eq!(*hosts[0].ops.borrow(), vec!["heavy_eaw"]);
+        assert!(!*hosts[1].closed.borrow(), "trailing merged light stays open for behind");
+        assert_eq!(*hosts[1].ops.borrow(), vec!["after"]);
+
+        // Case 4: duplicate final host -> MUST be closed.
         let items = vec![Item::Host(MockHost::open("dup"))];
         let (hosts, _, _) = run_coalesce_opt(items, vec![0, 0], true);
         assert!(*hosts[0].closed.borrow(), "duplicate host must be closed");
 
-        // Case 4: ends with merged light (no ends_at_write) -> stays open.
+        // Case 5: ends with merged light (both non-eaw and ends_at_write) -> only final stays open.
         let items = vec![
             Item::Host(MockHost::new("closed_h", false)),
-            Item::Light(MockLight::ops(&["b2"], false)),
+            Item::Light(MockLight::ops(&["b1"], true)),
+            Item::Light(MockLight::ops(&["b2"], true)),
         ];
-        let (hosts, order, _) = run_coalesce_opt(items, vec![0, 1], true);
-        assert_eq!(order, vec![0, 1]);
+        let (hosts, order, _) = run_coalesce_opt(items, vec![0, 1, 2], true);
+        assert_eq!(order, vec![0, 1, 2]);
         assert!(*hosts[0].closed.borrow());
-        assert!(!*hosts[1].closed.borrow(), "final merged light stays open for copyback::behind");
+        assert!(*hosts[1].closed.borrow(), "earlier ends_at_write merged light must be closed");
+        assert!(!*hosts[2].closed.borrow(), "final ends_at_write merged light stays open for behind");
     }
 
     #[test]

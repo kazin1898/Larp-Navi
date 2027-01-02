@@ -1515,15 +1515,14 @@ extern "system" fn close(this: This) -> HRESULT {
         host.mesh_emu_mark_title_args_dirty();
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         if can_use_light_mode(host.compute)
-            && !host.ends_at_write()
             && !host.released()
             && crate::host::late()
         {
             // Defer `ID3D12GraphicsCommandList::Close()` until submission-time
             // coalescing (`list::merged::coalesce_queued`) so trailing light
-            // barrier/clear/copy lists are absorbed straight into this heavy
-            // list instead of becoming separate command lists (and so AMD
-            // `Close()` does not extend the subrender workers' critical path).
+            // barrier/clear/copy lists (when `!ends_at_write`) or submission-end
+            // `copyback::behind` readbacks are absorbed straight into this heavy
+            // list instead of splitting into extra command lists.
             host.prepare_close();
         } else {
             host.close();
